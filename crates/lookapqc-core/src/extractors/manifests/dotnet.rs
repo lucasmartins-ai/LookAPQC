@@ -425,24 +425,28 @@ pub(crate) fn reconcile_dotnet_runtimes_with_files(
     }
 
     // Collect `Directory.Packages.props` barriers + `<PackageVersion>` catalogs, active
-    // `<GlobalPackageReference>`/`<PackageReference>` spans, and all `*.csproj` counts per dir.
+    // `<GlobalPackageReference>`/`<PackageReference>` entries, `Directory.Build.props` barriers,
+    // and all `*.csproj` counts per dir.
     let mut cpm_by_dir: BTreeMap<String, HashMap<String, CpmVersionEntry>> = BTreeMap::new();
-    let mut active_cpm_ref_lines: HashSet<(String, u32)> = HashSet::new();
+    let mut active_cpm_refs: HashSet<(String, u32, String, String)> = HashSet::new();
+    let mut build_props_dirs: HashSet<String> = HashSet::new();
     let mut csproj_dirs: HashSet<String> = HashSet::new();
     let mut csproj_count_by_dir: HashMap<String, usize> = HashMap::new();
     let mut csproj_tfm_dirs: HashSet<String> = HashSet::new();
     let mut locked_by_dir: HashSet<(String, String)> = HashSet::new();
 
-    // Seed project counts and CPM barriers from all walked manifest files (including factless
-    // `.csproj` and empty/disabled/untracked-only `Directory.Packages.props`).
+    // Seed project counts, `Directory.Build.props` barriers, and CPM barriers from all walked
+    // manifest files (including factless `.csproj` and empty/disabled/untracked props files).
     for &(rel_path, bytes) in manifest_files {
         let dir = dir_of(rel_path).to_string();
         if is_csproj_path(rel_path) {
             csproj_dirs.insert(dir.clone());
             *csproj_count_by_dir.entry(dir).or_insert(0) += 1;
+        } else if is_directory_build_props_path(rel_path) {
+            build_props_dirs.insert(dir);
         } else if is_directory_packages_props_path(rel_path) {
             let catalog = cpm_by_dir.entry(dir).or_default();
-            collect_cpm_file_metadata(rel_path, bytes, catalog, &mut active_cpm_ref_lines);
+            collect_cpm_file_metadata(rel_path, bytes, catalog, &mut active_cpm_refs);
         }
     }
 
@@ -464,6 +468,8 @@ pub(crate) fn reconcile_dotnet_runtimes_with_files(
             if rt.kind == RuntimeKind::DotNetRuntime {
                 csproj_tfm_dirs.insert(dir);
             }
+        } else if is_directory_build_props_path(path) {
+            build_props_dirs.insert(dir);
         } else if manifest_files.is_empty()
             && is_directory_packages_props_path(path)
             && rt.kind == RuntimeKind::PackageDependency
@@ -517,6 +523,17 @@ pub(crate) fn reconcile_dotnet_runtimes_with_files(
                         if !is_ancestor_dir(target_dir, cs_dir) {
                             continue;
                         }
+                        // MSBuild stops upward `Directory.Build.props` lookup at the nearest
+                        // ancestor props file; ignore descendant projects shadowed by a closer
+                        // `Directory.Build.props` that does not import `target_dir`.
+                        let nearest_bp_dir = build_props_dirs
+                            .iter()
+                            .filter(|bp_dir| is_ancestor_dir(bp_dir, cs_dir))
+                            .max_by_key(|bp_dir| bp_dir.len())
+                            .map(String::as_str);
+                        if nearest_bp_dir != Some(target_dir) {
+                            continue;
+                        }
                         match lookup_nearest_cpm(&cpm_by_dir, cs_dir, &pkg_key) {
                             Some(CpmVersionEntry::Single(v, c)) => match agreed {
                                 None => agreed = Some((v, *c)),
@@ -552,8 +569,12 @@ pub(crate) fn reconcile_dotnet_runtimes_with_files(
         let dir = dir_of(path);
 
         if is_directory_packages_props_path(path) && rt.kind == RuntimeKind::PackageDependency {
-            let is_active_ref =
-                active_cpm_ref_lines.contains(&(path.to_string(), rt.span.start_line));
+            let is_active_ref = active_cpm_refs.contains(&(
+                path.to_string(),
+                rt.span.start_line,
+                rt.name.to_ascii_lowercase(),
+                rt.version_raw.clone(),
+            ));
             if !is_active_ref {
                 let has_scoped_csproj = csproj_dirs
                     .iter()
@@ -621,7 +642,7 @@ fn collect_cpm_file_metadata(
     rel_path: &str,
     bytes: &[u8],
     catalog: &mut HashMap<String, CpmVersionEntry>,
-    active_ref_lines: &mut HashSet<(String, u32)>,
+    active_refs: &mut HashSet<(String, u32, String, String)>,
 ) {
     let parsed = parse_xml(rel_path, bytes);
     let Some(project) = parsed
@@ -644,13 +665,10 @@ fn collect_cpm_file_metadata(
     {
         for item in &ig.children {
             let tag = item.local_name();
-            if tag.eq_ignore_ascii_case("globalpackagereference")
-                || tag.eq_ignore_ascii_case("packagereference")
-            {
-                active_ref_lines.insert((rel_path.to_string(), item.line.max(1)));
-                continue;
-            }
-            if cpm_disabled || !tag.eq_ignore_ascii_case("packageversion") {
+            let is_active_ref_tag = tag.eq_ignore_ascii_case("globalpackagereference")
+                || tag.eq_ignore_ascii_case("packagereference");
+            let is_pkg_version_tag = !cpm_disabled && tag.eq_ignore_ascii_case("packageversion");
+            if !is_active_ref_tag && !is_pkg_version_tag {
                 continue;
             }
             let Some(raw_inc) = item
@@ -681,7 +699,16 @@ fn collect_cpm_file_metadata(
             for pkg_raw in inc_resolved.split(';') {
                 let pkg = pkg_raw.trim();
                 if is_tracked_dotnet_package(pkg) {
-                    record_cpm_entry(catalog, pkg.to_ascii_lowercase(), version.clone(), conf);
+                    if is_active_ref_tag {
+                        active_refs.insert((
+                            rel_path.to_string(),
+                            item.line.max(1),
+                            pkg.to_ascii_lowercase(),
+                            version.clone(),
+                        ));
+                    } else {
+                        record_cpm_entry(catalog, pkg.to_ascii_lowercase(), version.clone(), conf);
+                    }
                 }
             }
         }
@@ -1549,5 +1576,58 @@ mod tests {
             .expect("conflicted ref present");
         assert_eq!(conflicted.version_raw, "managed");
         assert_eq!(conflicted.confidence, RuntimeConfidence::Unknown);
+
+        // 5. Minified `Directory.Packages.props` with `<GlobalPackageReference>` and unused
+        //    `<PackageVersion>` on the SAME line still prunes the unused `<PackageVersion>`.
+        let minified_cpm = br#"<Project><ItemGroup><GlobalPackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" /><PackageVersion Include="BouncyCastle.Cryptography" Version="2.6.0" /></ItemGroup></Project>"#;
+        let mut st5 = FactStore::default();
+        extract("Directory.Packages.props", minified_cpm, &mut st5);
+        extract("src/Empty.csproj", empty_csproj, &mut st5);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st5,
+            &[
+                ("Directory.Packages.props", minified_cpm),
+                ("src/Empty.csproj", empty_csproj),
+            ],
+        );
+        assert!(
+            st5.runtimes
+                .iter()
+                .any(|r| r.name == "Microsoft.IdentityModel.Tokens" && r.version_raw == "8.19.0")
+        );
+        assert!(
+            !st5.runtimes
+                .iter()
+                .any(|r| r.name == "BouncyCastle.Cryptography"),
+            "unused PackageVersion on same line as GlobalPackageReference must be pruned: {:?}",
+            st5.runtimes
+        );
+
+        // 6. Intermediate `src/Directory.Build.props` blocks root `Directory.Build.props` from
+        //    inheriting `src/Directory.Packages.props` CPM versions via `src/Empty.csproj`.
+        let child_bp = br#"<Project />"#;
+        let mut st6 = FactStore::default();
+        extract("Directory.Build.props", build_props, &mut st6);
+        extract("src/Directory.Build.props", child_bp, &mut st6);
+        extract("src/Directory.Packages.props", src_cpm, &mut st6);
+        extract("src/Empty.csproj", empty_csproj, &mut st6);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st6,
+            &[
+                ("Directory.Build.props", build_props),
+                ("src/Directory.Build.props", child_bp),
+                ("src/Directory.Packages.props", src_cpm),
+                ("src/Empty.csproj", empty_csproj),
+            ],
+        );
+        let root_ref = st6
+            .runtimes
+            .iter()
+            .find(|r| {
+                r.span.path == "Directory.Build.props" && r.name == "Microsoft.IdentityModel.Tokens"
+            })
+            .expect("root Directory.Build.props ref present");
+        assert_eq!(root_ref.version_raw, "managed");
+        assert_eq!(root_ref.confidence, RuntimeConfidence::Unknown);
     }
 }

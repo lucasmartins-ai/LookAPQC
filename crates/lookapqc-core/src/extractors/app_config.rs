@@ -55,6 +55,10 @@ fn extract_kestrel_appsettings_json(rel_path: &str, text: &str, store: &mut Fact
         }
     };
 
+    if !val.is_object() {
+        return;
+    }
+
     let mut path_segments = Vec::new();
     let mut seen_leaves: HashSet<Vec<String>> = HashSet::new();
     let mut duplicate_key: Option<String> = None;
@@ -102,37 +106,68 @@ fn collect_kestrel_header_limits(
     if depth >= MAX_JSON_DEPTH || duplicate_key.is_some() {
         return;
     }
-    let Some(obj) = val.as_object() else {
-        return;
-    };
-    let mut keys: Vec<&String> = obj.keys().collect();
-    keys.sort();
-    for key in keys {
-        let Some(child) = obj.get(key) else {
-            continue;
-        };
-        let pushed_len = path.len();
-        // Preserve empty segments and whitespace verbatim just as .NET `JsonConfigurationFileParser`
-        // does (`Kestrel::Limits:...` has an empty segment and never binds to `Kestrel:Limits:...`).
-        for seg in key.split(':') {
-            path.push(seg.to_ascii_lowercase());
+    match val {
+        serde_json::Value::Object(obj) => {
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            for key in keys {
+                let Some(child) = obj.get(key) else {
+                    continue;
+                };
+                let pushed_len = path.len();
+                // Preserve empty segments and whitespace verbatim just as .NET
+                // `JsonConfigurationFileParser` does (`Kestrel::Limits:...` has an empty segment
+                // and never binds to `Kestrel:Limits:...`).
+                for seg in key.split(':') {
+                    path.push(seg.to_ascii_lowercase());
+                }
+                collect_kestrel_header_limits(
+                    child,
+                    path,
+                    depth + 1,
+                    seen_leaves,
+                    duplicate_key,
+                    out,
+                );
+                path.truncate(pushed_len);
+                if duplicate_key.is_some() {
+                    return;
+                }
+            }
         }
-        if child.is_object() {
-            collect_kestrel_header_limits(child, path, depth + 1, seen_leaves, duplicate_key, out);
-        } else {
+        serde_json::Value::Array(arr) => {
+            // .NET `JsonConfigurationFileParser` flattens array elements with numeric indices
+            // (`Feature:0`, `Feature:1`, ...), so `"Feature": [true]` and `"feature": "enabled"`
+            // produce distinct configuration keys.
+            for (idx, elem) in arr.iter().enumerate() {
+                let pushed_len = path.len();
+                path.push(idx.to_string());
+                collect_kestrel_header_limits(
+                    elem,
+                    path,
+                    depth + 1,
+                    seen_leaves,
+                    duplicate_key,
+                    out,
+                );
+                path.truncate(pushed_len);
+                if duplicate_key.is_some() {
+                    return;
+                }
+            }
+        }
+        scalar => {
             if !seen_leaves.insert(path.clone()) {
                 *duplicate_key = Some(path.join(":"));
-                path.truncate(pushed_len);
                 return;
             }
             let refs: Vec<&str> = path.iter().map(String::as_str).collect();
             if refs.as_slice() == ["kestrel", "limits", "maxrequestheaderstotalsize"]
-                && let Some(bytes) = parse_kestrel_header_limit_json_value(child)
+                && let Some(bytes) = parse_kestrel_header_limit_json_value(scalar)
             {
                 out.push(bytes);
             }
         }
-        path.truncate(pushed_len);
     }
 }
 
@@ -1340,5 +1375,34 @@ server:
                 "expected ParseError for {bad}"
             );
         }
+
+        // 5. Array indices flatten to `Feature:0`, so `"Feature": [true]` and `"feature": "enabled"`
+        //    do not collide and Kestrel limits are still extracted; `"Arr": ["a"]` vs `"arr:0": "b"`
+        //    still reports a duplicate key.
+        let arr_non_dup = r#"{
+  "Feature": [true],
+  "feature": "enabled",
+  "Kestrel": { "Limits": { "MaxRequestHeadersTotalSize": 12288 } }
+}"#;
+        let mut arr_ok = FactStore::default();
+        extract("appsettings.json", arr_non_dup.as_bytes(), &mut arr_ok);
+        assert!(arr_ok.diagnostics.is_empty(), "{:?}", arr_ok.diagnostics);
+        assert_eq!(arr_ok.proxies.len(), 1);
+        assert_eq!(arr_ok.proxies[0].effective_header_limit_bytes, Some(12288));
+
+        let arr_dup = r#"{
+  "Arr": ["a"],
+  "arr:0": "b",
+  "Kestrel": { "Limits": { "MaxRequestHeadersTotalSize": 12288 } }
+}"#;
+        let mut arr_bad = FactStore::default();
+        extract("appsettings.json", arr_dup.as_bytes(), &mut arr_bad);
+        assert!(arr_bad.proxies.is_empty());
+        assert!(
+            arr_bad
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::ParseError)
+        );
     }
 }

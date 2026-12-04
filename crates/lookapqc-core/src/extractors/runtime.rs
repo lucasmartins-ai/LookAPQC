@@ -1088,20 +1088,88 @@ fn extract_openssl_run_hint(run_line: &str) -> Option<String> {
         rest = rest[end..].trim_start();
     }
 
-    // Exec-form JSON array `RUN ["apt-get", "install", "-y", "openssl=3.5.0-1"]`.
+    // Exec-form JSON array `RUN ["apt-get", "install", "-y", "openssl=3.5.0-1"]` or
+    // shell-wrapped exec-form `RUN ["sh", "-c", "apt-get install -y libssl3t64=3.5.0-1"]`.
     if rest.starts_with('[')
         && let Ok(arr) = serde_json::from_str::<Vec<String>>(rest)
     {
-        return extract_openssl_from_command_tokens(&arr);
+        return extract_openssl_from_exec_or_shell_tokens(&arr, 0);
     }
 
-    for seg in split_shell_commands(rest) {
+    extract_openssl_from_shell_script(rest, 0)
+}
+
+fn extract_openssl_from_shell_script(script: &str, depth: usize) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    let mut found = None;
+    for seg in split_shell_commands(script) {
         let tokens = split_docker_env_tokens(&seg);
-        if let Some(ver) = extract_openssl_from_command_tokens(&tokens) {
-            return Some(ver);
+        if let Some(ver) = extract_openssl_from_exec_or_shell_tokens(&tokens, depth) {
+            found = Some(ver);
         }
     }
-    None
+    found
+}
+
+fn extract_openssl_from_exec_or_shell_tokens(tokens: &[String], depth: usize) -> Option<String> {
+    if depth >= 4 {
+        return None;
+    }
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = unquote_env_value(&tokens[idx]);
+        let is_env_assign = tok.contains('=')
+            && !tok.starts_with('-')
+            && tok.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if is_env_assign || matches!(tok.as_str(), "env" | "sudo" | "command" | "exec") {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let cmd = unquote_env_value(tokens.get(idx)?);
+    let base_cmd = cmd.rsplit('/').next().unwrap_or(&cmd).to_ascii_lowercase();
+    if matches!(
+        base_cmd.as_str(),
+        "sh" | "bash" | "dash" | "ash" | "zsh" | "ksh"
+    ) {
+        let mut arg_idx = idx + 1;
+        while arg_idx < tokens.len() {
+            let tok = unquote_env_value(&tokens[arg_idx]);
+            if tok == "--" {
+                break;
+            }
+            if tok == "-o" || tok == "+o" {
+                arg_idx += 2;
+                continue;
+            }
+            let is_c_flag = tok == "-c"
+                || (tok.starts_with('-')
+                    && !tok.starts_with("--")
+                    && tok.len() > 1
+                    && tok[1..].bytes().all(|b| b.is_ascii_alphabetic())
+                    && tok[1..].contains('c'));
+            if is_c_flag {
+                if let Some(script_raw) = tokens.get(arg_idx + 1) {
+                    let script = unquote_env_value(script_raw);
+                    return extract_openssl_from_shell_script(&script, depth + 1);
+                }
+                return None;
+            }
+            if !tok.starts_with('-') && !tok.starts_with('+') {
+                break;
+            }
+            arg_idx += 1;
+        }
+        return None;
+    }
+
+    extract_openssl_from_command_tokens(&tokens[idx..])
 }
 
 fn split_shell_commands(input: &str) -> Vec<String> {
@@ -1162,24 +1230,10 @@ fn split_shell_commands(input: &str) -> Vec<String> {
 }
 
 /// Extracts an OpenSSL package version ONLY from an actual package-manager install/upgrade
-/// command (`apt-get install`, `apk add`, `dnf install`, etc.), never from `echo`/`printf`.
+/// command (`apt-get install`, `apk add`, `dnf install`, etc.), never from `echo`/`printf` or
+/// dry-run/simulation invocations (`apt-get -s`, `--simulate`, `--dry-run`, `--download-only`).
 fn extract_openssl_from_command_tokens(tokens: &[String]) -> Option<String> {
-    let mut idx = 0usize;
-    while idx < tokens.len() {
-        let tok = unquote_env_value(&tokens[idx]);
-        let is_env_assign = tok.contains('=')
-            && !tok.starts_with('-')
-            && tok.split_once('=').is_some_and(|(k, _)| {
-                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            });
-        if is_env_assign || matches!(tok.as_str(), "env" | "sudo" | "command" | "exec") {
-            idx += 1;
-            continue;
-        }
-        break;
-    }
-
-    let cmd = unquote_env_value(tokens.get(idx)?);
+    let cmd = unquote_env_value(tokens.first()?);
     let base_cmd = cmd.rsplit('/').next().unwrap_or(&cmd).to_ascii_lowercase();
     let is_pkg_mgr = matches!(
         base_cmd.as_str(),
@@ -1189,16 +1243,74 @@ fn extract_openssl_from_command_tokens(tokens: &[String]) -> Option<String> {
         return None;
     }
 
+    let args = &tokens[1..];
+    // Reject simulation / dry-run / download-only invocations before extracting any package pin.
+    for raw in args {
+        let tok = unquote_env_value(raw);
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--simulate"
+                | "--dry-run"
+                | "--just-print"
+                | "--recon"
+                | "--no-act"
+                | "--assumeno"
+                | "--download-only"
+                | "--downloadonly"
+                | "--print-uris"
+                | "--print"
+        ) {
+            return None;
+        }
+        let is_short_cluster = tok.starts_with('-')
+            && !tok.starts_with("--")
+            && tok.len() > 1
+            && tok[1..].bytes().all(|b| b.is_ascii_alphabetic());
+        if is_short_cluster {
+            let flags = &tok[1..];
+            let is_dry_run_short = match base_cmd.as_str() {
+                "apt" | "apt-get" => flags.contains('s') || flags.contains('d'),
+                "apk" => flags.contains('s'),
+                "zypper" => flags.contains('D'),
+                "pacman" => flags
+                    .chars()
+                    .any(|c| matches!(c, 's' | 'p' | 'w' | 'i' | 'l' | 'g' | 'c')),
+                _ => false,
+            };
+            if is_dry_run_short {
+                return None;
+            }
+        }
+    }
+
     let mut saw_install_action = false;
-    for raw in &tokens[idx + 1..] {
+    for raw in args {
         let tok = unquote_env_value(raw);
         let lower = tok.to_ascii_lowercase();
         if !saw_install_action {
-            if matches!(
-                lower.as_str(),
-                "install" | "add" | "upgrade" | "reinstall" | "dist-upgrade" | "in" | "-s" | "-u"
-            ) || (base_cmd == "pacman" && lower.starts_with("-s"))
-            {
+            let is_install = match base_cmd.as_str() {
+                "apt" | "apt-get" => matches!(
+                    lower.as_str(),
+                    "install" | "upgrade" | "dist-upgrade" | "full-upgrade" | "reinstall"
+                ),
+                "apk" => matches!(lower.as_str(), "add" | "upgrade" | "fix"),
+                "dnf" | "yum" | "microdnf" | "tdnf" => matches!(
+                    lower.as_str(),
+                    "install" | "upgrade" | "update" | "reinstall" | "distro-sync"
+                ),
+                "zypper" => matches!(
+                    lower.as_str(),
+                    "install" | "in" | "update" | "up" | "dup" | "dist-upgrade"
+                ),
+                "pacman" => {
+                    tok.starts_with('-')
+                        && !tok.starts_with("--")
+                        && (tok.contains('S') || tok.contains('U'))
+                }
+                _ => false,
+            };
+            if is_install {
                 saw_install_action = true;
             }
             continue;
@@ -1838,6 +1950,34 @@ RUN apt-get install -y libssl3t64=3.5.0-1
             out_descendant.findings.is_empty(),
             "descendant stage OpenSSL 3.5 upgrade must beat ancestor 3.0 hint: {:?}",
             out_descendant.findings
+        );
+
+        // 5b. Simulated/dry-run `apt-get -s` / `--simulate` / `--dry-run` never confirm OpenSSL,
+        //     while exec-form `RUN ["sh", "-c", "apt-get install -y libssl3t64=3.5.0-1"]` does.
+        let (_, out_sim) = eval_dotnet_tls(
+            r#"
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+RUN apt-get install -y libssl3t64=3.0.13-1
+RUN apt-get -s install libssl3t64=3.5.0-1
+RUN apt-get --simulate install -y libssl3t64=3.5.0-1
+"#,
+        );
+        assert!(
+            out_sim.findings.iter().any(|f| f.rule == "LPQC004"),
+            "simulated apt-get install must not override real 3.0 install: {:?}",
+            out_sim.findings
+        );
+
+        let (_, out_sh_c) = eval_dotnet_tls(
+            r#"
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+RUN ["sh", "-c", "apt-get update && apt-get install -y libssl3t64=3.5.0-1"]
+"#,
+        );
+        assert!(
+            out_sh_c.findings.is_empty(),
+            "exec-form sh -c install must confirm OpenSSL 3.5: {:?}",
+            out_sh_c.findings
         );
 
         // 6. Digest-pinned and prerelease tags never get `RuntimeConfidence::Exact`.

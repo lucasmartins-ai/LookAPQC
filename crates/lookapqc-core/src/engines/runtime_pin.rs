@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::compat::{CompatDb, CompatOwner, CompatVersion};
 use crate::engines::scope::ServiceScopeResolver;
 use crate::model::{
@@ -284,12 +286,43 @@ fn resolve_kex_owner_status(
 
 fn resolve_openssl_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeStatus {
     // Only final runtime stages (or non-Docker manifests) govern OpenSSL behavior.
-    // Prefer the latest stage/line in the final lineage so a descendant stage upgrading OpenSSL
-    // overrides an earlier base-stage install.
+    // Resolve each Dockerfile independently so a descendant stage in `Dockerfile` overrides
+    // its own earlier stage without letting a higher-indexed stage in `Dockerfile.dev` mask
+    // a legacy OpenSSL in `Dockerfile`.
+    let mut by_path: BTreeMap<&str, Vec<&RuntimeFact>> = BTreeMap::new();
+    for &rt in runtimes {
+        if rt.is_final_stage
+            && matches!(rt.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
+        {
+            by_path.entry(rt.span.path.as_str()).or_default().push(rt);
+        }
+    }
+
+    let mut first_compatible: Option<RuntimeStatus> = None;
+    for facts in by_path.values() {
+        let status = resolve_openssl_status_single_file(facts, b);
+        match status {
+            RuntimeStatus::Legacy(_) => return status,
+            RuntimeStatus::Compatible { .. } => {
+                if first_compatible.is_none() {
+                    first_compatible = Some(status);
+                }
+            }
+            RuntimeStatus::Unknown => {}
+        }
+    }
+
+    first_compatible.unwrap_or(RuntimeStatus::Unknown)
+}
+
+fn resolve_openssl_status_single_file(
+    runtimes: &[&RuntimeFact],
+    b: &Boundaries<'_>,
+) -> RuntimeStatus {
     let latest_hint = runtimes
         .iter()
         .copied()
-        .filter(|rt| rt.kind == RuntimeKind::OpenSslHint && rt.is_final_stage)
+        .filter(|rt| rt.kind == RuntimeKind::OpenSslHint)
         .filter_map(|rt| parse_major_minor(&rt.version_raw).map(|v| (v, rt)))
         .max_by_key(|(_, rt)| (rt.stage_index, rt.span.start_line));
     if let Some((version, rt)) = latest_hint {
@@ -297,7 +330,7 @@ fn resolve_openssl_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> Runt
     }
 
     for rt in runtimes {
-        if rt.kind == RuntimeKind::OsBaseImage && rt.is_final_stage {
+        if rt.kind == RuntimeKind::OsBaseImage {
             // Docker pulls digest-pinned references (`image:tag@sha256:...`) strictly by digest,
             // ignoring the tag; never confirm OpenSSL compatibility from an unverified tag.
             if rt.version_raw.contains('@') {
@@ -3123,5 +3156,42 @@ last_verified = "2026-12-04"
             assert_eq!(out_u.findings.len(), 1, "expected LPQC006 for {bad_tag}");
             assert_eq!(out_u.findings[0].rule, "LPQC006");
         }
+    }
+
+    #[test]
+    fn openssl_resolution_does_not_let_dev_dockerfile_stage_mask_prod_legacy() {
+        let db = CompatDb::load_embedded().unwrap();
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let mut s = FactStore::default();
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OpenSslHint,
+            name: "openssl".into(),
+            version_raw: "3.0.13".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 2, 2, 1, 30),
+        });
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OpenSslHint,
+            name: "openssl".into(),
+            version_raw: "3.5.0".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 4,
+            span: SourceSpan::new("Dockerfile.dev", 12, 12, 1, 30),
+        });
+        s.cryptos.push(kex_fact(
+            crate::model::Language::CSharp,
+            "System.Net.Http",
+            "src/Program.cs",
+            false,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert!(
+            out.findings.iter().any(|f| f.rule == "LPQC004"),
+            "Dockerfile.dev higher stage must not mask legacy Dockerfile OpenSSL 3.0: {:?}",
+            out.findings
+        );
     }
 }

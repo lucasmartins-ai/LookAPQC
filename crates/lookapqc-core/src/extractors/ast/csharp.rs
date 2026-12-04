@@ -21,6 +21,27 @@ const NET_HTTP_NS: &[&str] = &["System.Net.Http"];
 const IDENTITY_TOKENS_NS: &[&str] = &["Microsoft.IdentityModel.Tokens"];
 const DATA_ANNOTATIONS_NS: &[&str] = &["System.ComponentModel.DataAnnotations"];
 const DATA_ANNOTATIONS_SCHEMA_NS: &[&str] = &["System.ComponentModel.DataAnnotations.Schema"];
+const KESTREL_CORE_NS: &[&str] = &["Microsoft.AspNetCore.Server.Kestrel.Core"];
+
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CSharpProjectContext {
+    pub(crate) globals: CSharpImports,
+    /// Non-generic type declarations grouped by full namespace (`""` for global namespace)
+    /// across all files in the same unambiguous `.csproj` project.
+    pub(crate) types_by_namespace: HashMap<String, HashSet<String>>,
+}
+
+impl CSharpProjectContext {
+    pub(crate) fn merge_from(&mut self, other: &CSharpProjectContext) {
+        self.globals.merge_from(&other.globals);
+        for (ns, types) in &other.types_by_namespace {
+            self.types_by_namespace
+                .entry(ns.clone())
+                .or_default()
+                .extend(types.iter().cloned());
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct CSharpImports {
@@ -86,6 +107,10 @@ impl CSharpImports {
         self.static_types.contains(fq_type)
     }
 
+    fn is_local_type(&self, type_name: &str) -> bool {
+        self.local_types.contains(type_name)
+    }
+
     /// Resolves a type/qualifier expression against expected namespaces and type name,
     /// supporting `using`, `global using`, aliases (`using X = ...`, both `.` and `::`),
     /// `global::`, FQNs, and local type shadowing.
@@ -145,16 +170,14 @@ struct CSharpConsts {
     member_storage: HashMap<(String, String), ColumnStorage>,
 }
 
-/// Fast-path extractor for project-wide `global using` directives in a C# source file.
-pub(crate) fn extract_global_usings_from_bytes(bytes: &[u8]) -> CSharpImports {
-    let mut out = CSharpImports::default();
+/// Fast-path extractor for project-wide `global using` directives and top-level/namespace
+/// non-generic type declarations in a C# source file.
+pub(crate) fn extract_project_context_from_bytes(bytes: &[u8]) -> CSharpProjectContext {
+    let mut out = CSharpProjectContext::default();
     let Ok(raw_text) = std::str::from_utf8(bytes) else {
         return out;
     };
     let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
-    if !text.contains("global") {
-        return out;
-    }
     let mut parser = tree_sitter::Parser::new();
     if parser
         .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
@@ -166,26 +189,151 @@ pub(crate) fn extract_global_usings_from_bytes(bytes: &[u8]) -> CSharpImports {
         return out;
     };
     let root = tree.root_node();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        if child.kind() == "using_directive" {
-            let cleaned = strip_c_style_comments(node_text(child, text));
-            if strip_keyword(cleaned.trim(), "global").is_some() {
-                parse_using_directive(child, text, &mut out);
-            }
-        }
-    }
+    let mut ns_stack = Vec::new();
+    collect_project_context_node(root, text, 0, &mut ns_stack, &mut out);
     out
 }
 
-pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
-    extract_with_global_usings(rel_path, bytes, None, store);
+fn collect_project_context_node(
+    node: Node<'_>,
+    src: &str,
+    depth: usize,
+    ns_stack: &mut Vec<String>,
+    out: &mut CSharpProjectContext,
+) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
+    match node.kind() {
+        "compilation_unit" => {
+            let base_ns = ns_stack.len();
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                match child.kind() {
+                    "using_directive" => {
+                        let cleaned = strip_c_style_comments(node_text(child, src));
+                        if strip_keyword(cleaned.trim(), "global").is_some() {
+                            parse_using_directive(child, src, &mut out.globals);
+                        }
+                    }
+                    "file_scoped_namespace_declaration" => {
+                        if let Some(name) = child.child_by_field_name("name") {
+                            let ns = compact_ident(node_text(name, src));
+                            if !ns.is_empty() {
+                                ns_stack.push(ns);
+                            }
+                        }
+                        let mut nc = child.walk();
+                        for sub in child.children(&mut nc) {
+                            if Some(sub.id()) != child.child_by_field_name("name").map(|n| n.id()) {
+                                collect_project_context_node(sub, src, depth + 1, ns_stack, out);
+                            }
+                        }
+                    }
+                    _ => collect_project_context_node(child, src, depth + 1, ns_stack, out),
+                }
+            }
+            ns_stack.truncate(base_ns);
+        }
+        "namespace_declaration" => {
+            let ns = node
+                .child_by_field_name("name")
+                .map(|n| compact_ident(node_text(n, src)))
+                .filter(|s| !s.is_empty());
+            if let Some(ref ns_name) = ns {
+                ns_stack.push(ns_name.clone());
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                if child.kind() == "declaration_list" {
+                    collect_project_context_node(child, src, depth + 1, ns_stack, out);
+                }
+            }
+            if ns.is_some() {
+                ns_stack.pop();
+            }
+        }
+        "declaration_list" => {
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_project_context_node(child, src, depth + 1, ns_stack, out);
+            }
+        }
+        "class_declaration"
+        | "struct_declaration"
+        | "record_declaration"
+        | "interface_declaration"
+        | "enum_declaration"
+        | "delegate_declaration" => {
+            if !has_type_parameters(node)
+                && let Some(name) = node.child_by_field_name("name")
+            {
+                let trimmed = node_text(name, src).trim();
+                if !trimmed.is_empty() {
+                    let full_ns = ns_stack.join(".");
+                    out.types_by_namespace
+                        .entry(full_ns)
+                        .or_default()
+                        .insert(trimmed.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
-pub(crate) fn extract_with_global_usings(
+fn has_type_parameters(decl_node: Node<'_>) -> bool {
+    if decl_node.child_by_field_name("type_parameters").is_some() {
+        return true;
+    }
+    let mut cursor = decl_node.walk();
+    decl_node
+        .children(&mut cursor)
+        .any(|c| c.kind() == "type_parameter_list")
+}
+
+fn apply_project_namespace_types(
+    ns_stack: &[String],
+    project_types: Option<&HashMap<String, HashSet<String>>>,
+    imports: &mut CSharpImports,
+) {
+    let Some(types_by_ns) = project_types else {
+        return;
+    };
+    if let Some(global_types) = types_by_ns.get("") {
+        for t in global_types {
+            imports.add_local_type(t);
+        }
+    }
+    let full = ns_stack.join(".");
+    if full.is_empty() {
+        return;
+    }
+    let mut prefix = String::new();
+    for seg in full.split('.') {
+        if seg.is_empty() {
+            continue;
+        }
+        if !prefix.is_empty() {
+            prefix.push('.');
+        }
+        prefix.push_str(seg);
+        if let Some(ns_types) = types_by_ns.get(&prefix) {
+            for t in ns_types {
+                imports.add_local_type(t);
+            }
+        }
+    }
+}
+
+pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    extract_with_project_context(rel_path, bytes, None, store);
+}
+
+pub(crate) fn extract_with_project_context(
     rel_path: &str,
     bytes: &[u8],
-    project_globals: Option<&CSharpImports>,
+    project_ctx: Option<&CSharpProjectContext>,
     store: &mut FactStore,
 ) {
     let Ok(raw_text) = std::str::from_utf8(bytes) else {
@@ -211,11 +359,11 @@ pub(crate) fn extract_with_global_usings(
 
     let root = tree.root_node();
     let mut imports = CSharpImports::default();
-    if let Some(globals) = project_globals {
-        imports.merge_from(globals);
+    if let Some(ctx) = project_ctx {
+        imports.merge_from(&ctx.globals);
     }
-    // Collect root-level `using_directive`s and top-level local types into `imports` first so
-    // namespace-scoped `using` blocks cannot overwrite sibling namespaces' aliases.
+    // Collect root-level `using_directive`s and top-level non-generic local types into `imports`
+    // first so namespace-scoped `using` blocks cannot overwrite sibling namespaces' aliases.
     collect_scope_usings_and_types(root, text, &mut imports);
 
     let mut consts = CSharpConsts::default();
@@ -228,6 +376,8 @@ pub(crate) fn extract_with_global_usings(
     let mut table_stack = Vec::new();
     let mut config_entity_stack = Vec::new();
     let mut method_stack = Vec::new();
+    let mut var_types: HashMap<String, String> = HashMap::new();
+    let project_types = project_ctx.map(|c| &c.types_by_namespace);
 
     walk_csharp_node(
         root,
@@ -235,7 +385,9 @@ pub(crate) fn extract_with_global_usings(
         text,
         0,
         &imports,
+        project_types,
         &consts,
+        &mut var_types,
         &mut ns_stack,
         &mut walk_types,
         &mut table_stack,
@@ -257,8 +409,11 @@ fn collect_scope_usings_and_types(scope_node: Node<'_>, src: &str, imports: &mut
             | "struct_declaration"
             | "record_declaration"
             | "interface_declaration"
-            | "enum_declaration" => {
-                if let Some(name) = child.child_by_field_name("name") {
+            | "enum_declaration"
+            | "delegate_declaration" => {
+                if !has_type_parameters(child)
+                    && let Some(name) = child.child_by_field_name("name")
+                {
                     imports.add_local_type(node_text(name, src));
                 }
             }
@@ -565,7 +720,9 @@ fn walk_csharp_node(
     src: &str,
     depth: usize,
     imports: &CSharpImports,
+    project_types: Option<&HashMap<String, HashSet<String>>>,
     consts: &CSharpConsts,
+    var_types: &mut HashMap<String, String>,
     ns_stack: &mut Vec<String>,
     type_stack: &mut Vec<String>,
     table_stack: &mut Vec<String>,
@@ -581,6 +738,9 @@ fn walk_csharp_node(
     match node.kind() {
         "compilation_unit" => {
             let base_ns_len = ns_stack.len();
+            let mut active_imports = imports.clone();
+            apply_project_namespace_types(ns_stack, project_types, &mut active_imports);
+            let mut unit_vars = var_types.clone();
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 if child.kind() == "file_scoped_namespace_declaration" {
@@ -590,6 +750,7 @@ fn walk_csharp_node(
                         .filter(|s| !s.is_empty());
                     if let Some(ns) = ns_name {
                         ns_stack.push(ns);
+                        apply_project_namespace_types(ns_stack, project_types, &mut active_imports);
                     }
                     // Walk any nested declarations if this grammar attaches them under the node.
                     let mut nc = child.walk();
@@ -600,8 +761,10 @@ fn walk_csharp_node(
                                 rel_path,
                                 src,
                                 depth + 1,
-                                imports,
+                                &active_imports,
+                                project_types,
                                 consts,
+                                &mut unit_vars,
                                 ns_stack,
                                 type_stack,
                                 table_stack,
@@ -618,8 +781,10 @@ fn walk_csharp_node(
                         rel_path,
                         src,
                         depth + 1,
-                        imports,
+                        &active_imports,
+                        project_types,
                         consts,
+                        &mut unit_vars,
                         ns_stack,
                         type_stack,
                         table_stack,
@@ -643,6 +808,7 @@ fn walk_csharp_node(
             }
             let mut ns_imports = imports.clone();
             collect_scope_usings_and_types(node, src, &mut ns_imports);
+            apply_project_namespace_types(ns_stack, project_types, &mut ns_imports);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 walk_csharp_node(
@@ -651,7 +817,9 @@ fn walk_csharp_node(
                     src,
                     depth + 1,
                     &ns_imports,
+                    project_types,
                     consts,
+                    var_types,
                     ns_stack,
                     type_stack,
                     table_stack,
@@ -688,6 +856,11 @@ fn walk_csharp_node(
                     node, rel_path, src, table_name, imports, consts, store,
                 );
             }
+            let mut cls_imports = imports.clone();
+            collect_nested_local_types(node, src, &mut cls_imports);
+            let mut cls_vars = var_types.clone();
+            collect_type_member_var_types(node, src, &mut cls_vars);
+
             let saved_methods = std::mem::take(method_stack);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
@@ -696,8 +869,10 @@ fn walk_csharp_node(
                     rel_path,
                     src,
                     depth + 1,
-                    imports,
+                    &cls_imports,
+                    project_types,
                     consts,
+                    &mut cls_vars,
                     ns_stack,
                     type_stack,
                     table_stack,
@@ -723,6 +898,8 @@ fn walk_csharp_node(
             if let Some(ref m) = m_name {
                 method_stack.push(m.clone());
             }
+            let mut fn_vars = var_types.clone();
+            collect_parameter_list_var_types(node, src, &mut fn_vars);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 walk_csharp_node(
@@ -731,7 +908,9 @@ fn walk_csharp_node(
                     src,
                     depth + 1,
                     imports,
+                    project_types,
                     consts,
+                    &mut fn_vars,
                     ns_stack,
                     type_stack,
                     table_stack,
@@ -745,6 +924,74 @@ fn walk_csharp_node(
                 method_stack.pop();
             }
             return;
+        }
+        "lambda_expression" | "anonymous_method_expression" => {
+            let mut lam_vars = var_types.clone();
+            collect_parameter_list_var_types(node, src, &mut lam_vars);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                walk_csharp_node(
+                    child,
+                    rel_path,
+                    src,
+                    depth + 1,
+                    imports,
+                    project_types,
+                    consts,
+                    &mut lam_vars,
+                    ns_stack,
+                    type_stack,
+                    table_stack,
+                    config_entity_stack,
+                    method_stack,
+                    seen_drafts,
+                    store,
+                );
+            }
+            return;
+        }
+        "block" | "using_statement" | "foreach_statement" => {
+            let mut inner_vars = var_types.clone();
+            if node.kind() == "using_statement" {
+                collect_var_types_from_decl(node, src, &mut inner_vars);
+            } else if node.kind() == "foreach_statement"
+                && let (Some(ty), Some(left)) = (
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("left"),
+                )
+            {
+                record_var_type(
+                    node_text(left, src),
+                    node_text(ty, src),
+                    None,
+                    src,
+                    &mut inner_vars,
+                );
+            }
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                walk_csharp_node(
+                    child,
+                    rel_path,
+                    src,
+                    depth + 1,
+                    imports,
+                    project_types,
+                    consts,
+                    &mut inner_vars,
+                    ns_stack,
+                    type_stack,
+                    table_stack,
+                    config_entity_stack,
+                    method_stack,
+                    seen_drafts,
+                    store,
+                );
+            }
+            return;
+        }
+        "local_declaration_statement" => {
+            collect_var_types_from_decl(node, src, var_types);
         }
         "property_declaration" => {
             if let Some(table_name) = table_stack.last() {
@@ -798,6 +1045,7 @@ fn walk_csharp_node(
                 src,
                 imports,
                 consts,
+                var_types,
                 table_stack.last().map(String::as_str),
                 config_entity_stack.last().and_then(|e| e.as_deref()),
                 enclosing.as_deref(),
@@ -833,6 +1081,7 @@ fn walk_csharp_node(
                 src,
                 imports,
                 consts,
+                var_types,
                 enclosing.as_deref(),
                 store,
             );
@@ -848,7 +1097,9 @@ fn walk_csharp_node(
             src,
             depth + 1,
             imports,
+            project_types,
             consts,
+            var_types,
             ns_stack,
             type_stack,
             table_stack,
@@ -858,6 +1109,179 @@ fn walk_csharp_node(
             store,
         );
     }
+}
+
+fn collect_nested_local_types(type_node: Node<'_>, src: &str, imports: &mut CSharpImports) {
+    let mut cursor = type_node.walk();
+    for child in type_node.children(&mut cursor) {
+        if child.kind() == "declaration_list" {
+            let mut dc = child.walk();
+            for member in child.children(&mut dc) {
+                if matches!(
+                    member.kind(),
+                    "class_declaration"
+                        | "struct_declaration"
+                        | "record_declaration"
+                        | "interface_declaration"
+                        | "enum_declaration"
+                        | "delegate_declaration"
+                ) && !has_type_parameters(member)
+                    && let Some(name) = member.child_by_field_name("name")
+                {
+                    imports.add_local_type(node_text(name, src));
+                }
+            }
+        }
+    }
+}
+
+fn collect_type_member_var_types(
+    type_node: Node<'_>,
+    src: &str,
+    var_types: &mut HashMap<String, String>,
+) {
+    collect_parameter_list_var_types(type_node, src, var_types);
+    let mut cursor = type_node.walk();
+    for child in type_node.children(&mut cursor) {
+        if child.kind() == "declaration_list" {
+            let mut dc = child.walk();
+            for member in child.children(&mut dc) {
+                match member.kind() {
+                    "field_declaration" => collect_var_types_from_decl(member, src, var_types),
+                    "property_declaration" => {
+                        if let (Some(ty), Some(name)) = (
+                            member.child_by_field_name("type"),
+                            member.child_by_field_name("name"),
+                        ) {
+                            record_var_type(
+                                node_text(name, src),
+                                node_text(ty, src),
+                                None,
+                                src,
+                                var_types,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn collect_parameter_list_var_types(
+    owner: Node<'_>,
+    src: &str,
+    var_types: &mut HashMap<String, String>,
+) {
+    let mut cursor = owner.walk();
+    for child in owner.children(&mut cursor) {
+        if child.kind() == "parameter_list" {
+            let mut pc = child.walk();
+            for param in child.named_children(&mut pc) {
+                if param.kind() == "parameter"
+                    && let (Some(ty), Some(name)) = (
+                        param.child_by_field_name("type"),
+                        param.child_by_field_name("name"),
+                    )
+                {
+                    record_var_type(
+                        node_text(name, src),
+                        node_text(ty, src),
+                        None,
+                        src,
+                        var_types,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn collect_var_types_from_decl(
+    parent: Node<'_>,
+    src: &str,
+    var_types: &mut HashMap<String, String>,
+) {
+    let mut cursor = parent.walk();
+    for child in parent.named_children(&mut cursor) {
+        if child.kind() == "variable_declaration"
+            && let Some(ty_node) = child.child_by_field_name("type")
+        {
+            let raw_ty = node_text(ty_node, src);
+            let mut vc = child.walk();
+            for decl in child.named_children(&mut vc) {
+                if decl.kind() == "variable_declarator"
+                    && let Some(name_node) = decl.child_by_field_name("name")
+                {
+                    let init = declarator_initializer(decl);
+                    record_var_type(node_text(name_node, src), raw_ty, init, src, var_types);
+                }
+            }
+        }
+    }
+}
+
+fn record_var_type(
+    raw_name: &str,
+    raw_ty: &str,
+    init: Option<Node<'_>>,
+    src: &str,
+    var_types: &mut HashMap<String, String>,
+) {
+    let name = raw_name.trim().trim_start_matches('@');
+    if name.is_empty() {
+        return;
+    }
+    let ty_trimmed = raw_ty.trim().trim_end_matches('?').trim();
+    if ty_trimmed.is_empty() || ty_trimmed == "dynamic" {
+        return;
+    }
+    if ty_trimmed == "var" {
+        if let Some(init_node) = init {
+            let mut cur = init_node;
+            let mut hops = 0;
+            while cur.kind() == "parenthesized_expression" && hops < 8 {
+                let mut c = cur.walk();
+                let Some(inner) = cur.named_children(&mut c).next() else {
+                    break;
+                };
+                cur = inner;
+                hops += 1;
+            }
+            if cur.kind() == "object_creation_expression"
+                && let Some(t) = cur.child_by_field_name("type")
+            {
+                let inferred = node_text(t, src).trim().trim_end_matches('?').trim();
+                if !inferred.is_empty() {
+                    var_types.insert(name.to_string(), inferred.to_string());
+                }
+            }
+        }
+        return;
+    }
+    var_types.insert(name.to_string(), ty_trimmed.to_string());
+}
+
+fn lookup_var_type<'a>(expr: &str, var_types: &'a HashMap<String, String>) -> Option<&'a str> {
+    let compact: String = expr.chars().filter(|c| !c.is_whitespace()).collect();
+    let norm = compact
+        .strip_prefix("this.")
+        .unwrap_or(&compact)
+        .trim_end_matches(['?', '!'])
+        .trim_start_matches('@');
+    var_types.get(norm).map(String::as_str)
+}
+
+fn is_kestrel_type(decl_ty: &str, expected_type: &str, imports: &CSharpImports) -> bool {
+    if imports.matches_type(decl_ty, KESTREL_CORE_NS, expected_type) {
+        return true;
+    }
+    let compact: String = decl_ty.chars().filter(|c| !c.is_whitespace()).collect();
+    let expr = strip_global_prefix(&compact).trim_end_matches('?');
+    expr == expected_type
+        && !imports.is_local_type(expected_type)
+        && imports.has_namespace_prefix("Microsoft.AspNetCore")
 }
 
 fn format_enclosing_symbol(
@@ -900,6 +1324,7 @@ fn inspect_csharp_invocation(
     src: &str,
     imports: &CSharpImports,
     consts: &CSharpConsts,
+    var_types: &HashMap<String, String>,
     current_table: Option<&str>,
     config_entity: Option<&str>,
     enclosing: Option<&str>,
@@ -1079,9 +1504,9 @@ fn inspect_csharp_invocation(
         return;
     }
 
-    // 6. Kestrel `UseHttps(...)` default TLS usage (unless the arguments contain an active pin).
+    // 6. Kestrel `UseHttps(...)` default TLS usage (unless the arguments contain an unconditional pin).
     if method == "UseHttps"
-        && is_kestrel_use_https_context(receiver_opt.as_deref(), call_node, src, imports)
+        && is_kestrel_use_https_context(receiver_opt.as_deref(), call_node, src, imports, var_types)
     {
         let has_nested_pin =
             args_node.is_some_and(|n| subtree_has_active_tls_pin(n, src, imports, 0));
@@ -1102,17 +1527,25 @@ fn inspect_csharp_invocation(
     }
 
     // 7. `SslStream.AuthenticateAsServer[Async]` / `AuthenticateAsClient[Async]` protocol pins.
+    let ssl_receiver_ok = if let Some(recv) = receiver_opt.as_deref() {
+        if let Some(decl_ty) = lookup_var_type(recv, var_types) {
+            imports.matches_type(decl_ty, NET_SECURITY_NS, "SslStream")
+        } else {
+            let lower = recv.to_ascii_lowercase();
+            imports.has_namespace("System.Net.Security")
+                || lower.contains("sslstream")
+                || lower.contains("ssl_stream")
+        }
+    } else {
+        imports.has_namespace("System.Net.Security")
+    };
     if matches!(
         method,
         "AuthenticateAsServer"
             | "AuthenticateAsServerAsync"
             | "AuthenticateAsClient"
             | "AuthenticateAsClientAsync"
-    ) && (imports.has_namespace("System.Net.Security")
-        || receiver_opt.as_deref().is_some_and(|r| {
-            let lower = r.to_ascii_lowercase();
-            lower.contains("sslstream") || lower.contains("ssl_stream")
-        }))
+    ) && ssl_receiver_ok
     {
         for arg in &args {
             if let Some(proto_pin) = extract_protocol_pin_expr(*arg, src, imports, true) {
@@ -1429,12 +1862,14 @@ fn emit_signing_credentials_fact(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_csharp_assignment(
     assign_node: Node<'_>,
     rel_path: &str,
     src: &str,
     imports: &CSharpImports,
     consts: &CSharpConsts,
+    var_types: &HashMap<String, String>,
     enclosing: Option<&str>,
     store: &mut FactStore,
 ) {
@@ -1454,15 +1889,18 @@ fn inspect_csharp_assignment(
         .next()
         .unwrap_or(lhs_compact.as_str());
 
-    let is_plain_assign = assign_node
+    let op_text = assign_node
         .child_by_field_name("operator")
-        .is_none_or(|op| node_text(op, src).trim() == "=");
+        .map(|op| node_text(op, src).trim())
+        .unwrap_or("=");
+    let is_plain_assign = op_text == "=";
+    // Compound `|=` preserves any existing TLS 1.3 bit, whereas plain `=` and bitwise `&=`
+    // restrict the enabled mask to the RHS (stripping TLS 1.3 if omitted from RHS).
+    let allows_tls12_cap = matches!(op_text, "=" | "&=");
 
     // 1. `EnabledSslProtocols = SslProtocols.Tls12` / `SslProtocols = ...` / `ServicePointManager.SecurityProtocol = ...`
-    // Compound `|=` preserves any existing TLS 1.3 bit, so only plain `=` may report a TLS 1.2 cap
-    // while `|=` still flags deprecated `< TLS 1.2` protocols (`LPQC002`).
     if matches!(lhs_member, "EnabledSslProtocols" | "SslProtocols")
-        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, is_plain_assign)
+        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, allows_tls12_cap)
     {
         store.cryptos.push(CryptoFact {
             language: Language::CSharp,
@@ -1481,7 +1919,7 @@ fn inspect_csharp_assignment(
     if lhs_member == "SecurityProtocol"
         && (lhs_compact.ends_with("ServicePointManager.SecurityProtocol")
             || imports.has_static_type("System.Net.ServicePointManager"))
-        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, is_plain_assign)
+        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, allows_tls12_cap)
     {
         store.cryptos.push(CryptoFact {
             language: Language::CSharp,
@@ -1516,7 +1954,7 @@ fn inspect_csharp_assignment(
     // 3. Kestrel code header limit (`options.Limits.MaxRequestHeadersTotalSize = 65536`).
     if lhs_member == "MaxRequestHeadersTotalSize"
         && is_plain_assign
-        && is_kestrel_limits_context(assign_node, &lhs_compact, src, imports)
+        && is_kestrel_limits_context(assign_node, &lhs_compact, src, imports, var_types)
         && let Some(bytes) = eval_csharp_usize_expr(rhs, src, consts)
         && bytes > 0
         && bytes <= i32::MAX as usize
@@ -1691,16 +2129,20 @@ fn is_kestrel_use_https_context(
     call_node: Node<'_>,
     src: &str,
     imports: &CSharpImports,
+    var_types: &HashMap<String, String>,
 ) -> bool {
     if has_enclosing_kestrel_listener_call(call_node, src) {
         return true;
     }
-    if imports.has_namespace_prefix("Microsoft.AspNetCore")
-        && let Some(recv) = receiver_opt
-    {
-        let lower = recv.to_ascii_lowercase();
-        if lower.contains("listen") || lower.contains("kestrel") {
-            return true;
+    if let Some(recv) = receiver_opt {
+        if let Some(decl_ty) = lookup_var_type(recv, var_types) {
+            return is_kestrel_type(decl_ty, "ListenOptions", imports);
+        }
+        if imports.has_namespace_prefix("Microsoft.AspNetCore") {
+            let lower = recv.to_ascii_lowercase();
+            if lower.contains("listen") || lower.contains("kestrel") {
+                return true;
+            }
         }
     }
     false
@@ -1742,6 +2184,7 @@ fn is_kestrel_limits_context(
     lhs_compact: &str,
     src: &str,
     imports: &CSharpImports,
+    var_types: &HashMap<String, String>,
 ) -> bool {
     // 1. Direct `new KestrelServerLimits { MaxRequestHeadersTotalSize = ... }` initializer.
     if let Some(init) = assign_node.parent()
@@ -1755,7 +2198,7 @@ fn is_kestrel_limits_context(
             .rsplit('.')
             .next()
             .unwrap_or(ty_txt);
-        if simple == "KestrelServerLimits" {
+        if simple == "KestrelServerLimits" && !imports.is_local_type("KestrelServerLimits") {
             return true;
         }
     }
@@ -1765,14 +2208,26 @@ fn is_kestrel_limits_context(
         return true;
     }
 
-    // 3. `options.Limits.MaxRequestHeadersTotalSize` with ASP.NET Core / Kestrel namespace imported.
+    // 3. Declared receiver type (`KestrelServerLimits limits` or `KestrelServerOptions opts`).
+    if let Some(recv) = lhs_compact.strip_suffix(".MaxRequestHeadersTotalSize") {
+        if let Some(decl_ty) = lookup_var_type(recv, var_types) {
+            return is_kestrel_type(decl_ty, "KestrelServerLimits", imports);
+        }
+        if let Some(base) = recv.strip_suffix(".Limits")
+            && let Some(decl_ty) = lookup_var_type(base, var_types)
+        {
+            return is_kestrel_type(decl_ty, "KestrelServerOptions", imports);
+        }
+    }
+
+    // 4. `options.Limits.MaxRequestHeadersTotalSize` with ASP.NET Core / Kestrel namespace imported.
     if lhs_compact.ends_with(".Limits.MaxRequestHeadersTotalSize")
         && imports.has_namespace_prefix("Microsoft.AspNetCore")
     {
         return true;
     }
 
-    // 4. Direct Kestrel namespace import with `Limits` or `Kestrel` qualifier.
+    // 5. Direct Kestrel namespace import with `Limits` or `Kestrel` qualifier.
     imports.has_namespace_prefix("Microsoft.AspNetCore.Server.Kestrel")
         && (lhs_compact.contains("Limits.") || lhs_compact.contains("Kestrel"))
 }
@@ -1787,21 +2242,39 @@ fn subtree_has_active_tls_pin(
         return false;
     }
     match node.kind() {
+        // Conditional / coalescing branches (`handler ?? new HttpClientHandler { ... }`, `c ? a : b`,
+        // `if`, `switch`) leave a non-pinned execution path active, so never suppress default TLS.
+        "conditional_expression"
+        | "coalesce_expression"
+        | "switch_expression"
+        | "switch_statement"
+        | "if_statement"
+        | "catch_clause" => return false,
+        "binary_expression" => {
+            if node
+                .child_by_field_name("operator")
+                .is_some_and(|op| node_text(op, src).trim() == "??")
+            {
+                return false;
+            }
+        }
         "assignment_expression" => {
             if let (Some(lhs), Some(rhs)) = (
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
             ) {
-                let is_plain_assign = node
+                let op_text = node
                     .child_by_field_name("operator")
-                    .is_none_or(|op| node_text(op, src).trim() == "=");
+                    .map(|op| node_text(op, src).trim())
+                    .unwrap_or("=");
+                let allows_tls12_cap = matches!(op_text, "=" | "&=");
                 let lhs_txt: String = node_text(lhs, src)
                     .chars()
                     .filter(|c| !c.is_whitespace())
                     .collect();
                 let member = lhs_txt.rsplit('.').next().unwrap_or(&lhs_txt);
                 if matches!(member, "SslProtocols" | "EnabledSslProtocols")
-                    && extract_protocol_pin_expr(rhs, src, imports, is_plain_assign).is_some()
+                    && extract_protocol_pin_expr(rhs, src, imports, allows_tls12_cap).is_some()
                 {
                     return true;
                 }
@@ -1942,7 +2415,13 @@ fn extract_literal_cipher_suites(node: Node<'_>, src: &str) -> Option<Vec<String
     Some(suites)
 }
 
-fn parse_direct_tls_cipher_suite(node: Node<'_>, src: &str) -> Option<String> {
+fn parse_direct_tls_cipher_suite(mut node: Node<'_>, src: &str) -> Option<String> {
+    let mut unwrap_depth = 0;
+    while node.kind() == "parenthesized_expression" && unwrap_depth < 16 {
+        let mut c = node.walk();
+        node = node.named_children(&mut c).next()?;
+        unwrap_depth += 1;
+    }
     if node.kind() == "member_access_expression" {
         let txt: String = node_text(node, src)
             .chars()
@@ -2989,8 +3468,17 @@ fn inspect_efcore_fluent_has_max_length(
     let entity_name = chained_entity
         .or(enclosing_entity)
         .or_else(|| config_entity.map(str::to_string));
+    let same_entity_method_to_table = if chained_to_table.is_none() && enclosing_to_table.is_none()
+    {
+        entity_name.as_deref().and_then(|target| {
+            find_entity_to_table_in_enclosing_method(call_node, target, src, consts)
+        })
+    } else {
+        None
+    };
     let table_name = chained_to_table
         .or(enclosing_to_table)
+        .or(same_entity_method_to_table)
         .or_else(|| entity_name.clone())
         .or_else(|| current_table.map(str::to_string))
         .unwrap_or_else(|| "Entity".to_string());
@@ -3241,6 +3729,132 @@ fn find_to_table_in_block(
         }
     }
     None
+}
+
+/// Scans the enclosing method (`OnModelCreating`) for a separate statement configuring `ToTable`
+/// on the exact same entity (`modelBuilder.Entity<Target>().ToTable("...")` or
+/// `modelBuilder.Entity<Target>(e => { e.ToTable("..."); })`), never bleeding across entities.
+fn find_entity_to_table_in_enclosing_method(
+    start_node: Node<'_>,
+    target_entity: &str,
+    src: &str,
+    consts: &CSharpConsts,
+) -> Option<String> {
+    let mut cur = start_node.parent();
+    let mut hops = 0;
+    while let Some(n) = cur {
+        if hops > 32 {
+            break;
+        }
+        if matches!(n.kind(), "method_declaration" | "local_function_statement") {
+            let body = n.child_by_field_name("body")?;
+            return scan_method_for_entity_to_table(body, target_entity, src, consts, 0);
+        }
+        cur = n.parent();
+        hops += 1;
+    }
+    None
+}
+
+fn scan_method_for_entity_to_table(
+    node: Node<'_>,
+    target_entity: &str,
+    src: &str,
+    consts: &CSharpConsts,
+    depth: usize,
+) -> Option<String> {
+    if depth >= 24 {
+        return None;
+    }
+    if node.kind() == "invocation_expression"
+        && let Some(f) = node.child_by_field_name("function")
+    {
+        let (_, m) = split_invocation_target(f, src);
+        if m == "ToTable" {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(collect_argument_nodes)
+                .unwrap_or_default();
+            if let Some(a0) = args.first()
+                && let Some(table) = resolve_csharp_string(*a0, src, consts)
+                && !table.trim().is_empty()
+                && to_table_targets_entity(node, f, target_entity, src, consts)
+            {
+                return Some(table);
+            }
+        }
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(found) =
+            scan_method_for_entity_to_table(child, target_entity, src, consts, depth + 1)
+        {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn to_table_targets_entity(
+    to_table_call: Node<'_>,
+    to_table_fn: Node<'_>,
+    target_entity: &str,
+    src: &str,
+    consts: &CSharpConsts,
+) -> bool {
+    // 1. Chained form: `modelBuilder.Entity<Target>().ToTable("...")`.
+    let mut cur_expr = to_table_fn.child_by_field_name("expression");
+    let mut hops = 0;
+    while let Some(expr) = cur_expr {
+        if hops > 8 {
+            break;
+        }
+        if expr.kind() != "invocation_expression" {
+            break;
+        }
+        let Some(f) = expr.child_by_field_name("function") else {
+            break;
+        };
+        let (_, m) = split_invocation_target(f, src);
+        if m == "Entity" {
+            let args = expr
+                .child_by_field_name("arguments")
+                .map(collect_argument_nodes)
+                .unwrap_or_default();
+            return extract_entity_call_target(f, &args, src, consts).as_deref()
+                == Some(target_entity);
+        }
+        cur_expr = f.child_by_field_name("expression");
+        hops += 1;
+    }
+
+    // 2. Lambda form: `modelBuilder.Entity<Target>(e => { e.ToTable("..."); })`.
+    let mut cur = to_table_call.parent();
+    let mut up = 0;
+    while let Some(p) = cur {
+        if up > 16 {
+            break;
+        }
+        if p.kind() == "lambda_expression" {
+            if let Some(inv) = find_enclosing_invocation_for_arg(p)
+                && let Some(f) = inv.child_by_field_name("function")
+            {
+                let (_, m) = split_invocation_target(f, src);
+                if m == "Entity" {
+                    let args = inv
+                        .child_by_field_name("arguments")
+                        .map(collect_argument_nodes)
+                        .unwrap_or_default();
+                    return extract_entity_call_target(f, &args, src, consts).as_deref()
+                        == Some(target_entity);
+                }
+            }
+            return false;
+        }
+        cur = p.parent();
+        up += 1;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -4231,6 +4845,198 @@ class Comp { void F(CompositeMLDsaAlgorithm alg) { CompositeMLDsa.GenerateKey(al
                 .any(|f| f.primary.path == "svc-b/NoImport.cs"),
             "svc-a GlobalUsings.cs must not bleed into svc-b: {:?}",
             rep.findings
+        );
+    }
+
+    #[test]
+    fn csharp_delta_regressions_arity_typed_receivers_bitand_parens_coalesce_totable_and_cross_file_shadowing()
+     {
+        // 1. Generic `class RSA<T>` does NOT shadow non-generic `System.Security.Cryptography.RSA`.
+        let gen_cs = r#"
+using System.Security.Cryptography;
+namespace App {
+    public class RSA<T> {}
+    public class Svc { void Sign() { RSA.Create(2048); } }
+}
+"#;
+        let gen_store = extract_cs(gen_cs);
+        assert!(
+            gen_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "RSA.Create" && c.algorithm == "RSA"),
+            "generic class RSA<T> must not shadow RSA.Create: {:?}",
+            gen_store.cryptos
+        );
+
+        // 2. Typed `System.Net.Security.SslStream stream` without `using System.Net.Security;`
+        //    still detects `stream.AuthenticateAsClient(..., SslProtocols.Tls11, false)`.
+        let ssl_cs = r#"
+using System.Security.Authentication;
+class Client {
+    void Connect(System.Net.Security.SslStream stream) {
+        stream.AuthenticateAsClient("host", null, SslProtocols.Tls11, false);
+    }
+}
+"#;
+        let ssl_store = extract_cs(ssl_cs);
+        assert!(
+            ssl_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "SslStream.AuthenticateAsClient"
+                    && c.algorithm == "TLSv1.1"),
+            "typed SslStream parameter must emit TLSv1.1 pin: {:?}",
+            ssl_store.cryptos
+        );
+
+        // 3. Bitwise `&=` with `SslProtocols.Tls12` strips TLS 1.3 and reports TLSv1.2 cap.
+        let bitand_cs = r#"
+using System.Net.Security;
+using System.Security.Authentication;
+class TlsCfg {
+    void Apply(SslServerAuthenticationOptions opts) {
+        opts.EnabledSslProtocols &= SslProtocols.Tls12;
+    }
+}
+"#;
+        let bitand_store = extract_cs(bitand_cs);
+        assert!(
+            bitand_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "EnabledSslProtocols" && c.algorithm == "TLSv1.2"),
+            "&= SslProtocols.Tls12 must emit TLSv1.2 cap: {:?}",
+            bitand_store.cryptos
+        );
+
+        // 4. Parenthesized TLS 1.3 literal suite in `CipherSuitesPolicy` is not flagged as a pin.
+        let paren_cs = r#"
+using System.Net.Security;
+class Policy {
+    CipherSuitesPolicy Build() => new CipherSuitesPolicy(new[] { (TlsCipherSuite.TLS_AES_128_GCM_SHA256) });
+}
+"#;
+        let paren_store = extract_cs(paren_cs);
+        assert!(
+            !paren_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "CipherSuitesPolicy"),
+            "parenthesized TLS 1.3 cipher suite must not emit CipherSuitesPolicy pin: {:?}",
+            paren_store.cryptos
+        );
+
+        // 5. Conditional / null-coalescing handler fallback does not suppress default `HttpClient`.
+        let coal_cs = r#"
+using System.Net.Http;
+using System.Security.Authentication;
+class Api {
+    HttpClient Build(HttpMessageHandler? handler) =>
+        new HttpClient(handler ?? new HttpClientHandler { SslProtocols = SslProtocols.Tls12 });
+}
+"#;
+        let coal_store = extract_cs(coal_cs);
+        assert!(
+            coal_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "HttpClient" && c.algorithm == "default"),
+            "coalescing fallback pin must not suppress default HttpClient: {:?}",
+            coal_store.cryptos
+        );
+        assert!(
+            coal_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "SslProtocols" && c.algorithm == "TLSv1.2"),
+            "fallback pin must still be reported: {:?}",
+            coal_store.cryptos
+        );
+
+        // 6. Typed Kestrel helpers (`ListenOptions options` -> `options.UseHttps()`,
+        //    `KestrelServerLimits limits` -> `limits.MaxRequestHeadersTotalSize = 8192`).
+        let kestrel_cs = r#"
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+class KestrelHelpers {
+    void ConfigureEndpoint(ListenOptions options) {
+        options.UseHttps();
+    }
+    void ConfigureLimits(KestrelServerLimits limits) {
+        limits.MaxRequestHeadersTotalSize = 8192;
+    }
+}
+"#;
+        let kestrel_store = extract_cs(kestrel_cs);
+        assert!(
+            kestrel_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "ListenOptions.UseHttps"),
+            "typed ListenOptions helper must emit ListenOptions.UseHttps: {:?}",
+            kestrel_store.cryptos
+        );
+        assert!(
+            kestrel_store
+                .proxies
+                .iter()
+                .any(|p| p.system == ProxySystem::Kestrel
+                    && p.effective_header_limit_bytes == Some(8192)),
+            "typed KestrelServerLimits helper must emit Kestrel header limit: {:?}",
+            kestrel_store.proxies
+        );
+
+        // 7. Separate `Entity<Entry>().ToTable("auth_sessions")` statement in `OnModelCreating`
+        //    correlates to `Entity<Entry>().Property(x => x.Signature).HasMaxLength(256)`.
+        let ef_same_cs = r#"
+using Microsoft.EntityFrameworkCore;
+class Entry { public string Signature { get; set; } = ""; }
+class AppDb : DbContext {
+    protected override void OnModelCreating(ModelBuilder modelBuilder) {
+        modelBuilder.Entity<Entry>().ToTable("auth_sessions");
+        modelBuilder.Entity<Entry>().Property(x => x.Signature).HasMaxLength(256);
+    }
+}
+"#;
+        let ef_same_store = extract_cs(ef_same_cs);
+        let sig_col = ef_same_store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "Signature")
+            .expect("Signature column present");
+        assert_eq!(sig_col.table_name, "auth_sessions");
+        assert_eq!(sig_col.confidence, crate::model::ArtifactConfidence::High);
+
+        // 8. Cross-file local type `App.MLDsa` shadows `global using System.Security.Cryptography`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("App.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("GlobalUsings.cs"),
+            "global using System.Security.Cryptography;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("CustomMLDsa.cs"),
+            "namespace App { public class MLDsa { public static void GenerateKey() {} } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Caller.cs"),
+            "namespace App { class Caller { void F() { MLDsa.GenerateKey(); } } }\n",
+        )
+        .unwrap();
+        let rep = crate::scan_repo(dir.path(), &crate::LookapqcConfig::default(), None).unwrap();
+        assert!(
+            !rep.assets
+                .iter()
+                .any(|a| a.readiness == ReadinessStatus::QuantumSafe),
+            "cross-file local App.MLDsa must shadow global using System.Security.Cryptography: {:?}",
+            rep.assets
         );
     }
 }

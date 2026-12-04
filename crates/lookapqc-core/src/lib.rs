@@ -66,22 +66,17 @@ pub fn scan_repo_with_overrides(
         }
     }
 
-    // Collect project-scoped C# `global using` directives (keyed by nearest ancestor `*.csproj`
-    // directory, falling back to repo root) when C# source files are present.
-    let csharp_globals_by_root =
-        collect_csharp_project_globals(root, &walk_output.files, overrides);
+    // Collect project-scoped C# `global using` directives and cross-file namespace type
+    // declarations (keyed by nearest ancestor `*.csproj` directory when unambiguous) when C#
+    // source files are present. Oversized overrides are excluded before cross-file collection.
+    let csharp_context =
+        collect_csharp_project_context(root, &walk_output.files, overrides, config);
 
     let results: Vec<(FactStore, Option<ScanDiagnostic>)> = walk_output
         .files
         .par_iter()
         .map(|file| {
-            let max_bytes = if file.kind.is_cert_or_key() {
-                walker::MAX_CERT_FILE_BYTES
-            } else {
-                config.scan.max_file_bytes
-            };
-            if let Some(overridden) = overrides.get(&file.rel_path)
-                && overridden.len() > max_bytes
+            if let Some((override_len, max_bytes)) = override_exceeds_limit(file, overrides, config)
             {
                 return (
                     FactStore::default(),
@@ -91,21 +86,19 @@ pub fn scan_repo_with_overrides(
                         kind: DiagnosticKind::FileTooLarge,
                         message: format!(
                             "override size {} bytes exceeds limit of {} bytes",
-                            overridden.len(),
-                            max_bytes
+                            override_len, max_bytes
                         ),
                     }),
                 );
             }
-            if file.kind == walker::FileKind::CSharp && !csharp_globals_by_root.is_empty() {
+            if file.kind == walker::FileKind::CSharp && !csharp_context.is_empty() {
                 let bytes = effective_file_bytes(root, file, overrides);
-                let globals =
-                    lookup_csharp_project_globals(&file.rel_path, &csharp_globals_by_root);
+                let proj_ctx = csharp_context.lookup(&file.rel_path);
                 let mut fstore = FactStore::default();
-                extractors::ast::csharp::extract_with_global_usings(
+                extractors::ast::csharp::extract_with_project_context(
                     &file.rel_path,
                     bytes,
-                    globals,
+                    proj_ctx,
                     &mut fstore,
                 );
                 return (fstore, None);
@@ -132,6 +125,7 @@ pub fn scan_repo_with_overrides(
         .filter(|f| {
             f.kind == walker::FileKind::RuntimeManifest
                 && extractors::manifests::dotnet::is_dotnet_manifest_path(&f.rel_path)
+                && override_exceeds_limit(f, overrides, config).is_none()
         })
         .map(|f| {
             (
@@ -150,6 +144,22 @@ pub fn scan_repo_with_overrides(
     engines::correlate(&store, config, &db, timestamp)
 }
 
+fn override_exceeds_limit(
+    file: &walker::WalkedFile,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    config: &LookapqcConfig,
+) -> Option<(usize, usize)> {
+    let max_bytes = if file.kind.is_cert_or_key() {
+        walker::MAX_CERT_FILE_BYTES
+    } else {
+        config.scan.max_file_bytes
+    };
+    overrides
+        .get(&file.rel_path)
+        .filter(|b| b.len() > max_bytes)
+        .map(|b| (b.len(), max_bytes))
+}
+
 fn effective_file_bytes<'a>(
     root: &Path,
     file: &'a walker::WalkedFile,
@@ -165,58 +175,83 @@ fn effective_file_bytes<'a>(
     }
 }
 
-fn collect_csharp_project_globals(
+#[derive(Default)]
+struct CSharpProjectContextMap {
+    /// Count of `*.csproj` files in each directory; directories with `> 1` project have ambiguous
+    /// MSBuild `<Compile>` item sets so cross-file `global using` and type merging is disabled.
+    csproj_count_by_dir: BTreeMap<String, usize>,
+    by_root: BTreeMap<String, extractors::ast::csharp::CSharpProjectContext>,
+}
+
+impl CSharpProjectContextMap {
+    fn is_empty(&self) -> bool {
+        self.by_root.is_empty()
+    }
+
+    fn resolve_unambiguous_root(&self, rel_path: &str) -> Option<String> {
+        let dir = engines::scope::dir_of(rel_path);
+        if let Some((cs_dir, &count)) = self
+            .csproj_count_by_dir
+            .iter()
+            .filter(|(cs_dir, _)| engines::scope::is_ancestor_dir(cs_dir, dir))
+            .max_by_key(|(cs_dir, _)| cs_dir.len())
+        {
+            if count > 1 {
+                None
+            } else {
+                Some(cs_dir.clone())
+            }
+        } else {
+            Some(String::new())
+        }
+    }
+
+    fn lookup(&self, rel_path: &str) -> Option<&extractors::ast::csharp::CSharpProjectContext> {
+        let proj_root = self.resolve_unambiguous_root(rel_path)?;
+        self.by_root.get(&proj_root)
+    }
+}
+
+fn collect_csharp_project_context(
     root: &Path,
     files: &[walker::WalkedFile],
     overrides: &BTreeMap<String, Vec<u8>>,
-) -> BTreeMap<String, extractors::ast::csharp::CSharpImports> {
+    config: &LookapqcConfig,
+) -> CSharpProjectContextMap {
+    let mut map = CSharpProjectContextMap::default();
     let has_cs = files.iter().any(|f| f.kind == walker::FileKind::CSharp);
     if !has_cs {
-        return BTreeMap::new();
+        return map;
     }
-    let csproj_dirs: Vec<&str> = files
-        .iter()
-        .filter(|f| {
-            f.kind == walker::FileKind::RuntimeManifest
-                && f.rel_path.to_ascii_lowercase().ends_with(".csproj")
-        })
-        .map(|f| engines::scope::dir_of(&f.rel_path))
-        .collect();
 
-    let project_root_for = |rel_path: &str| -> String {
-        let dir = engines::scope::dir_of(rel_path);
-        csproj_dirs
-            .iter()
-            .copied()
-            .filter(|cs_dir| engines::scope::is_ancestor_dir(cs_dir, dir))
-            .max_by_key(|cs_dir| cs_dir.len())
-            .unwrap_or("")
-            .to_string()
-    };
+    for f in files {
+        if f.kind == walker::FileKind::RuntimeManifest
+            && f.rel_path.to_ascii_lowercase().ends_with(".csproj")
+        {
+            *map.csproj_count_by_dir
+                .entry(engines::scope::dir_of(&f.rel_path).to_string())
+                .or_insert(0) += 1;
+        }
+    }
 
-    let mut by_root: BTreeMap<String, extractors::ast::csharp::CSharpImports> = BTreeMap::new();
     for file in files {
         if file.kind != walker::FileKind::CSharp {
             continue;
         }
+        if override_exceeds_limit(file, overrides, config).is_some() {
+            continue;
+        }
+        let Some(proj_root) = map.resolve_unambiguous_root(&file.rel_path) else {
+            continue;
+        };
         let bytes = effective_file_bytes(root, file, overrides);
-        let globals = extractors::ast::csharp::extract_global_usings_from_bytes(bytes);
-        let proj_root = project_root_for(&file.rel_path);
-        by_root.entry(proj_root).or_default().merge_from(&globals);
+        let file_ctx = extractors::ast::csharp::extract_project_context_from_bytes(bytes);
+        map.by_root
+            .entry(proj_root)
+            .or_default()
+            .merge_from(&file_ctx);
     }
-    by_root
-}
-
-fn lookup_csharp_project_globals<'a>(
-    rel_path: &str,
-    by_root: &'a BTreeMap<String, extractors::ast::csharp::CSharpImports>,
-) -> Option<&'a extractors::ast::csharp::CSharpImports> {
-    let dir = engines::scope::dir_of(rel_path);
-    by_root
-        .iter()
-        .filter(|(proj_root, _)| engines::scope::is_ancestor_dir(proj_root, dir))
-        .max_by_key(|(proj_root, _)| proj_root.len())
-        .map(|(_, imp)| imp)
+    map
 }
 
 fn has_backslash_component(root: &Path, abs_path: &Path) -> bool {
@@ -309,5 +344,85 @@ mod tests {
             scan_repo_with_overrides(dir.path(), &LookapqcConfig::default(), &overrides, None)
                 .unwrap_err();
         assert!(matches!(err, CoreError::InvalidRootPath { .. }));
+    }
+
+    #[test]
+    fn oversized_override_is_excluded_from_cross_file_csharp_and_dotnet_cpm() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("App.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup><ItemGroup><PackageReference Include=\"Microsoft.IdentityModel.Tokens\" /></ItemGroup></Project>",
+        )
+        .unwrap();
+        fs::write(dir.path().join("GlobalUsings.cs"), "// small\n").unwrap();
+        fs::write(
+            dir.path().join("Signer.cs"),
+            "class S { void F() { RSA.Create(2048); } }\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("Directory.Packages.props"), "<Project />\n").unwrap();
+
+        let mut cfg = LookapqcConfig::default();
+        cfg.scan.max_file_bytes = 256;
+
+        let mut oversized_cs = b"global using System.Security.Cryptography;\n".to_vec();
+        oversized_cs.extend(std::iter::repeat_n(b' ', 400));
+        let mut oversized_cpm = br#"<Project><ItemGroup><PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" /></ItemGroup></Project>"#.to_vec();
+        oversized_cpm.extend(std::iter::repeat_n(b' ', 400));
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("GlobalUsings.cs".to_string(), oversized_cs);
+        overrides.insert("Directory.Packages.props".to_string(), oversized_cpm);
+
+        let rep = scan_repo_with_overrides(dir.path(), &cfg, &overrides, None).unwrap();
+        assert!(
+            rep.diagnostics
+                .iter()
+                .any(|d| d.path == "GlobalUsings.cs" && d.kind == DiagnosticKind::FileTooLarge)
+        );
+        assert!(rep.diagnostics.iter().any(
+            |d| d.path == "Directory.Packages.props" && d.kind == DiagnosticKind::FileTooLarge
+        ));
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.primary.path == "Signer.cs" && f.rule == "LPQC008"),
+            "oversized GlobalUsings.cs override must not supply global using to Signer.cs: {:?}",
+            rep.findings
+        );
+    }
+
+    #[test]
+    fn shared_dir_multiple_csproj_does_not_bleed_global_usings() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("A.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("B.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("GlobalA.cs"),
+            "global using MyRsa = System.Security.Cryptography.RSA;\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("CodeB.cs"),
+            "class CodeB { void Run() { MyRsa.Create(2048); } }\n",
+        )
+        .unwrap();
+
+        let rep = scan_repo(dir.path(), &LookapqcConfig::default(), None).unwrap();
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.primary.path == "CodeB.cs" && f.rule == "LPQC008"),
+            "multiple .csproj in same folder must not share global using aliases: {:?}",
+            rep.findings
+        );
     }
 }
