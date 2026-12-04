@@ -2,6 +2,7 @@ pub mod nginx;
 pub mod openssh;
 pub mod pem;
 pub mod runtime;
+pub mod schema;
 
 use std::path::Path;
 
@@ -25,6 +26,9 @@ pub fn extract_file(repo_root: &Path, file: &WalkedFile) -> FactStore {
         }
         FileKind::PemOrCert | FileKind::DerCert | FileKind::SshPublicKey => {
             pem::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+        }
+        FileKind::SqlSchema | FileKind::PrismaSchema => {
+            schema::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
         }
         _ => {}
     }
