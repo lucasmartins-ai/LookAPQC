@@ -1,0 +1,830 @@
+//! Shared JCA/JSSE/JWT classifier tables, import tracking, and constant-resolution helpers
+//! used by the Java, Kotlin, and Scala AST extractors.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
+
+use crate::compat::{CompatDb, CompatOwner};
+use crate::model::CryptoPurpose;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JcaClassification {
+    pub purpose: CryptoPurpose,
+    pub algorithm: String,
+    pub is_explicit_pin: bool,
+    pub is_quantum_safe: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JwtLibraryKind {
+    Jjwt,
+    Auth0,
+    Nimbus,
+    SpringSecurity,
+}
+
+impl JwtLibraryKind {
+    pub fn canonical_library(self) -> &'static str {
+        match self {
+            Self::Jjwt => "io.jsonwebtoken:jjwt-api",
+            Self::Auth0 => "com.auth0:java-jwt",
+            Self::Nimbus => "com.nimbusds:nimbus-jose-jwt",
+            Self::SpringSecurity => "org.springframework.security:spring-security-oauth2-jose",
+        }
+    }
+}
+
+/// Classifies a JCA/JSSE `getInstance(alg)` call for `KeyPairGenerator`, `Signature`,
+/// `KeyAgreement`, `KEM`, `Cipher`, and `SSLContext`. Returns `None` for unknown classes
+/// or unknown/untracked algorithms.
+pub fn classify_jca(class_name: &str, alg_literal: &str) -> Option<JcaClassification> {
+    let simple_class = class_name
+        .trim()
+        .rsplit('.')
+        .next()
+        .unwrap_or(class_name.trim());
+    let alg = alg_literal.trim();
+    if simple_class.is_empty() || alg.is_empty() {
+        return None;
+    }
+
+    match simple_class {
+        "KeyPairGenerator" => classify_key_pair_generator(alg),
+        "Signature" => classify_signature(alg),
+        "KeyAgreement" => classify_key_agreement(alg),
+        "KEM" => classify_kem(alg),
+        "Cipher" => classify_cipher(alg),
+        "SSLContext" => classify_ssl_context(alg),
+        _ => None,
+    }
+}
+
+fn canonical_pqc_sig(alg: &str) -> Option<String> {
+    let upper = alg.to_ascii_uppercase();
+    if upper == "ML-DSA" || upper == "MLDSA" {
+        return Some("ML-DSA".to_string());
+    }
+    if upper.starts_with("ML-DSA-") {
+        return Some(upper);
+    }
+    if let Some(rest) = upper.strip_prefix("MLDSA")
+        && matches!(rest, "44" | "65" | "87")
+    {
+        return Some(format!("ML-DSA-{rest}"));
+    }
+    if upper == "SLH-DSA" || upper == "SLHDSA" {
+        return Some("SLH-DSA".to_string());
+    }
+    if upper.starts_with("SLH-DSA-") {
+        return Some(alg.to_string());
+    }
+    None
+}
+
+fn canonical_pqc_kem(alg: &str) -> Option<String> {
+    let upper = alg.to_ascii_uppercase();
+    if upper == "ML-KEM" || upper == "MLKEM" {
+        return Some("ML-KEM".to_string());
+    }
+    if upper.starts_with("ML-KEM-") {
+        return Some(upper);
+    }
+    if let Some(rest) = upper.strip_prefix("MLKEM")
+        && matches!(rest, "512" | "768" | "1024")
+    {
+        return Some(format!("ML-KEM-{rest}"));
+    }
+    None
+}
+
+fn classify_key_pair_generator(alg: &str) -> Option<JcaClassification> {
+    if let Some(pqc) = canonical_pqc_sig(alg) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: pqc,
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        });
+    }
+    if let Some(pqc) = canonical_pqc_kem(alg) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: pqc,
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        });
+    }
+
+    let upper = alg.to_ascii_uppercase();
+    match upper.as_str() {
+        "RSA" | "RSASSA-PSS" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: if upper == "RSA" {
+                "RSA".to_string()
+            } else {
+                "RSASSA-PSS".to_string()
+            },
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "EC" | "ECDSA" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: upper,
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "DSA" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: "DSA".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "ED25519" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: "Ed25519".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "ED448" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: "Ed448".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "EDDSA" => Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: "EdDSA".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "DH" | "DIFFIEHELLMAN" | "XDH" | "X25519" | "X448" => Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: alg.to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        _ => None,
+    }
+}
+
+fn classify_signature(alg: &str) -> Option<JcaClassification> {
+    if let Some(pqc) = canonical_pqc_sig(alg) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: pqc,
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        });
+    }
+    let upper = alg.to_ascii_uppercase();
+    if upper.contains("WITHRSA")
+        || upper.contains("WITHECDSA")
+        || upper.contains("WITHDSA")
+        || matches!(upper.as_str(), "ED25519" | "ED448" | "EDDSA" | "RSASSA-PSS")
+    {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::SignatureLongLived,
+            algorithm: alg.to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        });
+    }
+    None
+}
+
+fn classify_key_agreement(alg: &str) -> Option<JcaClassification> {
+    if let Some(pqc) = canonical_pqc_kem(alg) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: pqc,
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        });
+    }
+    let upper = alg.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "ECDH" | "XDH" | "X25519" | "X448" | "DH" | "DIFFIEHELLMAN"
+    ) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: alg.to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        });
+    }
+    None
+}
+
+fn classify_kem(alg: &str) -> Option<JcaClassification> {
+    if let Some(pqc) = canonical_pqc_kem(alg) {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: pqc,
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        });
+    }
+    if alg.eq_ignore_ascii_case("DHKEM") {
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: "DHKEM".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        });
+    }
+    None
+}
+
+fn classify_cipher(alg: &str) -> Option<JcaClassification> {
+    let mut parts = alg.split('/');
+    let base_raw = parts.next()?.trim();
+    let mode_raw = parts.next().map(str::trim).unwrap_or("");
+    let pad_raw = parts.next().map(str::trim).unwrap_or("");
+
+    let base_upper = base_raw.to_ascii_uppercase();
+    let mode_upper = mode_raw.to_ascii_uppercase();
+    let pad_upper = pad_raw.to_ascii_uppercase();
+
+    // Asymmetric RSA cipher: JCA uses `/ECB/` as a dummy mode token, so handle RSA BEFORE
+    // checking symmetric ECB mode to avoid misclassifying RSA-OAEP as symmetric ECB.
+    if base_upper == "RSA" {
+        let normalized = if pad_upper.contains("OAEP") {
+            "RSA-OAEP".to_string()
+        } else {
+            "RSA".to_string()
+        };
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: normalized,
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        });
+    }
+
+    let with_mode = |name: &str| {
+        if mode_upper.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name}-{mode_upper}")
+        }
+    };
+
+    // Obsolete symmetric ciphers.
+    match base_upper.as_str() {
+        "DES" => {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: with_mode("DES"),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        "DESEDE" | "TRIPLEDES" | "3DES" => {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: with_mode("DESede"),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        "RC4" | "ARCFOUR" => {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: "RC4".to_string(),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        "RC2" => {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: with_mode("RC2"),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        "BLOWFISH" => {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: with_mode("Blowfish"),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        _ => {}
+    }
+
+    // Legacy PBE cipher schemes built on DES / DESede / RC2 / RC4.
+    if base_upper.starts_with("PBEWITH") {
+        if base_upper.contains("DESEDE") {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: "DESede".to_string(),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        if base_upper.ends_with("DES") || base_upper.contains("ANDDES") {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: "DES".to_string(),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        if base_upper.contains("RC4") {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: "RC4".to_string(),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+        if base_upper.contains("RC2") {
+            return Some(JcaClassification {
+                purpose: CryptoPurpose::DataEncryption,
+                algorithm: "RC2".to_string(),
+                is_explicit_pin: true,
+                is_quantum_safe: false,
+            });
+        }
+    }
+
+    // Explicit ECB mode on any block cipher (e.g., `AES/ECB/PKCS5Padding`, `AES_256/ECB/NoPadding`).
+    if mode_upper == "ECB" {
+        let clean_base = base_upper.replace('_', "-");
+        return Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: format!("{clean_base}-ECB"),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        });
+    }
+
+    // Explicitly sized 256-bit AEAD / stream ciphers are quantum-safe assets; 128/192-bit are tracked.
+    match base_upper.as_str() {
+        "CHACHA20-POLY1305" => Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: "ChaCha20-Poly1305".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        }),
+        "CHACHA20" => Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: "ChaCha20".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        }),
+        "AES_256" => Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: with_mode("AES-256"),
+            is_explicit_pin: true,
+            is_quantum_safe: true,
+        }),
+        "AES_128" => Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: with_mode("AES-128"),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "AES_192" => Some(JcaClassification {
+            purpose: CryptoPurpose::DataEncryption,
+            algorithm: with_mode("AES-192"),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        _ => None,
+    }
+}
+
+fn classify_ssl_context(alg: &str) -> Option<JcaClassification> {
+    match alg.to_ascii_uppercase().as_str() {
+        "TLS" | "DEFAULT" => Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: "default".to_string(),
+            is_explicit_pin: false,
+            is_quantum_safe: false,
+        }),
+        "TLSV1.3" => Some(JcaClassification {
+            purpose: CryptoPurpose::KeyExchange,
+            algorithm: "TLSv1.3".to_string(),
+            is_explicit_pin: false,
+            is_quantum_safe: false,
+        }),
+        "TLSV1.2" => Some(JcaClassification {
+            purpose: CryptoPurpose::ProtocolConfig,
+            algorithm: "TLSv1.2".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "TLSV1.1" => Some(JcaClassification {
+            purpose: CryptoPurpose::ProtocolConfig,
+            algorithm: "TLSv1.1".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "TLSV1" | "TLSV1.0" => Some(JcaClassification {
+            purpose: CryptoPurpose::ProtocolConfig,
+            algorithm: "TLSv1.0".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "SSL" | "SSLV3" => Some(JcaClassification {
+            purpose: CryptoPurpose::ProtocolConfig,
+            algorithm: "SSLv3".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        "SSLV2" | "SSLV2HELLO" => Some(JcaClassification {
+            purpose: CryptoPurpose::ProtocolConfig,
+            algorithm: "SSLv2".to_string(),
+            is_explicit_pin: true,
+            is_quantum_safe: false,
+        }),
+        _ => None,
+    }
+}
+
+/// Classifies an asymmetric JWT algorithm identifier for jjwt (`SignatureAlgorithm.RS256` /
+/// `Jwts.SIG.RS256`), Auth0 (`Algorithm.RSA256` / `ECDSA256`), Nimbus (`JWSAlgorithm.RS256`),
+/// and Spring Security (`SignatureAlgorithm.RS256`). Symmetric HMAC (`HS*` / `HMAC*`) and
+/// unknown tokens return `None`.
+pub fn classify_jwt_alg(lib: JwtLibraryKind, token: &str) -> Option<String> {
+    let raw = token.trim().rsplit('.').next().unwrap_or(token.trim());
+    let upper = raw.to_ascii_uppercase();
+
+    if let Some(pqc) = canonical_pqc_sig(raw) {
+        return Some(pqc);
+    }
+
+    match lib {
+        JwtLibraryKind::Auth0 => match upper.as_str() {
+            "RSA256" => Some("RS256".to_string()),
+            "RSA384" => Some("RS384".to_string()),
+            "RSA512" => Some("RS512".to_string()),
+            "ECDSA256" => Some("ES256".to_string()),
+            "ECDSA256K" => Some("ES256K".to_string()),
+            "ECDSA384" => Some("ES384".to_string()),
+            "ECDSA512" => Some("ES512".to_string()),
+            _ => None,
+        },
+        JwtLibraryKind::Jjwt | JwtLibraryKind::Nimbus | JwtLibraryKind::SpringSecurity => {
+            match upper.as_str() {
+                "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" | "ES256" | "ES256K"
+                | "ES384" | "ES512" => Some(upper),
+                "EDDSA" => Some("EdDSA".to_string()),
+                _ => None,
+            }
+        }
+    }
+}
+
+/// Classifies a TLS protocol list (from `setProtocols(...)` or `jdk.tls.client.protocols`).
+/// Returns `Some(joined)` when the list contains deprecated protocols (`< TLSv1.2`) or caps
+/// TLS at 1.2 without allowing `TLSv1.3`; returns `None` when TLS 1.3 is enabled with no
+/// deprecated protocols or the list is empty/unrecognized.
+pub fn classify_protocol_pin(protocols: &[String]) -> Option<String> {
+    let cleaned: Vec<&str> = protocols
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+
+    let mut has_deprecated = false;
+    let mut has_tls12 = false;
+    let mut has_tls13 = false;
+
+    for proto in &cleaned {
+        match proto.to_ascii_lowercase().as_str() {
+            "sslv2" | "sslv2hello" | "sslv3" | "ssl" | "tlsv1" | "tlsv1.0" | "tlsv1.1" => {
+                has_deprecated = true;
+            }
+            "tlsv1.2" => has_tls12 = true,
+            "tlsv1.3" => has_tls13 = true,
+            _ => {}
+        }
+    }
+
+    if has_deprecated || (has_tls12 && !has_tls13) {
+        Some(cleaned.join(","))
+    } else {
+        None
+    }
+}
+
+/// Returns the JPA `@Column.length` default value loaded from `compat/orm-defaults.toml`.
+pub fn jpa_default_column_length() -> usize {
+    static DEFAULT_LEN: OnceLock<usize> = OnceLock::new();
+    *DEFAULT_LEN.get_or_init(|| {
+        CompatDb::load_embedded()
+            .ok()
+            .and_then(|db| {
+                db.component_entry(CompatOwner::Jpa, "Column.length")
+                    .and_then(|e| e.default_value)
+            })
+            .map_or(255, |v| v as usize)
+    })
+}
+
+/// Tracks JVM package declaration, single/aliased/wildcard/static imports across
+/// Java, Kotlin, and Scala files.
+#[derive(Debug, Default)]
+pub struct JvmImports {
+    pub package_name: Option<String>,
+    /// Local simple name -> fully qualified class name (`KeyPairGenerator` -> `java.security.KeyPairGenerator`).
+    pub aliases: HashMap<String, String>,
+    /// Wildcard-imported packages without trailing `.*` (`java.security`, `javax.net.ssl`, ...).
+    pub wildcards: HashSet<String>,
+    /// Static/member imports: local member name -> `(owner_fqn, original_member)`.
+    pub static_members: HashMap<String, (String, String)>,
+    /// Wildcard static imports (`owner_fqn` whose static members are in scope).
+    pub static_wildcards: HashSet<String>,
+}
+
+impl JvmImports {
+    pub fn add_single(&mut self, fqn: &str, alias: Option<&str>) {
+        let fqn_clean = fqn.trim();
+        if fqn_clean.is_empty() {
+            return;
+        }
+        let local = alias
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .or_else(|| fqn_clean.rsplit('.').next())
+            .unwrap_or(fqn_clean);
+        self.aliases
+            .insert(local.to_string(), fqn_clean.to_string());
+    }
+
+    pub fn add_wildcard(&mut self, pkg: &str) {
+        let clean = pkg.trim().trim_end_matches(".*").trim_end_matches("._");
+        if !clean.is_empty() {
+            self.wildcards.insert(clean.to_string());
+        }
+    }
+
+    pub fn add_static_member(&mut self, owner_fqn: &str, member: &str, alias: Option<&str>) {
+        let owner = owner_fqn.trim();
+        let orig = member.trim();
+        let local = alias
+            .map(str::trim)
+            .filter(|a| !a.is_empty())
+            .unwrap_or(orig);
+        if !owner.is_empty() && !orig.is_empty() && !local.is_empty() {
+            self.static_members
+                .insert(local.to_string(), (owner.to_string(), orig.to_string()));
+        }
+    }
+
+    pub fn add_static_wildcard(&mut self, owner_fqn: &str) {
+        let clean = owner_fqn
+            .trim()
+            .trim_end_matches(".*")
+            .trim_end_matches("._");
+        if !clean.is_empty() {
+            self.static_wildcards.insert(clean.to_string());
+        }
+    }
+
+    /// Resolves a receiver/type expression (simple, aliased, or FQN) to a known FQN when
+    /// it matches one of `expected_packages` and `expected_class`.
+    pub fn matches_class(
+        &self,
+        ident: &str,
+        expected_packages: &[&str],
+        expected_class: &str,
+    ) -> bool {
+        let raw = ident.trim();
+        if raw.is_empty() {
+            return false;
+        }
+        if let Some((pkg, cls)) = raw.rsplit_once('.') {
+            if cls == expected_class && expected_packages.contains(&pkg) {
+                return true;
+            }
+            if let Some(resolved_outer) = self.aliases.get(pkg) {
+                let full = format!("{resolved_outer}.{cls}");
+                if let Some((fp, fc)) = full.rsplit_once('.')
+                    && fc == expected_class
+                    && expected_packages.contains(&fp)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        if let Some(fqn) = self.aliases.get(raw)
+            && let Some((pkg, cls)) = fqn.rsplit_once('.')
+            && cls == expected_class
+            && expected_packages.contains(&pkg)
+        {
+            return true;
+        }
+        raw == expected_class
+            && (expected_packages.contains(&"java.lang")
+                || expected_packages
+                    .iter()
+                    .any(|p| self.wildcards.contains(*p)))
+    }
+
+    pub fn has_package_prefix(&self, prefix: &str) -> bool {
+        self.aliases.values().any(|v| v.starts_with(prefix))
+            || self.wildcards.iter().any(|w| w.starts_with(prefix))
+            || self
+                .static_members
+                .values()
+                .any(|(owner, _)| owner.starts_with(prefix))
+            || self.static_wildcards.iter().any(|w| w.starts_with(prefix))
+    }
+
+    /// Formats `enclosing_symbol` as `pkg.Class#method` (or `Class#method` without package).
+    pub fn format_enclosing_symbol(
+        &self,
+        class_stack: &[String],
+        method: Option<&str>,
+    ) -> Option<String> {
+        let mut prefix = String::new();
+        if let Some(pkg) = self.package_name.as_deref().filter(|p| !p.is_empty()) {
+            prefix.push_str(pkg);
+        }
+        if !class_stack.is_empty() {
+            if !prefix.is_empty() {
+                prefix.push('.');
+            }
+            prefix.push_str(&class_stack.join("."));
+        }
+        match (prefix.is_empty(), method) {
+            (true, None) => None,
+            (true, Some(m)) => Some(m.to_string()),
+            (false, None) => Some(prefix),
+            (false, Some(m)) => Some(format!("{prefix}#{m}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_jca_keypair_signature_keyagreement_cipher_and_sslcontext() {
+        // KeyPairGenerator
+        let rsa = classify_jca("KeyPairGenerator", "RSA").unwrap();
+        assert_eq!(rsa.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(rsa.algorithm, "RSA");
+        assert!(!rsa.is_quantum_safe);
+
+        let ec = classify_jca("KeyPairGenerator", "EC").unwrap();
+        assert_eq!(ec.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(ec.algorithm, "EC");
+
+        let ed = classify_jca("KeyPairGenerator", "Ed25519").unwrap();
+        assert_eq!(ed.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(ed.algorithm, "Ed25519");
+
+        // Signature
+        let sig_rsa = classify_jca("Signature", "SHA256withRSA").unwrap();
+        assert_eq!(sig_rsa.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(sig_rsa.algorithm, "SHA256withRSA");
+
+        let sig_ecdsa = classify_jca("Signature", "SHA384withECDSA").unwrap();
+        assert_eq!(sig_ecdsa.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(sig_ecdsa.algorithm, "SHA384withECDSA");
+
+        // KeyAgreement
+        let ecdh = classify_jca("KeyAgreement", "ECDH").unwrap();
+        assert_eq!(ecdh.purpose, CryptoPurpose::KeyExchange);
+        assert_eq!(ecdh.algorithm, "ECDH");
+        assert!(ecdh.is_explicit_pin);
+
+        let x25519 = classify_jca("KeyAgreement", "X25519").unwrap();
+        assert_eq!(x25519.purpose, CryptoPurpose::KeyExchange);
+        assert_eq!(x25519.algorithm, "X25519");
+
+        // Cipher (obsolete / ECB vs safe AES-GCM)
+        let des = classify_jca("Cipher", "DES/CBC/PKCS5Padding").unwrap();
+        assert_eq!(des.purpose, CryptoPurpose::DataEncryption);
+        assert_eq!(des.algorithm, "DES-CBC");
+
+        let desede = classify_jca("Cipher", "DESede/CBC/PKCS5Padding").unwrap();
+        assert_eq!(desede.purpose, CryptoPurpose::DataEncryption);
+        assert_eq!(desede.algorithm, "DESede-CBC");
+
+        let rc4 = classify_jca("Cipher", "RC4").unwrap();
+        assert_eq!(rc4.purpose, CryptoPurpose::DataEncryption);
+        assert_eq!(rc4.algorithm, "RC4");
+
+        let aes_ecb = classify_jca("Cipher", "AES/ECB/PKCS5Padding").unwrap();
+        assert_eq!(aes_ecb.purpose, CryptoPurpose::DataEncryption);
+        assert_eq!(aes_ecb.algorithm, "AES-ECB");
+
+        // RSA/ECB/OAEPWithSHA-256AndMGF1Padding uses JCA's dummy ECB mode and is NOT symmetric ECB.
+        let rsa_oaep = classify_jca("Cipher", "RSA/ECB/OAEPWithSHA-256AndMGF1Padding").unwrap();
+        assert_eq!(rsa_oaep.purpose, CryptoPurpose::DataEncryption);
+        assert_eq!(rsa_oaep.algorithm, "RSA-OAEP");
+
+        // Key-size-ambiguous AES/GCM/NoPadding returns None to avoid false positives.
+        assert_eq!(classify_jca("Cipher", "AES/GCM/NoPadding"), None);
+
+        // SSLContext
+        let tls_default = classify_jca("SSLContext", "TLS").unwrap();
+        assert_eq!(tls_default.purpose, CryptoPurpose::KeyExchange);
+        assert!(!tls_default.is_explicit_pin);
+
+        let tls12 = classify_jca("SSLContext", "TLSv1.2").unwrap();
+        assert_eq!(tls12.purpose, CryptoPurpose::ProtocolConfig);
+        assert_eq!(tls12.algorithm, "TLSv1.2");
+        assert!(tls12.is_explicit_pin);
+
+        let tls11 = classify_jca("SSLContext", "TLSv1.1").unwrap();
+        assert_eq!(tls11.purpose, CryptoPurpose::ProtocolConfig);
+        assert_eq!(tls11.algorithm, "TLSv1.1");
+    }
+
+    #[test]
+    fn classifies_pqc_jca_algorithms_as_quantum_safe() {
+        let mldsa = classify_jca("KeyPairGenerator", "ML-DSA-65").unwrap();
+        assert_eq!(mldsa.purpose, CryptoPurpose::SignatureLongLived);
+        assert_eq!(mldsa.algorithm, "ML-DSA-65");
+        assert!(mldsa.is_quantum_safe);
+
+        let slh = classify_jca("Signature", "SLH-DSA-SHA2-128s").unwrap();
+        assert_eq!(slh.purpose, CryptoPurpose::SignatureLongLived);
+        assert!(slh.is_quantum_safe);
+
+        let mlkem = classify_jca("KeyPairGenerator", "ML-KEM-768").unwrap();
+        assert_eq!(mlkem.purpose, CryptoPurpose::KeyExchange);
+        assert_eq!(mlkem.algorithm, "ML-KEM-768");
+        assert!(mlkem.is_quantum_safe);
+
+        let kem = classify_jca("KEM", "ML-KEM-1024").unwrap();
+        assert_eq!(kem.purpose, CryptoPurpose::KeyExchange);
+        assert!(kem.is_quantum_safe);
+    }
+
+    #[test]
+    fn classifies_jwt_constants_and_rejects_hmac_or_unknown() {
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Jjwt, "RS256"),
+            Some("RS256".to_string())
+        );
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Jjwt, "ES384"),
+            Some("ES384".to_string())
+        );
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Jjwt, "EdDSA"),
+            Some("EdDSA".to_string())
+        );
+        assert_eq!(classify_jwt_alg(JwtLibraryKind::Jjwt, "HS256"), None);
+
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Auth0, "RSA256"),
+            Some("RS256".to_string())
+        );
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Auth0, "ECDSA384"),
+            Some("ES384".to_string())
+        );
+        assert_eq!(classify_jwt_alg(JwtLibraryKind::Auth0, "HMAC256"), None);
+
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Nimbus, "PS256"),
+            Some("PS256".to_string())
+        );
+        assert_eq!(
+            classify_jwt_alg(JwtLibraryKind::Nimbus, "ES256K"),
+            Some("ES256K".to_string())
+        );
+        assert_eq!(classify_jwt_alg(JwtLibraryKind::Nimbus, "HS512"), None);
+
+        assert_eq!(classify_jca("UnknownClass", "RSA"), None);
+        assert_eq!(classify_jca("KeyPairGenerator", "NotAnAlg"), None);
+        assert_eq!(classify_jca("Signature", ""), None);
+    }
+
+    #[test]
+    fn classifies_protocol_pins_and_loads_jpa_default_from_compat_db() {
+        assert_eq!(
+            classify_protocol_pin(&["TLSv1.2".to_string()]),
+            Some("TLSv1.2".to_string())
+        );
+        assert_eq!(
+            classify_protocol_pin(&["TLSv1.1".to_string(), "TLSv1.2".to_string()]),
+            Some("TLSv1.1,TLSv1.2".to_string())
+        );
+        assert_eq!(
+            classify_protocol_pin(&["TLSv1.2".to_string(), "TLSv1.3".to_string()]),
+            None
+        );
+        assert_eq!(
+            classify_protocol_pin(&["TLSv1.1".to_string(), "TLSv1.3".to_string()]),
+            Some("TLSv1.1,TLSv1.3".to_string())
+        );
+        assert_eq!(jpa_default_column_length(), 255);
+    }
+}
