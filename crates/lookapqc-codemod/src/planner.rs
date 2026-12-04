@@ -158,7 +158,7 @@ pub fn build_plan(report: &Report, config: &LookapqcConfig) -> MigrationPlan {
                     action: finding.action.clone(),
                 });
             }
-            "LPQC012" | "LPQC011" | "LPQC003" | "LPQC005" => {
+            "LPQC012" | "LPQC013" | "LPQC011" | "LPQC003" | "LPQC005" => {
                 steps.push(PlanStep {
                     id: String::new(),
                     bucket: PlanBucket::AgentRefactor,
@@ -484,6 +484,7 @@ mod tests {
         let report = Report {
             policy: PolicyProfile::Ncsc2028,
             target_dsa: TargetDsa::MlDsa65,
+            cbom_spec: Default::default(),
             timestamp: None,
             summary: ReportSummary::default(),
             findings: vec![

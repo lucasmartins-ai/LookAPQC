@@ -159,3 +159,149 @@ pub fn is_pqc_alg(alg: &str) -> bool {
         || upper.contains("MLKEM")
         || upper.contains("SLH-DSA")
 }
+
+/// Classifies an HTTP response cookie setter for `LPQC013` browser 4 KB checks.
+/// Returns `Some(true)` when explicit JWT evidence appears in the value expression or an
+/// unambiguous JWT cookie name, `Some(false)` for generic `session`/`auth`/`token`/`refresh_token`
+/// cookies requiring a scoped asymmetric JWT (emitted as `SizeAdvisory`), and `None` for
+/// non-JWT cookies (`csrf`, `theme`, `locale`, opaque IDs).
+pub fn classify_cookie_token_signal(cookie_name: Option<&str>, value_expr: &str) -> Option<bool> {
+    const NEGATIVE_SEGMENTS: &[&str] = &[
+        "csrf",
+        "xsrf",
+        "theme",
+        "locale",
+        "lang",
+        "language",
+        "consent",
+        "analytics",
+        "sidebar",
+        "fcm",
+        "push",
+        "captcha",
+        "utm",
+        "preferences",
+        "prefs",
+        "timezone",
+        "tz",
+        "currency",
+    ];
+    const EXPLICIT_VALUE_JWT_MARKERS: &[&str] = &[
+        "jwt",
+        "jws",
+        "id_token",
+        "idtoken",
+        "access_token",
+        "accesstoken",
+        "session_jwt",
+        "sessionjwt",
+        "bearer",
+    ];
+    const UNAMBIGUOUS_JWT_COOKIE_NAMES: &[&str] = &[
+        "jwt",
+        "session_jwt",
+        "sessionjwt",
+        "id_token",
+        "idtoken",
+        "access_token",
+        "accesstoken",
+    ];
+    const AMBIGUOUS_COOKIE_NAMES: &[&str] = &[
+        "refresh_token",
+        "refreshtoken",
+        "auth_token",
+        "authtoken",
+        "session",
+        "session_id",
+        "sessionid",
+        "auth",
+        "token",
+        "sid",
+        "ssid",
+    ];
+    const OPAQUE_VALUE_MARKERS: &[&str] = &[
+        "opaque",
+        "session_id",
+        "sessionid",
+        "uuid",
+        "random",
+        "nanoid",
+        "cuid",
+    ];
+
+    let name_lower = cookie_name.map(|n| n.trim().to_ascii_lowercase());
+    let val_lower = value_expr.to_ascii_lowercase();
+
+    if let Some(ref name) = name_lower
+        && name
+            .split(['_', '-', '.'])
+            .any(|seg| matches!(seg, "csrf" | "xsrf"))
+    {
+        return None;
+    }
+
+    if EXPLICIT_VALUE_JWT_MARKERS
+        .iter()
+        .any(|m| val_lower.contains(m))
+    {
+        return Some(true);
+    }
+
+    if let Some(ref name) = name_lower {
+        if name
+            .split(['_', '-', '.'])
+            .any(|seg| NEGATIVE_SEGMENTS.contains(&seg))
+            || name == "device_token"
+            || name == "device_id"
+        {
+            return None;
+        }
+        if UNAMBIGUOUS_JWT_COOKIE_NAMES
+            .iter()
+            .any(|m| name.contains(m))
+        {
+            return if OPAQUE_VALUE_MARKERS.iter().any(|m| val_lower.contains(m)) {
+                None
+            } else {
+                Some(true)
+            };
+        }
+        if AMBIGUOUS_COOKIE_NAMES
+            .iter()
+            .any(|m| name == m || name.split(['_', '-', '.']).any(|seg| seg == *m))
+        {
+            return if OPAQUE_VALUE_MARKERS.iter().any(|m| val_lower.contains(m)) {
+                None
+            } else {
+                Some(false)
+            };
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_signal_handles_device_access_token_and_opaque_refresh_token() {
+        assert_eq!(
+            classify_cookie_token_signal(Some("device_access_token"), "signedJwt"),
+            Some(true)
+        );
+        assert_eq!(
+            classify_cookie_token_signal(Some("device_token"), "fcmToken"),
+            None
+        );
+        assert_eq!(
+            classify_cookie_token_signal(Some("refresh_token"), "opaque_id"),
+            None
+        );
+        assert_eq!(
+            classify_cookie_token_signal(Some("refresh_token"), "refreshVal"),
+            Some(false)
+        );
+    }
+}

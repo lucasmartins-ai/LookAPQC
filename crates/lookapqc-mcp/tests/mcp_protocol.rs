@@ -203,4 +203,17 @@ fn mcp_binary_stdio_emits_only_valid_ndjson_on_stdout() {
             .unwrap()
             >= 1
     );
+
+    let cbom16 = send_lines(
+        &McpServer::new(McpServerPolicy::new(ws.path(), false, ProbePolicy::default()).unwrap()),
+        &[
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "scan_cbom", "arguments": {"format": "cyclonedx", "cbom_spec": "1.6"}}}),
+        ],
+    );
+    assert_eq!(cbom16[1]["result"]["isError"], false);
+    assert_eq!(
+        cbom16[1]["result"]["structuredContent"]["specVersion"],
+        "1.6"
+    );
 }

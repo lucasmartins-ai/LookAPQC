@@ -3,13 +3,13 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::{
-    detect_obsolete_draft, is_asymmetric_jwt_alg, node_text, parse_tree, resolve_string_or_const,
-    span_for_node, unquote_string,
+    classify_cookie_token_signal, detect_obsolete_draft, is_asymmetric_jwt_alg, node_text,
+    parse_tree, resolve_string_or_const, span_for_node, unquote_string,
 };
 use crate::extractors::schema::classify_crypto_column;
 use crate::model::{
-    ColumnStorage, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
-    SchemaFact, SchemaSource,
+    ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
+    ScanDiagnostic, SchemaFact, SchemaSource,
 };
 use crate::walker::FileKind;
 
@@ -28,6 +28,8 @@ struct TsImports {
     drizzle_table_fns: HashSet<String>,
     /// Local name -> real Drizzle column builder (`varchar`, `char`, `text`, `binary`, `varbinary`).
     drizzle_col_fns: HashMap<String, String>,
+    /// Local identifiers bound from `cookies()` / `await cookies()` (e.g. Next.js `const jar = await cookies()`).
+    cookie_store_aliases: HashSet<String>,
 }
 
 pub fn extract(rel_path: &str, bytes: &[u8], kind: FileKind, store: &mut FactStore) {
@@ -109,6 +111,11 @@ fn collect_imports_and_consts(
                     if !key.is_empty() && name_node.kind() == "identifier" {
                         consts.insert(key, unquote_string(node_text(val_node, src)));
                     }
+                } else if name_node.kind() == "identifier" && is_cookies_factory_expr(val_node, src)
+                {
+                    imports
+                        .cookie_store_aliases
+                        .insert(node_text(name_node, src).trim().to_string());
                 } else if val_node.kind() == "call_expression"
                     && let Some(fn_node) = val_node.child_by_field_name("function")
                     && node_text(fn_node, src).trim() == "require"
@@ -491,6 +498,118 @@ fn inspect_ts_call(
             is_obsolete_draft: false,
             span: span_for_node(rel_path, call_node),
         });
+        return;
+    }
+
+    // 6. Browser response cookies (`res.cookie`, `setCookie`, `cookies().set`, `jar.set`, `setHeader('Set-Cookie', ...)`)
+    inspect_ts_cookie_call(
+        call_node,
+        fn_text,
+        obj_name,
+        method_name,
+        &args,
+        rel_path,
+        src,
+        lang,
+        imports,
+        consts,
+        store,
+    );
+}
+
+fn is_cookies_factory_expr(node: Node<'_>, src: &str) -> bool {
+    let target = if node.kind() == "await_expression" {
+        node.named_child(0).unwrap_or(node)
+    } else {
+        node
+    };
+    if target.kind() == "call_expression"
+        && let Some(fn_node) = target.child_by_field_name("function")
+    {
+        return node_text(fn_node, src).trim() == "cookies";
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_ts_cookie_call(
+    call_node: Node<'_>,
+    fn_text: &str,
+    obj_name: Option<&str>,
+    method_name: &str,
+    args: &[Node<'_>],
+    rel_path: &str,
+    src: &str,
+    lang: Language,
+    imports: &TsImports,
+    consts: &HashMap<String, String>,
+    store: &mut FactStore,
+) {
+    let mut cookie_name: Option<String> = None;
+    let mut val_expr = String::new();
+    let mut matched = false;
+
+    let is_cookie_jar_set = method_name == "set"
+        && (fn_text.to_ascii_lowercase().contains("cookie")
+            || obj_name.is_some_and(|o| imports.cookie_store_aliases.contains(o)));
+
+    if matches!(method_name, "cookie" | "setCookie") && !args.is_empty() {
+        if args[0].kind() == "object" {
+            cookie_name = extract_object_prop_value(args[0], "name", src, consts);
+            val_expr = extract_raw_object_prop(args[0], "value", src).unwrap_or_default();
+            matched = true;
+        } else if args.len() >= 3
+            && (method_name == "setCookie"
+                || (resolve_string_or_const(args[0], src, consts).is_none()
+                    && resolve_string_or_const(args[1], src, consts).is_some()))
+        {
+            // Hono-style `setCookie(c, name, val, ...)` (even when `name` is dynamic like `getCookieName()`).
+            cookie_name = resolve_string_or_const(args[1], src, consts);
+            val_expr = node_text(args[2], src).to_string();
+            matched = true;
+        } else if args.len() >= 2 {
+            cookie_name = resolve_string_or_const(args[0], src, consts);
+            val_expr = node_text(args[1], src).to_string();
+            matched = true;
+        }
+    } else if is_cookie_jar_set && !args.is_empty() {
+        if args[0].kind() == "object" {
+            cookie_name = extract_object_prop_value(args[0], "name", src, consts);
+            val_expr = extract_raw_object_prop(args[0], "value", src).unwrap_or_default();
+            matched = true;
+        } else if args.len() >= 2 {
+            cookie_name = resolve_string_or_const(args[0], src, consts);
+            val_expr = node_text(args[1], src).to_string();
+            matched = true;
+        }
+    } else if matches!(method_name, "setHeader" | "append" | "set")
+        && args.len() >= 2
+        && resolve_string_or_const(args[0], src, consts)
+            .is_some_and(|h| h.eq_ignore_ascii_case("set-cookie"))
+    {
+        let raw_val = node_text(args[1], src);
+        val_expr = raw_val.to_string();
+        if let Some(resolved) = resolve_string_or_const(args[1], src, consts)
+            && let Some((lhs, _)) = resolved.split_once('=')
+        {
+            let trimmed = lhs.trim();
+            if !trimmed.is_empty() {
+                cookie_name = Some(trimmed.to_string());
+            }
+        }
+        matched = true;
+    }
+
+    if matched
+        && let Some(is_explicit) = classify_cookie_token_signal(cookie_name.as_deref(), &val_expr)
+    {
+        store.cookies.push(CookieFact {
+            language: lang,
+            api_symbol: fn_text.to_string(),
+            cookie_name,
+            is_explicit_jwt_cookie: is_explicit,
+            span: span_for_node(rel_path, call_node),
+        });
     }
 }
 
@@ -732,5 +851,37 @@ export function greet(u: User): string {
         );
         assert_eq!(store.diagnostics.len(), 1);
         assert_eq!(store.diagnostics[0].kind, DiagnosticKind::ParseError);
+    }
+
+    #[test]
+    fn extracts_jwt_browser_cookies_without_flagging_preferences() {
+        let ts = r#"
+import { cookies } from 'next/headers';
+
+export async function handler(res: any, c: any, jwt: string, getCookieName: () => string) {
+  res.cookie('access_token', jwt, { httpOnly: true });
+  const jar = await cookies();
+  jar.set('id_token', jwt);
+  setCookie(c, getCookieName(), jwt);
+  cookies().set('theme', 'dark');
+  res.setHeader('Set-Cookie', 'csrf_token=abc; Path=/');
+}
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "src/bff.ts",
+            ts.as_bytes(),
+            FileKind::TypeScript,
+            &mut store,
+        );
+        assert!(store.diagnostics.is_empty());
+        assert_eq!(store.cookies.len(), 3);
+        assert_eq!(
+            store.cookies[0].cookie_name.as_deref(),
+            Some("access_token")
+        );
+        assert_eq!(store.cookies[1].cookie_name.as_deref(), Some("id_token"));
+        assert_eq!(store.cookies[2].api_symbol, "setCookie");
+        assert!(store.cookies.iter().all(|c| c.is_explicit_jwt_cookie));
     }
 }

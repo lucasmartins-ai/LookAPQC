@@ -58,6 +58,26 @@ impl TargetDsa {
     }
 }
 
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum CbomSpecVersion {
+    #[serde(rename = "1.6")]
+    V1_6,
+    #[serde(rename = "1.7")]
+    #[default]
+    V1_7,
+}
+
+impl CbomSpecVersion {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::V1_6 => "1.6",
+            Self::V1_7 => "1.7",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FailOn {
@@ -287,6 +307,8 @@ pub struct ReportSummary {
 pub struct Report {
     pub policy: PolicyProfile,
     pub target_dsa: TargetDsa,
+    #[serde(default)]
+    pub cbom_spec: CbomSpecVersion,
     pub timestamp: Option<String>,
     pub summary: ReportSummary,
     pub findings: Vec<Finding>,

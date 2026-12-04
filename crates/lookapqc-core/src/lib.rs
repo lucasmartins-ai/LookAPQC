@@ -10,15 +10,16 @@ pub mod walker;
 
 pub use config::{
     CliOverrides, LookapqcConfig, MoscaConfig, MoscaPathRule, NetworkConfig, PolicyConfig,
-    ScanConfig,
+    ScanConfig, ServiceScopeRule,
 };
 pub use error::CoreError;
 pub use model::{
-    ArtifactConfidence, ArtifactHint, AssetRecord, CertFact, CertKind, ColumnStorage, CryptoFact,
-    CryptoPurpose, DiagnosticKind, FactStore, FailOn, Finding, Language, PolicyProfile,
-    ProxyDirective, ProxyFact, ProxySystem, ReadinessStatus, Report, ReportSummary,
-    RuntimeConfidence, RuntimeFact, RuntimeKind, ScanDiagnostic, SchemaFact, SchemaSource,
-    Severity, SizeBudget, SizeBudgetKind, SizeBudgetStatus, SourceSpan, TargetDsa, ThreatClass,
+    ArtifactConfidence, ArtifactHint, AssetRecord, CbomSpecVersion, CertFact, CertKind,
+    ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, FailOn,
+    Finding, Language, PolicyProfile, ProxyDirective, ProxyFact, ProxySystem, ReadinessStatus,
+    Report, ReportSummary, RuntimeConfidence, RuntimeFact, RuntimeKind, ScanDiagnostic, SchemaFact,
+    SchemaSource, Severity, SizeBudget, SizeBudgetKind, SizeBudgetStatus, SourceSpan, TargetDsa,
+    ThreatClass,
 };
 pub use renderers::OutputFormat;
 

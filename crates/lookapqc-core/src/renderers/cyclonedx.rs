@@ -148,7 +148,7 @@ pub fn render(report: &Report) -> Result<String, CoreError> {
 
     let bom = CycloneDxBom {
         bom_format: "CycloneDX",
-        spec_version: "1.7",
+        spec_version: report.cbom_spec.as_str(),
         serial_number,
         version: 1,
         metadata: CycloneDxMetadata {
@@ -172,7 +172,7 @@ pub fn render(report: &Report) -> Result<String, CoreError> {
 
 fn finding_to_component(f: &Finding) -> CycloneDxComponent {
     let (asset_type, primitive) = match f.threat_class {
-        ThreatClass::HndlConfidentiality => ("algorithm", Some("key-agreement")),
+        ThreatClass::HndlConfidentiality => ("algorithm", Some("key-agree")),
         ThreatClass::ForgeLaterLongLived | ThreatClass::ForgeLaterEphemeral => {
             ("algorithm", Some("signature"))
         }
@@ -238,12 +238,56 @@ fn deterministic_serial_number(
     report: &Report,
     components: &[CycloneDxComponent],
 ) -> Result<String, CoreError> {
-    let canonical_payload = serde_json::to_vec(&(report.policy, report.target_dsa, components))
-        .map_err(|err| CoreError::IoError {
-            path: std::path::PathBuf::from("cyclonedx.json"),
-            source: std::io::Error::other(err.to_string()),
-        })?;
+    let canonical_payload = serde_json::to_vec(&(
+        report.policy,
+        report.target_dsa,
+        report.cbom_spec,
+        components,
+    ))
+    .map_err(|err| CoreError::IoError {
+        path: std::path::PathBuf::from("cyclonedx.json"),
+        source: std::io::Error::other(err.to_string()),
+    })?;
     let digest = Sha256::digest(&canonical_payload);
     let uuid = Uuid::new_v5(&Uuid::NAMESPACE_URL, &digest);
     Ok(format!("urn:uuid:{uuid}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::LookapqcConfig;
+    use crate::engines::correlate;
+    use crate::model::{CbomSpecVersion, FactStore};
+
+    #[test]
+    fn emits_configurable_spec_version_with_distinct_deterministic_serial() {
+        let mut cfg16 = LookapqcConfig::default();
+        cfg16.policy.cbom_spec = CbomSpecVersion::V1_6;
+        let rep16 = correlate(&FactStore::default(), &cfg16, None).unwrap();
+        let json16: serde_json::Value = serde_json::from_str(&render(&rep16).unwrap()).unwrap();
+
+        let rep17 = correlate(&FactStore::default(), &LookapqcConfig::default(), None).unwrap();
+        let json17: serde_json::Value = serde_json::from_str(&render(&rep17).unwrap()).unwrap();
+
+        assert_eq!(json16["specVersion"], "1.6");
+        assert_eq!(json17["specVersion"], "1.7");
+        assert_ne!(json16["serialNumber"], json17["serialNumber"]);
+
+        let mut hndl_store = FactStore::default();
+        hndl_store.proxies.push(crate::model::ProxyFact {
+            system: crate::model::ProxySystem::Nginx,
+            scope_path: vec!["http".into()],
+            directive: crate::model::ProxyDirective::SslEcdhCurve,
+            values: vec!["prime256v1".into()],
+            effective_header_limit_bytes: None,
+            span: crate::model::SourceSpan::new("nginx.conf", 2, 2, 1, 20),
+        });
+        let hndl16 = correlate(&hndl_store, &cfg16, None).unwrap();
+        let hndl_json: serde_json::Value = serde_json::from_str(&render(&hndl16).unwrap()).unwrap();
+        assert_eq!(
+            hndl_json["components"][0]["cryptoProperties"]["algorithmProperties"]["primitive"],
+            "key-agree"
+        );
+    }
 }

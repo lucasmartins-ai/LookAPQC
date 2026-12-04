@@ -3,16 +3,17 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::{
-    detect_obsolete_draft, is_asymmetric_jwt_alg, node_text, parse_tree, span_for_node,
-    unquote_string,
+    classify_cookie_token_signal, detect_obsolete_draft, is_asymmetric_jwt_alg, node_text,
+    parse_tree, span_for_node, unquote_string,
 };
 use crate::model::{
-    CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
+    CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
 };
 
 #[derive(Debug, Default)]
 struct GoImports {
     tls_aliases: HashSet<String>,
+    http_aliases: HashSet<String>,
     jwt_aliases: HashSet<String>,
     rsa_aliases: HashSet<String>,
     ecdsa_aliases: HashSet<String>,
@@ -43,7 +44,9 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let root = tree.root_node();
     let mut imports = GoImports::default();
     let mut consts: HashMap<String, String> = HashMap::new();
+    let mut cookie_vars: HashMap<String, (Option<String>, String)> = HashMap::new();
     collect_go_imports_and_consts(root, text, &mut imports, &mut consts);
+    collect_go_cookie_vars(root, text, &imports, &consts, &mut cookie_vars);
 
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     walk_go_node(
@@ -52,6 +55,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         text,
         &imports,
         &consts,
+        &cookie_vars,
         &mut seen_drafts,
         store,
     );
@@ -76,6 +80,9 @@ fn collect_go_imports_and_consts(
                 match pkg_path.as_str() {
                     "crypto/tls" => {
                         imports.tls_aliases.insert(alias);
+                    }
+                    "net/http" => {
+                        imports.http_aliases.insert(alias);
                     }
                     "crypto/rsa" => {
                         imports.rsa_aliases.insert(alias);
@@ -120,12 +127,14 @@ fn collect_go_imports_and_consts(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_go_node(
     node: Node<'_>,
     rel_path: &str,
     src: &str,
     imports: &GoImports,
     consts: &HashMap<String, String>,
+    cookie_vars: &HashMap<String, (Option<String>, String)>,
     seen_drafts: &mut HashSet<(u32, &'static str)>,
     store: &mut FactStore,
 ) {
@@ -154,12 +163,21 @@ fn walk_go_node(
     if node.kind() == "composite_literal" {
         inspect_go_composite_literal(node, rel_path, src, imports, store);
     } else if node.kind() == "call_expression" {
-        inspect_go_call(node, rel_path, src, imports, consts, store);
+        inspect_go_call(node, rel_path, src, imports, consts, cookie_vars, store);
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        walk_go_node(child, rel_path, src, imports, consts, seen_drafts, store);
+        walk_go_node(
+            child,
+            rel_path,
+            src,
+            imports,
+            consts,
+            cookie_vars,
+            seen_drafts,
+            store,
+        );
     }
 }
 
@@ -271,6 +289,7 @@ fn inspect_go_call(
     src: &str,
     imports: &GoImports,
     consts: &HashMap<String, String>,
+    cookie_vars: &HashMap<String, (Option<String>, String)>,
     store: &mut FactStore,
 ) {
     let Some(fn_node) = node.child_by_field_name("function") else {
@@ -336,6 +355,177 @@ fn inspect_go_call(
             is_obsolete_draft: false,
             span: span_for_node(rel_path, node),
         });
+    } else if method == "SetCookie"
+        && let Some(args) = node.child_by_field_name("arguments")
+    {
+        inspect_go_set_cookie(
+            node,
+            args,
+            rel_path,
+            src,
+            fn_text,
+            pkg,
+            imports,
+            consts,
+            cookie_vars,
+            store,
+        );
+    }
+}
+
+fn collect_go_cookie_vars(
+    node: Node<'_>,
+    src: &str,
+    imports: &GoImports,
+    consts: &HashMap<String, String>,
+    cookie_vars: &mut HashMap<String, (Option<String>, String)>,
+) {
+    if matches!(node.kind(), "short_var_declaration" | "var_spec")
+        && let (Some(left), Some(right)) = (
+            node.child_by_field_name("left")
+                .or_else(|| node.child_by_field_name("name")),
+            node.child_by_field_name("right")
+                .or_else(|| node.child_by_field_name("value")),
+        )
+    {
+        let mut lc = left.walk();
+        let mut rc = right.walk();
+        let lhs_nodes: Vec<Node<'_>> = left.named_children(&mut lc).collect();
+        let rhs_nodes: Vec<Node<'_>> = right.named_children(&mut rc).collect();
+        if let (Some(l), Some(r)) = (
+            lhs_nodes.first().or(Some(&left)),
+            rhs_nodes.first().or(Some(&right)),
+        ) && let Some(parsed) = extract_http_cookie_literal(*r, src, imports, consts)
+        {
+            let var_name = node_text(*l, src).trim().to_string();
+            if !var_name.is_empty() {
+                cookie_vars.insert(var_name, parsed);
+            }
+        }
+    }
+
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        collect_go_cookie_vars(child, src, imports, consts, cookie_vars);
+    }
+}
+
+fn extract_http_cookie_literal(
+    expr: Node<'_>,
+    src: &str,
+    imports: &GoImports,
+    consts: &HashMap<String, String>,
+) -> Option<(Option<String>, String)> {
+    let lit = if expr.kind() == "unary_expression" {
+        expr.child_by_field_name("operand").unwrap_or(expr)
+    } else {
+        expr
+    };
+    if lit.kind() != "composite_literal" {
+        return None;
+    }
+    let type_txt = lit
+        .child_by_field_name("type")
+        .map(|n| node_text(n, src).trim())
+        .unwrap_or("");
+    let is_http_cookie = type_txt
+        .split_once('.')
+        .is_some_and(|(pkg, ty)| ty == "Cookie" && imports.http_aliases.contains(pkg));
+    if !is_http_cookie {
+        return None;
+    }
+
+    let body = lit.child_by_field_name("body")?;
+    let mut cookie_name: Option<String> = None;
+    let mut val_expr = String::new();
+    let mut inner = body.walk();
+    for child in body.named_children(&mut inner) {
+        if child.kind() != "keyed_element" {
+            continue;
+        }
+        let mut kc = child.walk();
+        let elems: Vec<Node<'_>> = child.named_children(&mut kc).collect();
+        if elems.len() < 2 {
+            continue;
+        }
+        let field = node_text(elems[0], src).trim();
+        let val_txt = node_text(elems[1], src).trim();
+        if field == "Name" {
+            cookie_name = go_resolve_string_or_const(elems[1], src, consts);
+        } else if field == "Value" {
+            val_expr = val_txt.to_string();
+        }
+    }
+    Some((cookie_name, val_expr))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_go_set_cookie(
+    call_node: Node<'_>,
+    args_node: Node<'_>,
+    rel_path: &str,
+    src: &str,
+    fn_text: &str,
+    pkg: &str,
+    imports: &GoImports,
+    consts: &HashMap<String, String>,
+    cookie_vars: &HashMap<String, (Option<String>, String)>,
+    store: &mut FactStore,
+) {
+    let mut cursor = args_node.walk();
+    let args: Vec<Node<'_>> = args_node.named_children(&mut cursor).collect();
+
+    let mut cookie_name: Option<String> = None;
+    let mut val_expr = String::new();
+
+    if imports.http_aliases.contains(pkg)
+        && let Some(cookie_arg) = args.get(1)
+    {
+        if let Some((n, v)) = extract_http_cookie_literal(*cookie_arg, src, imports, consts) {
+            cookie_name = n;
+            val_expr = v;
+        } else if let Some((n, v)) = cookie_vars.get(node_text(*cookie_arg, src).trim()) {
+            cookie_name = n.clone();
+            val_expr = v.clone();
+        } else {
+            val_expr = node_text(*cookie_arg, src).to_string();
+        }
+    } else if args.len() == 1 {
+        // Echo style `c.SetCookie(&http.Cookie{...})` or `c.SetCookie(cookieVar)`
+        if let Some((n, v)) = extract_http_cookie_literal(args[0], src, imports, consts) {
+            cookie_name = n;
+            val_expr = v;
+        } else if let Some((n, v)) = cookie_vars.get(node_text(args[0], src).trim()) {
+            cookie_name = n.clone();
+            val_expr = v.clone();
+        }
+    } else if args.len() >= 2 {
+        // Gin style `c.SetCookie(name, value, ...)`
+        cookie_name = go_resolve_string_or_const(args[0], src, consts);
+        val_expr = node_text(args[1], src).to_string();
+    }
+
+    if let Some(is_explicit) = classify_cookie_token_signal(cookie_name.as_deref(), &val_expr) {
+        store.cookies.push(CookieFact {
+            language: Language::Go,
+            api_symbol: fn_text.to_string(),
+            cookie_name,
+            is_explicit_jwt_cookie: is_explicit,
+            span: span_for_node(rel_path, call_node),
+        });
+    }
+}
+
+fn go_resolve_string_or_const(
+    node: Node<'_>,
+    src: &str,
+    consts: &HashMap<String, String>,
+) -> Option<String> {
+    let raw = node_text(node, src).trim();
+    if raw.starts_with('"') || raw.starts_with('`') {
+        Some(unquote_string(raw))
+    } else {
+        consts.get(raw).cloned()
     }
 }
 
@@ -430,5 +620,30 @@ func health(w http.ResponseWriter, r *http.Request) {
         extract("handler.go", go_src.as_bytes(), &mut store);
         assert!(store.cryptos.is_empty());
         assert!(store.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn extracts_go_net_http_jwt_cookie() {
+        let go_src = r#"
+package main
+import "net/http"
+func login(w http.ResponseWriter, c any, jwtSigned string) {
+    http.SetCookie(w, &http.Cookie{Name: "access_token", Value: jwtSigned})
+    localCookie := &http.Cookie{Name: "id_token", Value: jwtSigned}
+    http.SetCookie(w, localCookie)
+    c.SetCookie(&http.Cookie{Name: "session_jwt", Value: jwtSigned})
+    http.SetCookie(w, &http.Cookie{Name: "theme", Value: "light"})
+}
+"#;
+        let mut store = FactStore::default();
+        extract("auth.go", go_src.as_bytes(), &mut store);
+        assert_eq!(store.cookies.len(), 3);
+        assert_eq!(
+            store.cookies[0].cookie_name.as_deref(),
+            Some("access_token")
+        );
+        assert_eq!(store.cookies[1].cookie_name.as_deref(), Some("id_token"));
+        assert_eq!(store.cookies[2].cookie_name.as_deref(), Some("session_jwt"));
+        assert!(store.cookies.iter().all(|c| c.is_explicit_jwt_cookie));
     }
 }

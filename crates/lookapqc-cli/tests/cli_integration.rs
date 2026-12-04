@@ -268,3 +268,40 @@ fn plan_codemod_and_slice_cli_workflow_end_to_end() {
         .unwrap();
     assert_eq!(verify_denied.status.code(), Some(2));
 }
+
+#[test]
+fn scan_supports_cbom_spec_1_6_and_detects_lpqc013_cookie_overflow() {
+    let dir = tempdir().unwrap();
+    fs::write(
+        dir.path().join("bff.ts"),
+        "export function login(res: any, jwt: string) { res.cookie('id_token', jwt); }\n",
+    )
+    .unwrap();
+
+    let cbom_res = Command::new(bin_path())
+        .args(["scan"])
+        .arg(dir.path())
+        .args([
+            "--format",
+            "cyclonedx",
+            "--cbom-spec",
+            "1.6",
+            "--fail-on",
+            "blocker",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cbom_res.status.code(), Some(1));
+    let body = String::from_utf8_lossy(&cbom_res.stdout);
+    assert!(body.contains("\"specVersion\": \"1.6\""));
+
+    let json_res = Command::new(bin_path())
+        .args(["scan"])
+        .arg(dir.path())
+        .args(["--format", "agent-json"])
+        .output()
+        .unwrap();
+    assert_eq!(json_res.status.code(), Some(0));
+    let agent = String::from_utf8_lossy(&json_res.stdout);
+    assert!(agent.contains("\"rule\": \"LPQC013\""));
+}

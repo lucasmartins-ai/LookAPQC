@@ -3,11 +3,11 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::{
-    detect_obsolete_draft, is_asymmetric_jwt_alg, node_text, parse_tree, resolve_string_or_const,
-    span_for_node, unquote_string,
+    classify_cookie_token_signal, detect_obsolete_draft, is_asymmetric_jwt_alg, node_text,
+    parse_tree, resolve_string_or_const, span_for_node, unquote_string,
 };
 use crate::model::{
-    CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
+    CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
 };
 
 #[derive(Debug, Default)]
@@ -323,6 +323,47 @@ fn inspect_py_call(
             is_obsolete_draft: false,
             span: span_for_node(rel_path, node),
         });
+    } else if method == "set_cookie" {
+        let mut positional = Vec::new();
+        let mut cookie_name: Option<String> = None;
+        let mut val_expr = String::new();
+        let mut cursor = args_node.walk();
+        for child in args_node.named_children(&mut cursor) {
+            if child.kind() == "keyword_argument" {
+                if let (Some(k), Some(v)) = (
+                    child.child_by_field_name("name"),
+                    child.child_by_field_name("value"),
+                ) {
+                    let k_name = node_text(k, src).trim();
+                    if k_name == "key" || k_name == "name" {
+                        cookie_name = resolve_string_or_const(v, src, consts);
+                    } else if k_name == "value" {
+                        val_expr = node_text(v, src).to_string();
+                    }
+                }
+            } else {
+                positional.push(child);
+            }
+        }
+        if cookie_name.is_none()
+            && let Some(first) = positional.first()
+        {
+            cookie_name = resolve_string_or_const(*first, src, consts);
+        }
+        if val_expr.is_empty()
+            && let Some(second) = positional.get(1)
+        {
+            val_expr = node_text(*second, src).to_string();
+        }
+        if let Some(is_explicit) = classify_cookie_token_signal(cookie_name.as_deref(), &val_expr) {
+            store.cookies.push(CookieFact {
+                language: Language::Python,
+                api_symbol: fn_text.to_string(),
+                cookie_name,
+                is_explicit_jwt_cookie: is_explicit,
+                span: span_for_node(rel_path, node),
+            });
+        }
     }
 }
 
@@ -436,5 +477,24 @@ def add(a: int, b: int) -> int:
         extract("math_utils.py", py.as_bytes(), &mut store);
         assert!(store.cryptos.is_empty());
         assert!(store.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn extracts_python_set_cookie_jwt() {
+        let py = r#"
+def login(resp, self_handler, jwt_token):
+    resp.set_cookie(key="id_token", value=jwt_token, httponly=True)
+    self_handler.set_cookie(name="access_token", value=jwt_token)
+    resp.set_cookie("locale", "en-US")
+"#;
+        let mut store = FactStore::default();
+        extract("auth.py", py.as_bytes(), &mut store);
+        assert_eq!(store.cookies.len(), 2);
+        assert_eq!(store.cookies[0].cookie_name.as_deref(), Some("id_token"));
+        assert_eq!(
+            store.cookies[1].cookie_name.as_deref(),
+            Some("access_token")
+        );
+        assert!(store.cookies.iter().all(|c| c.is_explicit_jwt_cookie));
     }
 }

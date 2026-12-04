@@ -13,6 +13,7 @@ pub enum RuntimeKind {
     PythonRuntime,
     EnvoyRuntime,
     CaddyRuntime,
+    GoDebugDisableMlKem,
     PackageDependency,
 }
 
@@ -33,6 +34,9 @@ pub struct RuntimeFact {
     pub confidence: RuntimeConfidence,
     /// True for final runtime stage in multi-stage Dockerfiles or direct non-Docker manifests.
     pub is_final_stage: bool,
+    /// 1-based stage index inside Dockerfiles (`0` for non-Docker manifests).
+    #[serde(default)]
+    pub stage_index: u32,
     pub span: SourceSpan,
 }
 
@@ -183,6 +187,18 @@ pub struct CryptoFact {
     pub span: SourceSpan,
 }
 
+/// HTTP response cookie setter detected in application code for RFC 6265 4 KB budget checks.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CookieFact {
+    pub language: Language,
+    pub api_symbol: String,
+    pub cookie_name: Option<String>,
+    /// True when the cookie name or value expression explicitly indicates a JWT/access/id/refresh
+    /// token; false for generic `session`/`auth`/`token` cookies requiring a scoped asymmetric JWT.
+    pub is_explicit_jwt_cookie: bool,
+    pub span: SourceSpan,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticKind {
@@ -210,6 +226,8 @@ pub struct FactStore {
     pub certs: Vec<CertFact>,
     pub schemas: Vec<SchemaFact>,
     pub cryptos: Vec<CryptoFact>,
+    #[serde(default)]
+    pub cookies: Vec<CookieFact>,
     pub diagnostics: Vec<ScanDiagnostic>,
 }
 
@@ -221,6 +239,7 @@ impl FactStore {
         self.certs.extend(other.certs);
         self.schemas.extend(other.schemas);
         self.cryptos.extend(other.cryptos);
+        self.cookies.extend(other.cookies);
         self.diagnostics.extend(other.diagnostics);
     }
 
@@ -245,6 +264,9 @@ impl FactStore {
             .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
         self.cryptos
             .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
+        self.cookies
+            .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
+        self.cookies.dedup();
         self.diagnostics.sort();
         self.diagnostics.dedup();
     }

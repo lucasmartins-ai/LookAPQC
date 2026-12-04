@@ -1,4 +1,5 @@
 use crate::config::LookapqcConfig;
+use crate::engines::scope::ServiceScopeResolver;
 use crate::extractors::nginx::effective_nginx_header_limit;
 use crate::model::{
     ArtifactConfidence, ArtifactHint, ColumnStorage, CryptoPurpose, FactStore, Finding, Language,
@@ -16,6 +17,8 @@ pub const SERVER_HELLO_MLKEM768_BYTES: usize = 1_200;
 pub const CERTIFICATE_VERIFY_OVERHEAD_BYTES: usize = 8;
 /// Cookie name and `=` allowance on top of the JWT value (RFC 6265 §6.1 counts name + value).
 pub const COOKIE_NAME_ALLOWANCE_BYTES: usize = 32;
+/// Typical RFC 6265 attribute suffix (`; Path=/; HttpOnly; Secure; SameSite=Lax`) counted against 4 KB cap.
+pub const COOKIE_ATTRS_ALLOWANCE_BYTES: usize = 48;
 /// Minimum per-cookie size browsers must support (RFC 6265 §6.1); larger cookies are dropped.
 pub const BROWSER_COOKIE_LIMIT_BYTES: usize = 4_096;
 pub const NODE_DEFAULT_HEADER_BYTES: usize = 16_384;
@@ -58,14 +61,19 @@ impl DsaSizeProfile {
     }
 }
 
-pub fn evaluate(store: &FactStore, config: &LookapqcConfig) -> Vec<Finding> {
+pub fn evaluate(
+    store: &FactStore,
+    config: &LookapqcConfig,
+    scope: &ServiceScopeResolver,
+) -> Vec<Finding> {
     let mut findings = Vec::new();
     let sizes = DsaSizeProfile::for_target(config.policy.target_dsa);
 
     check_client_hello_mtu_mss(store, config, &mut findings);
     check_x509_chain_iw10(store, config.policy.target_dsa, sizes, &mut findings);
-    check_http_jwt_header_budget(store, config, sizes, &mut findings);
-    check_schema_columns(store, config.policy.target_dsa, sizes, &mut findings);
+    check_http_jwt_header_budget(store, config, sizes, scope, &mut findings);
+    check_browser_cookie_budget(store, config, sizes, scope, &mut findings);
+    check_schema_columns(store, config.policy.target_dsa, sizes, scope, &mut findings);
 
     findings
 }
@@ -199,6 +207,7 @@ fn check_http_jwt_header_budget(
     store: &FactStore,
     config: &LookapqcConfig,
     sizes: DsaSizeProfile,
+    scope: &ServiceScopeResolver,
     findings: &mut Vec<Finding>,
 ) {
     let jwt_facts: Vec<_> = store
@@ -210,103 +219,205 @@ fn check_http_jwt_header_budget(
         return;
     }
 
-    let nginx_limit =
-        effective_nginx_header_limit(&store.proxies, config.network.default_nginx_header_limit);
-    let has_node_jwt = jwt_facts
-        .iter()
-        .any(|c| matches!(c.language, Language::TypeScript | Language::JavaScript))
-        || store
-            .runtimes
-            .iter()
-            .any(|r| r.kind == RuntimeKind::NodeRuntime);
+    // Group JWT call sites by service scope so sibling monorepo services evaluate independently
+    // while subdirs of the same app (`deploy/nginx.conf`, `src/auth.ts`, `prisma/schema.prisma`) correlate.
+    let mut by_scope: std::collections::BTreeMap<crate::engines::scope::ScopeKey<'_>, Vec<_>> =
+        std::collections::BTreeMap::new();
+    for jwt in jwt_facts {
+        let key = scope.service_key(&jwt.span.path, &store.runtimes);
+        by_scope.entry(key).or_default().push(jwt);
+    }
 
-    let envoy_headers: Vec<&crate::model::ProxyFact> = store
-        .proxies
-        .iter()
-        .filter(|p| {
-            p.system == ProxySystem::Envoy && p.directive == ProxyDirective::MaxRequestHeadersKb
-        })
-        .collect();
-    let envoy_limit = envoy_headers
-        .iter()
-        .filter_map(|p| p.effective_header_limit_bytes)
-        .min();
-
-    let (limit_bytes, mut related_spans) = if let Some(limit) = nginx_limit {
-        let proxy_spans: Vec<SourceSpan> = store
+    for (svc_key, scoped_jwts) in by_scope {
+        let first_jwt = scoped_jwts[0];
+        let scoped_proxies: Vec<crate::model::ProxyFact> = store
             .proxies
             .iter()
-            .filter(|p| {
-                p.system == ProxySystem::Nginx
-                    && (p.directive == ProxyDirective::LargeClientHeaderBuffers
-                        || p.directive == ProxyDirective::ClientHeaderBufferSize)
-            })
-            .map(|p| p.span.clone())
+            .filter(|p| scope.service_key(&p.span.path, &store.runtimes) == svc_key)
+            .cloned()
             .collect();
-        (limit, proxy_spans)
-    } else if let Some(limit) = envoy_limit {
-        let proxy_spans: Vec<SourceSpan> = envoy_headers.iter().map(|p| p.span.clone()).collect();
-        (limit, proxy_spans)
-    } else if has_node_jwt {
-        (NODE_DEFAULT_HEADER_BYTES, vec![])
-    } else {
-        return;
-    };
 
-    let projected = 7 + sizes.jwt_bytes; // `Bearer ` + compact JWT
-    let budget = make_budget(SizeBudgetKind::HttpHeader, projected, limit_bytes);
-    if budget.status == SizeBudgetStatus::SizeOk {
-        return;
-    }
+        let nginx_limit = effective_nginx_header_limit(
+            &scoped_proxies,
+            config.network.default_nginx_header_limit,
+        );
+        let has_node_jwt = scoped_jwts
+            .iter()
+            .any(|c| matches!(c.language, Language::TypeScript | Language::JavaScript))
+            || store.runtimes.iter().any(|r| {
+                r.kind == RuntimeKind::NodeRuntime
+                    && scope.service_key(&r.span.path, &store.runtimes) == svc_key
+            });
 
-    // Link schema token columns; generic names (`token`, `sig`) without corroboration
-    // are left out so they do not inflate the header finding's evidence.
-    for schema in &store.schemas {
-        if schema.confidence == ArtifactConfidence::High
-            && matches!(
-                schema.artifact_hint,
-                ArtifactHint::Token | ArtifactHint::Signature
-            )
-        {
-            related_spans.push(schema.span.clone());
+        let envoy_headers: Vec<&crate::model::ProxyFact> = scoped_proxies
+            .iter()
+            .filter(|p| {
+                p.system == ProxySystem::Envoy && p.directive == ProxyDirective::MaxRequestHeadersKb
+            })
+            .collect();
+        let envoy_limit = envoy_headers
+            .iter()
+            .filter_map(|p| p.effective_header_limit_bytes)
+            .min();
+
+        let (limit_bytes, mut related_spans) = if let Some(limit) = nginx_limit {
+            let proxy_spans: Vec<SourceSpan> = scoped_proxies
+                .iter()
+                .filter(|p| {
+                    p.system == ProxySystem::Nginx
+                        && (p.directive == ProxyDirective::LargeClientHeaderBuffers
+                            || p.directive == ProxyDirective::ClientHeaderBufferSize)
+                })
+                .map(|p| p.span.clone())
+                .collect();
+            (limit, proxy_spans)
+        } else if let Some(limit) = envoy_limit {
+            let proxy_spans: Vec<SourceSpan> =
+                envoy_headers.iter().map(|p| p.span.clone()).collect();
+            (limit, proxy_spans)
+        } else if has_node_jwt {
+            (NODE_DEFAULT_HEADER_BYTES, vec![])
+        } else {
+            continue;
+        };
+
+        let projected = 7 + sizes.jwt_bytes; // `Bearer ` + compact JWT
+        let budget = make_budget(SizeBudgetKind::HttpHeader, projected, limit_bytes);
+        if budget.status == SizeBudgetStatus::SizeOk {
+            continue;
         }
+
+        // Link schema token columns; generic names (`token`, `sig`) without corroboration
+        // are left out so they do not inflate the header finding's evidence.
+        for schema in &store.schemas {
+            if schema.confidence == ArtifactConfidence::High
+                && matches!(
+                    schema.artifact_hint,
+                    ArtifactHint::Token | ArtifactHint::Signature
+                )
+                && scope.service_key(&schema.span.path, &store.runtimes) == svc_key
+            {
+                related_spans.push(schema.span.clone());
+            }
+        }
+
+        let primary = first_jwt.span.clone();
+        for extra in scoped_jwts.iter().skip(1) {
+            related_spans.push(extra.span.clone());
+        }
+
+        let severity = if budget.status == SizeBudgetStatus::SizeOverflow {
+            Severity::Critical
+        } else {
+            Severity::Medium
+        };
+
+        findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC011".to_string(),
+            severity,
+            threat_class: ThreatClass::ForgeLaterEphemeral,
+            readiness: ReadinessStatus::ExternalBlocker,
+            primary,
+            related: related_spans,
+            current_alg: first_jwt.algorithm.clone(),
+            target_alg: config.policy.target_dsa.as_str().to_string(),
+            size_budget: Some(budget),
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: format!(
+                "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above {projected} B) before adopting {} JWTs.",
+                config.policy.target_dsa.as_str()
+            ),
+        });
     }
+}
 
-    let primary = jwt_facts[0].span.clone();
-    for extra in jwt_facts.iter().skip(1) {
-        related_spans.push(extra.span.clone());
+fn check_browser_cookie_budget(
+    store: &FactStore,
+    config: &LookapqcConfig,
+    sizes: DsaSizeProfile,
+    scope: &ServiceScopeResolver,
+    findings: &mut Vec<Finding>,
+) {
+    for cookie in &store.cookies {
+        let scoped_jwts: Vec<&crate::model::CryptoFact> = store
+            .cryptos
+            .iter()
+            .filter(|c| {
+                c.purpose == CryptoPurpose::SignatureEphemeralToken
+                    && !c.is_obsolete_draft
+                    && scope.same_service(&cookie.span.path, &c.span.path, &store.runtimes)
+            })
+            .collect();
+        if !cookie.is_explicit_jwt_cookie && scoped_jwts.is_empty() {
+            continue;
+        }
+
+        let name_overhead = cookie
+            .cookie_name
+            .as_deref()
+            .map_or(COOKIE_NAME_ALLOWANCE_BYTES, |n| {
+                (n.len() + 1).max(COOKIE_NAME_ALLOWANCE_BYTES)
+            });
+        let projected = name_overhead + COOKIE_ATTRS_ALLOWANCE_BYTES + sizes.jwt_bytes;
+        let mut budget = make_budget(
+            SizeBudgetKind::HttpCookie,
+            projected,
+            BROWSER_COOKIE_LIMIT_BYTES,
+        );
+        if budget.status == SizeBudgetStatus::SizeOk {
+            continue;
+        }
+        // Ambiguous cookies (`session`, `refresh_token`) report as non-blocking SizeAdvisory
+        // so opaque session IDs cannot fail CI builds under `--fail-on blocker`.
+        let ambiguous = !cookie.is_explicit_jwt_cookie;
+        if ambiguous && budget.status == SizeBudgetStatus::SizeOverflow {
+            budget.status = SizeBudgetStatus::SizeAdvisory;
+        }
+
+        let severity = match (budget.status, ambiguous) {
+            (SizeBudgetStatus::SizeOverflow, _) => Severity::Critical,
+            (SizeBudgetStatus::SizeAdvisory, _) => Severity::Medium,
+            (_, _) => Severity::Medium,
+        };
+        let cookie_desc = cookie
+            .cookie_name
+            .as_deref()
+            .unwrap_or(cookie.api_symbol.as_str());
+        let confirm_note = if ambiguous {
+            " Confirm this cookie stores a signed JWT rather than an opaque session ID."
+        } else {
+            ""
+        };
+
+        findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC013".to_string(),
+            severity,
+            threat_class: ThreatClass::ForgeLaterEphemeral,
+            readiness: ReadinessStatus::ExternalBlocker,
+            primary: cookie.span.clone(),
+            related: scoped_jwts.iter().map(|c| c.span.clone()).collect(),
+            current_alg: format!("Set-Cookie `{cookie_desc}`"),
+            target_alg: config.policy.target_dsa.as_str().to_string(),
+            size_budget: Some(budget),
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: format!(
+                "Move PQC JWT out of browser cookie `{cookie_desc}` (~{projected} B including attributes vs RFC 6265 {BROWSER_COOKIE_LIMIT_BYTES} B limit) into an opaque server-side session ID or Authorization header before adopting {}.{}",
+                config.policy.target_dsa.as_str(),
+                confirm_note
+            ),
+        });
     }
-
-    let severity = if budget.status == SizeBudgetStatus::SizeOverflow {
-        Severity::Critical
-    } else {
-        Severity::Medium
-    };
-
-    findings.push(Finding {
-        id: String::new(),
-        rule: "LPQC011".to_string(),
-        severity,
-        threat_class: ThreatClass::ForgeLaterEphemeral,
-        readiness: ReadinessStatus::ExternalBlocker,
-        primary,
-        related: related_spans,
-        current_alg: jwt_facts[0].algorithm.clone(),
-        target_alg: config.policy.target_dsa.as_str().to_string(),
-        size_budget: Some(budget),
-        safe_to_codemod: false,
-        mosca_urgent: false,
-        action: format!(
-            "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above {projected} B) before adopting {} JWTs.",
-            config.policy.target_dsa.as_str()
-        ),
-    });
 }
 
 fn check_schema_columns(
     store: &FactStore,
     target_dsa: TargetDsa,
     sizes: DsaSizeProfile,
+    scope: &ServiceScopeResolver,
     findings: &mut Vec<Finding>,
 ) {
     for schema in &store.schemas {
@@ -343,14 +454,18 @@ fn check_schema_columns(
         match schema.artifact_hint {
             ArtifactHint::Token | ArtifactHint::Signature => {
                 for c in &store.cryptos {
-                    if c.purpose == CryptoPurpose::SignatureEphemeralToken {
+                    if c.purpose == CryptoPurpose::SignatureEphemeralToken
+                        && scope.same_service(&schema.span.path, &c.span.path, &store.runtimes)
+                    {
                         related.push(c.span.clone());
                     }
                 }
             }
             ArtifactHint::PublicKey | ArtifactHint::Certificate => {
                 for cert in &store.certs {
-                    related.push(cert.span.clone());
+                    if scope.same_service(&schema.span.path, &cert.span.path, &store.runtimes) {
+                        related.push(cert.span.clone());
+                    }
                 }
             }
         }
@@ -454,5 +569,131 @@ pub fn make_budget(kind: SizeBudgetKind, projected_bytes: usize, limit_bytes: us
         limit_bytes,
         ratio,
         status,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::scope::ServiceScopeResolver;
+    use crate::model::{CookieFact, CryptoFact, ProxyFact};
+
+    #[test]
+    fn browser_cookie_jwt_overflows_4kb_for_mldsa65_and_is_tight_for_mldsa44() {
+        let mut store = FactStore::default();
+        store.cookies.push(CookieFact {
+            language: Language::TypeScript,
+            api_symbol: "res.cookie".into(),
+            cookie_name: Some("access_token".into()),
+            is_explicit_jwt_cookie: true,
+            span: SourceSpan::new("src/auth.ts", 14, 14, 3, 45),
+        });
+        // Generic `session` cookie with no JWT in scope MUST NOT trigger LPQC013.
+        store.cookies.push(CookieFact {
+            language: Language::Go,
+            api_symbol: "http.SetCookie".into(),
+            cookie_name: Some("session".into()),
+            is_explicit_jwt_cookie: false,
+            span: SourceSpan::new("legacy/login.go", 20, 20, 5, 60),
+        });
+        // Opaque `refresh_token` without JWT evidence emits zero LPQC013 when no JWT is in scope.
+        store.cookies.push(CookieFact {
+            language: Language::Python,
+            api_symbol: "response.set_cookie".into(),
+            cookie_name: Some("refresh_token".into()),
+            is_explicit_jwt_cookie: false,
+            span: SourceSpan::new("auth/refresh.py", 12, 12, 5, 45),
+        });
+
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+
+        let cfg65 = LookapqcConfig::default();
+        let f65 = evaluate(&store, &cfg65, &scope);
+        assert_eq!(f65.len(), 1);
+        assert_eq!(f65[0].rule, "LPQC013");
+        assert_eq!(f65[0].severity, Severity::Critical);
+        let b65 = f65[0].size_budget.as_ref().unwrap();
+        assert_eq!(b65.kind, SizeBudgetKind::HttpCookie);
+        assert_eq!(b65.limit_bytes, BROWSER_COOKIE_LIMIT_BYTES);
+        assert_eq!(b65.status, SizeBudgetStatus::SizeOverflow);
+        assert!(f65[0].is_blocker());
+
+        let mut cfg44 = LookapqcConfig::default();
+        cfg44.policy.target_dsa = TargetDsa::MlDsa44;
+        let f44 = evaluate(&store, &cfg44, &scope);
+        assert_eq!(f44.len(), 1);
+        assert_eq!(f44[0].severity, Severity::Medium);
+        assert_eq!(
+            f44[0].size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeTight
+        );
+        assert!(!f44[0].is_blocker());
+
+        // When an asymmetric JWT IS in scope, ambiguous `session` cookie emits SizeAdvisory (non-blocker).
+        store.cryptos.push(CryptoFact {
+            language: Language::Go,
+            library: "golang-jwt".into(),
+            api_symbol: "jwt.NewWithClaims".into(),
+            algorithm: "RS256".into(),
+            purpose: CryptoPurpose::SignatureEphemeralToken,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("legacy/jwt.go", 10, 10, 1, 20),
+        });
+        let f_ambig = evaluate(&store, &cfg65, &scope);
+        let sess = f_ambig
+            .iter()
+            .find(|f| f.primary.path == "legacy/login.go")
+            .unwrap();
+        assert_eq!(
+            sess.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeAdvisory
+        );
+        assert!(!sess.is_blocker());
+    }
+
+    #[test]
+    fn monorepo_nginx_header_limit_does_not_bleed_into_sibling_service_jwt() {
+        let mut store = FactStore::default();
+        store.runtimes.push(crate::model::RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "alpine:3.22".into(),
+            version_raw: "alpine:3.22".into(),
+            confidence: crate::model::RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("services/gateway/Dockerfile", 1, 1, 1, 16),
+        });
+        store.runtimes.push(crate::model::RuntimeFact {
+            kind: RuntimeKind::PythonRuntime,
+            name: "python".into(),
+            version_raw: "3.12".into(),
+            confidence: crate::model::RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("services/auth/pyproject.toml", 1, 1, 1, 16),
+        });
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Nginx,
+            scope_path: vec!["http".into()],
+            directive: ProxyDirective::LargeClientHeaderBuffers,
+            values: vec!["4".into(), "4k".into()],
+            effective_header_limit_bytes: Some(4096),
+            span: SourceSpan::new("services/gateway/nginx.conf", 3, 3, 1, 30),
+        });
+        store.cryptos.push(CryptoFact {
+            language: Language::Python,
+            library: "PyJWT".into(),
+            api_symbol: "jwt.encode".into(),
+            algorithm: "RS256".into(),
+            purpose: CryptoPurpose::SignatureEphemeralToken,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("services/auth/app.py", 10, 10, 1, 20),
+        });
+
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let findings = evaluate(&store, &LookapqcConfig::default(), &scope);
+        assert!(!findings.iter().any(|f| f.rule == "LPQC011"));
     }
 }

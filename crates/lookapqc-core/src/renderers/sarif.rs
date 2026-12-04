@@ -231,6 +231,11 @@ fn rule_catalog() -> Vec<SarifRule> {
             "schema-column-size-overflow",
             "Database or ORM column max length is smaller than projected PQC artifact size.",
         ),
+        (
+            "LPQC013",
+            "browser-cookie-jwt-overflow",
+            "Projected PQC JWT Set-Cookie exceeds or approaches the 4,096 B RFC 6265 browser cookie limit.",
+        ),
     ];
 
     entries
@@ -265,6 +270,7 @@ mod tests {
             version_raw: "alpine:3.22".into(),
             confidence: RuntimeConfidence::InferredFromBaseImage,
             is_final_stage: true,
+            stage_index: 1,
             span: SourceSpan::new("Dockerfile", 1, 1, 1, 16),
         });
         store.proxies.push(ProxyFact {
@@ -338,7 +344,7 @@ mod tests {
                 .as_array()
                 .unwrap()
                 .len(),
-            12
+            13
         );
 
         let term_no_color = render_fmt(&report, OutputFormat::Terminal, true).unwrap();

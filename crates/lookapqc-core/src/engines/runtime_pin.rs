@@ -1,3 +1,4 @@
+use crate::engines::scope::ServiceScopeResolver;
 use crate::model::{
     AssetRecord, CertFact, CertKind, CryptoFact, CryptoPurpose, FactStore, Finding, ProxyDirective,
     ProxyFact, ProxySystem, ReadinessStatus, RuntimeConfidence, RuntimeFact, RuntimeKind, Severity,
@@ -17,26 +18,67 @@ enum RuntimeStatus {
     Unknown,
 }
 
-pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
+pub fn evaluate(
+    store: &FactStore,
+    target_dsa: TargetDsa,
+    scope: &ServiceScopeResolver,
+) -> RuntimePinOutput {
     let mut out = RuntimePinOutput::default();
-    let openssl_status = resolve_openssl_status(&store.runtimes);
-    let go_status = resolve_go_status(&store.runtimes);
-    let openssh_status = resolve_openssh_status(&store.runtimes, &openssl_status);
-    let envoy_status = resolve_envoy_status(&store.runtimes);
-    let caddy_status = resolve_caddy_status(&store.runtimes, &go_status);
+
+    for rt in &store.runtimes {
+        if rt.kind == RuntimeKind::GoDebugDisableMlKem && rt.is_final_stage {
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC003".to_string(),
+                severity: Severity::High,
+                threat_class: ThreatClass::HndlConfidentiality,
+                readiness: ReadinessStatus::BlockedByPin,
+                primary: rt.span.clone(),
+                related: vec![],
+                current_alg: "GODEBUG=tlsmlkem=0".to_string(),
+                target_alg: "X25519MLKEM768".to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: "Remove `tlsmlkem=0` from Dockerfile `ENV GODEBUG` so Go 1.24+ retains default X25519MLKEM768 key exchange.".to_string(),
+            });
+        }
+    }
 
     for proxy in &store.proxies {
+        let target_path = proxy.span.path.as_str();
+        let openssl_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+            matches!(r.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
+        });
+        let openssl_status = resolve_openssl_status(&openssl_runtimes);
+
         match proxy.system {
             ProxySystem::Nginx => {
                 evaluate_nginx_proxy(proxy, &openssl_status, &mut out);
             }
             ProxySystem::OpenSsh => {
+                let ssh_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                    r.kind == RuntimeKind::OpenSshRuntime
+                });
+                let openssh_status = resolve_openssh_status(&ssh_runtimes, &openssl_status);
                 evaluate_openssh_proxy(proxy, &openssh_status, &mut out);
             }
             ProxySystem::Envoy => {
+                let envoy_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                    r.kind == RuntimeKind::EnvoyRuntime
+                });
+                let envoy_status = resolve_envoy_status(&envoy_runtimes);
                 evaluate_envoy_proxy(proxy, &envoy_status, &mut out);
             }
             ProxySystem::Caddy => {
+                let caddy_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                    r.kind == RuntimeKind::CaddyRuntime
+                });
+                let go_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                    r.kind == RuntimeKind::GoToolchain
+                });
+                let go_status = resolve_go_status(&go_runtimes);
+                let caddy_status = resolve_caddy_status(&caddy_runtimes, &go_status);
                 evaluate_caddy_proxy(proxy, &caddy_status, &mut out);
             }
             ProxySystem::CloudTlsPolicy => {
@@ -46,11 +88,29 @@ pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
     }
 
     for crypto in &store.cryptos {
+        let target_path = crypto.span.path.as_str();
+        let openssl_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+            matches!(r.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
+        });
+        let go_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+            r.kind == RuntimeKind::GoToolchain
+        });
+        let godebug_disable = scope
+            .scoped_runtimes(target_path, &store.runtimes, |r| {
+                r.kind == RuntimeKind::GoDebugDisableMlKem && r.is_final_stage
+            })
+            .into_iter()
+            .next();
+        let openssl_status = resolve_openssl_status(&openssl_runtimes);
+        let go_status = resolve_go_status(&go_runtimes);
+
         evaluate_crypto_fact(
             crypto,
             store,
+            scope,
             &openssl_status,
             &go_status,
+            godebug_disable,
             target_dsa,
             &mut out,
         );
@@ -63,10 +123,11 @@ pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
     out
 }
 
-fn resolve_openssl_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
-    // Prefer explicit OpenSSL version hints first.
+fn resolve_openssl_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+    // Only final runtime stages (or non-Docker manifests) govern OpenSSL behavior.
     for rt in runtimes {
         if rt.kind == RuntimeKind::OpenSslHint
+            && rt.is_final_stage
             && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
         {
             if (maj, min) >= (3, 5) {
@@ -76,24 +137,15 @@ fn resolve_openssl_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
         }
     }
 
-    // Prefer final stage in multi-stage Dockerfiles.
-    let os_images: Vec<&RuntimeFact> = runtimes
-        .iter()
-        .filter(|r| r.kind == RuntimeKind::OsBaseImage)
-        .collect();
-
-    let ordered = os_images
-        .iter()
-        .filter(|r| r.is_final_stage)
-        .chain(os_images.iter().filter(|r| !r.is_final_stage));
-
-    for rt in ordered {
-        let lower = rt.name.to_ascii_lowercase();
-        if is_modern_openssl_base_image(&lower) {
-            return RuntimeStatus::Compatible(rt.span.clone());
-        }
-        if is_legacy_openssl_base_image(&lower) {
-            return RuntimeStatus::Legacy(rt.span.clone());
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::OsBaseImage && rt.is_final_stage {
+            let lower = rt.name.to_ascii_lowercase();
+            if is_modern_openssl_base_image(&lower) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            if is_legacy_openssl_base_image(&lower) {
+                return RuntimeStatus::Legacy(rt.span.clone());
+            }
         }
     }
 
@@ -134,7 +186,8 @@ fn is_legacy_openssl_base_image(image: &str) -> bool {
         || image.contains("alpine3.21")
 }
 
-fn resolve_go_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
+fn resolve_go_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+    // Prefer exact `go.mod` toolchain declarations, then fallback to builder `FROM golang:...` stage.
     for rt in runtimes {
         if rt.kind == RuntimeKind::GoToolchain
             && rt.confidence == RuntimeConfidence::Exact
@@ -146,11 +199,29 @@ fn resolve_go_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
             return RuntimeStatus::Legacy(rt.span.clone());
         }
     }
+
+    let mut builder_go: Vec<&&RuntimeFact> = runtimes
+        .iter()
+        .filter(|r| {
+            r.kind == RuntimeKind::GoToolchain
+                && r.confidence == RuntimeConfidence::InferredFromBaseImage
+        })
+        .collect();
+    builder_go.sort_by_key(|a| std::cmp::Reverse(a.stage_index));
+    for rt in builder_go {
+        if let Some((maj, min)) = parse_major_minor(&rt.version_raw) {
+            if (maj, min) >= (1, 24) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+
     RuntimeStatus::Unknown
 }
 
 fn resolve_openssh_status(
-    runtimes: &[RuntimeFact],
+    runtimes: &[&RuntimeFact],
     openssl_status: &RuntimeStatus,
 ) -> RuntimeStatus {
     for rt in runtimes {
@@ -166,43 +237,31 @@ fn resolve_openssh_status(
     openssl_status.clone()
 }
 
-fn resolve_envoy_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
-    let items: Vec<&RuntimeFact> = runtimes
-        .iter()
-        .filter(|r| r.kind == RuntimeKind::EnvoyRuntime)
-        .collect();
-    let ordered = items
-        .iter()
-        .filter(|r| r.is_final_stage)
-        .chain(items.iter().filter(|r| !r.is_final_stage));
-    for rt in ordered {
-        let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
-        if let Some((maj, min)) = parse_major_minor(tag) {
-            if (maj, min) >= (1, 33) {
-                return RuntimeStatus::Compatible(rt.span.clone());
+fn resolve_envoy_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::EnvoyRuntime && rt.is_final_stage {
+            let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
+            if let Some((maj, min)) = parse_major_minor(tag) {
+                if (maj, min) >= (1, 33) {
+                    return RuntimeStatus::Compatible(rt.span.clone());
+                }
+                return RuntimeStatus::Legacy(rt.span.clone());
             }
-            return RuntimeStatus::Legacy(rt.span.clone());
         }
     }
     RuntimeStatus::Unknown
 }
 
-fn resolve_caddy_status(runtimes: &[RuntimeFact], go_status: &RuntimeStatus) -> RuntimeStatus {
-    let items: Vec<&RuntimeFact> = runtimes
-        .iter()
-        .filter(|r| r.kind == RuntimeKind::CaddyRuntime)
-        .collect();
-    let ordered = items
-        .iter()
-        .filter(|r| r.is_final_stage)
-        .chain(items.iter().filter(|r| !r.is_final_stage));
-    for rt in ordered {
-        let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
-        if let Some((maj, min)) = parse_major_minor(tag) {
-            if (maj, min) >= (2, 10) {
-                return RuntimeStatus::Compatible(rt.span.clone());
+fn resolve_caddy_status(runtimes: &[&RuntimeFact], go_status: &RuntimeStatus) -> RuntimeStatus {
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::CaddyRuntime && rt.is_final_stage {
+            let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
+            if let Some((maj, min)) = parse_major_minor(tag) {
+                if (maj, min) >= (2, 10) {
+                    return RuntimeStatus::Compatible(rt.span.clone());
+                }
+                return RuntimeStatus::Legacy(rt.span.clone());
             }
-            return RuntimeStatus::Legacy(rt.span.clone());
         }
     }
     go_status.clone()
@@ -279,7 +338,7 @@ fn evaluate_nginx_proxy(
                             "nginx-tls-1.3",
                             "Nginx TLS 1.3",
                             "protocol",
-                            Some("key-exchange"),
+                            Some("key-agree"),
                             Some("X25519MLKEM768"),
                             None,
                             Some(3),
@@ -700,11 +759,14 @@ fn evaluate_openssh_proxy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_crypto_fact(
     crypto: &CryptoFact,
     store: &FactStore,
+    scope: &ServiceScopeResolver,
     openssl_status: &RuntimeStatus,
     go_status: &RuntimeStatus,
+    godebug_disable: Option<&RuntimeFact>,
     target_dsa: TargetDsa,
     out: &mut RuntimePinOutput,
 ) {
@@ -803,6 +865,27 @@ fn evaluate_crypto_fact(
             };
 
             if !crypto.is_explicit_pin {
+                if crypto.library == "crypto/tls"
+                    && matches!(rt_status, RuntimeStatus::Compatible(_))
+                    && let Some(gd) = godebug_disable
+                {
+                    out.findings.push(Finding {
+                        id: String::new(),
+                        rule: "LPQC003".to_string(),
+                        severity: Severity::High,
+                        threat_class: ThreatClass::HndlConfidentiality,
+                        readiness: ReadinessStatus::BlockedByPin,
+                        primary: crypto.span.clone(),
+                        related: vec![gd.span.clone()],
+                        current_alg: "crypto/tls default (GODEBUG=tlsmlkem=0)".to_string(),
+                        target_alg: "X25519MLKEM768".to_string(),
+                        size_budget: None,
+                        safe_to_codemod: false,
+                        mosca_urgent: false,
+                        action: "Remove `tlsmlkem=0` from container GODEBUG so Go 1.24+ retains default X25519MLKEM768 key exchange.".to_string(),
+                    });
+                    return;
+                }
                 match rt_status {
                     RuntimeStatus::Compatible(_) => {
                         out.assets.push(make_asset(
@@ -895,6 +978,7 @@ fn evaluate_crypto_fact(
                 .filter(|r| {
                     r.kind == RuntimeKind::PackageDependency
                         && r.name.eq_ignore_ascii_case(&crypto.library)
+                        && scope.same_service(&crypto.span.path, &r.span.path, &store.runtimes)
                 })
                 .map(|r| r.span.clone())
                 .collect();
@@ -1484,7 +1568,8 @@ mod tests {
     }
 
     fn eval(value: &str) -> RuntimePinOutput {
-        evaluate(&sshd_kex(value), TargetDsa::MlDsa65)
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        evaluate(&sshd_kex(value), TargetDsa::MlDsa65, &scope)
     }
 
     #[test]
@@ -1562,6 +1647,11 @@ mod tests {
         store
     }
 
+    fn eval_data(alg: &str, target: TargetDsa) -> RuntimePinOutput {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        evaluate(&data_encryption_store(alg), target, &scope)
+    }
+
     #[test]
     fn symmetric_256_bit_ciphers_are_quantum_safe() {
         for (alg, expected_primitive) in [
@@ -1572,7 +1662,7 @@ mod tests {
             ("chacha20-poly1305", "ae"),
             ("chacha20", "stream-cipher"),
         ] {
-            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            let out = eval_data(alg, TargetDsa::MlDsa65);
             assert!(out.findings.is_empty(), "{alg}: {:?}", out.findings);
             assert_eq!(out.assets.len(), 1, "{alg}");
             assert_eq!(out.assets[0].readiness, ReadinessStatus::QuantumSafe);
@@ -1584,7 +1674,7 @@ mod tests {
 
     #[test]
     fn misspelled_cipher_is_not_marked_quantum_safe() {
-        let out = evaluate(&data_encryption_store("aes-256-gmc"), TargetDsa::MlDsa65);
+        let out = eval_data("aes-256-gmc", TargetDsa::MlDsa65);
         assert!(out.assets.is_empty());
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.findings[0].rule, "LPQC008");
@@ -1594,7 +1684,7 @@ mod tests {
     #[test]
     fn symmetric_128_bit_ciphers_recommend_aes_256_gcm() {
         for alg in ["aes-128-gcm", "id-aes128-GCM", "aes192"] {
-            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            let out = eval_data(alg, TargetDsa::MlDsa65);
             assert!(out.assets.is_empty(), "{alg}");
             assert_eq!(out.findings.len(), 1, "{alg}");
             assert_eq!(out.findings[0].rule, "LPQC008");
@@ -1605,7 +1695,7 @@ mod tests {
     #[test]
     fn obsolete_symmetric_and_ecb_emit_lpqc002() {
         for alg in ["aes-256-ecb", "des-ede3", "rc4", "bf", "cast", "bf-cbc"] {
-            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            let out = eval_data(alg, TargetDsa::MlDsa65);
             assert!(out.assets.is_empty(), "{alg}");
             assert_eq!(out.findings.len(), 1, "{alg}");
             assert_eq!(out.findings[0].rule, "LPQC002");
@@ -1617,7 +1707,7 @@ mod tests {
 
     #[test]
     fn asymmetric_data_encryption_recommends_ml_kem_not_ml_dsa() {
-        let out = evaluate(&data_encryption_store("rsa-oaep"), TargetDsa::MlDsa65);
+        let out = eval_data("rsa-oaep", TargetDsa::MlDsa65);
         assert!(out.assets.is_empty());
         assert_eq!(out.findings.len(), 1);
         assert_eq!(out.findings[0].rule, "LPQC008");
@@ -1637,9 +1727,199 @@ mod tests {
             is_obsolete_draft: false,
             span: SourceSpan::new("signer.go", 8, 8, 2, 20),
         });
-        let out = evaluate(&store, TargetDsa::MlDsa87);
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let out = evaluate(&store, TargetDsa::MlDsa87, &scope);
         assert!(out.findings.is_empty());
         assert_eq!(out.assets.len(), 1);
         assert_eq!(out.assets[0].nist_quantum_level, Some(2));
+    }
+
+    #[test]
+    fn monorepo_services_do_not_bleed_safe_to_codemod_across_boundaries() {
+        let mut store = FactStore::default();
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "alpine:3.22".into(),
+            version_raw: "alpine:3.22".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("services/gateway/Dockerfile", 1, 1, 1, 16),
+        });
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "debian:bookworm".into(),
+            version_raw: "debian:bookworm".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("services/legacy/Dockerfile", 1, 1, 1, 18),
+        });
+        for path in [
+            "services/gateway/nginx.conf",
+            "services/legacy/nginx.conf",
+            "services/other/nginx.conf",
+        ] {
+            store.proxies.push(ProxyFact {
+                system: ProxySystem::Nginx,
+                scope_path: vec!["http".into()],
+                directive: ProxyDirective::SslEcdhCurve,
+                values: vec!["prime256v1".into()],
+                effective_header_limit_bytes: None,
+                span: SourceSpan::new(path, 3, 3, 1, 25),
+            });
+        }
+
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+
+        let gw = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "services/gateway/nginx.conf")
+            .unwrap();
+        assert_eq!(gw.rule, "LPQC003");
+        assert!(gw.safe_to_codemod);
+
+        let leg = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "services/legacy/nginx.conf")
+            .unwrap();
+        assert_eq!(leg.rule, "LPQC004");
+        assert!(!leg.safe_to_codemod);
+
+        let other = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "services/other/nginx.conf")
+            .unwrap();
+        assert_eq!(other.rule, "LPQC006");
+        assert!(!other.safe_to_codemod);
+    }
+
+    #[test]
+    fn multistage_builder_never_promotes_scratch_runner_and_godebug_blocks_go_tls() {
+        let mut store = FactStore::default();
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "alpine:3.22".into(),
+            version_raw: "alpine:3.22".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: false,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 16),
+        });
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::GoToolchain,
+            name: "go".into(),
+            version_raw: "1.24".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: false,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 16),
+        });
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "scratch".into(),
+            version_raw: "scratch".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 2,
+            span: SourceSpan::new("Dockerfile", 3, 3, 1, 12),
+        });
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::GoDebugDisableMlKem,
+            name: "GODEBUG".into(),
+            version_raw: "tlsmlkem=0".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 2,
+            span: SourceSpan::new("Dockerfile", 4, 4, 1, 22),
+        });
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Nginx,
+            scope_path: vec!["http".into()],
+            directive: ProxyDirective::SslEcdhCurve,
+            values: vec!["prime256v1".into()],
+            effective_header_limit_bytes: None,
+            span: SourceSpan::new("nginx.conf", 2, 2, 1, 25),
+        });
+        store.cryptos.push(CryptoFact {
+            language: crate::model::Language::Go,
+            library: "crypto/tls".into(),
+            api_symbol: "tls.Config".into(),
+            algorithm: "default".into(),
+            purpose: CryptoPurpose::KeyExchange,
+            is_explicit_pin: false,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("main.go", 10, 10, 1, 20),
+        });
+
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+
+        let nginx = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "nginx.conf")
+            .unwrap();
+        assert_eq!(nginx.rule, "LPQC006");
+        assert!(!nginx.safe_to_codemod);
+
+        assert!(
+            out.assets.is_empty(),
+            "GODEBUG=tlsmlkem=0 must block ReadyByDefault"
+        );
+        let go_f = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "main.go")
+            .unwrap();
+        assert_eq!(go_f.rule, "LPQC003");
+        assert!(!go_f.safe_to_codemod);
+    }
+
+    #[test]
+    fn legacy_go_runtime_with_godebug_preserves_lpqc004_upgrade_finding() {
+        let mut store = FactStore::default();
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::GoToolchain,
+            name: "go".into(),
+            version_raw: "1.23".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("go.mod", 3, 3, 1, 8),
+        });
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::GoDebugDisableMlKem,
+            name: "GODEBUG".into(),
+            version_raw: "tlsmlkem=0".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 3, 3, 1, 20),
+        });
+        store.cryptos.push(CryptoFact {
+            language: crate::model::Language::Go,
+            library: "crypto/tls".into(),
+            api_symbol: "tls.Config".into(),
+            algorithm: "default".into(),
+            purpose: CryptoPurpose::KeyExchange,
+            is_explicit_pin: false,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("main.go", 10, 10, 1, 20),
+        });
+
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+        let go_f = out
+            .findings
+            .iter()
+            .find(|f| f.primary.path == "main.go")
+            .unwrap();
+        assert_eq!(go_f.rule, "LPQC004");
+        assert_eq!(go_f.readiness, ReadinessStatus::BlockedByRuntime);
     }
 }

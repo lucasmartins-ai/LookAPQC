@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::CoreError;
-use crate::model::{FailOn, PolicyProfile, TargetDsa};
+use crate::model::{CbomSpecVersion, FailOn, PolicyProfile, TargetDsa};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -12,6 +12,7 @@ pub struct PolicyConfig {
     pub profile: PolicyProfile,
     pub target_dsa: TargetDsa,
     pub fail_on: FailOn,
+    pub cbom_spec: CbomSpecVersion,
 }
 
 impl Default for PolicyConfig {
@@ -20,6 +21,7 @@ impl Default for PolicyConfig {
             profile: PolicyProfile::Ncsc2028,
             target_dsa: TargetDsa::MlDsa65,
             fail_on: FailOn::None,
+            cbom_spec: CbomSpecVersion::V1_7,
         }
     }
 }
@@ -83,6 +85,13 @@ impl Default for MoscaConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceScopeRule {
+    pub name: String,
+    pub paths: Vec<String>,
+}
+
 /// Complete resolved configuration for a LookAPQC scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -91,6 +100,7 @@ pub struct LookapqcConfig {
     pub network: NetworkConfig,
     pub scan: ScanConfig,
     pub mosca: MoscaConfig,
+    pub services: Vec<ServiceScopeRule>,
 }
 
 /// Optional CLI overrides applied on top of `lookapqc.toml`.
@@ -100,6 +110,7 @@ pub struct CliOverrides {
     pub target_dsa: Option<TargetDsa>,
     pub fail_on: Option<FailOn>,
     pub max_file_bytes: Option<usize>,
+    pub cbom_spec: Option<CbomSpecVersion>,
 }
 
 impl LookapqcConfig {
@@ -180,6 +191,9 @@ impl LookapqcConfig {
         if let Some(max_file_bytes) = overrides.max_file_bytes {
             cfg.scan.max_file_bytes = max_file_bytes;
         }
+        if let Some(cbom_spec) = overrides.cbom_spec {
+            cfg.policy.cbom_spec = cbom_spec;
+        }
 
         Ok(cfg)
     }
@@ -191,6 +205,7 @@ impl LookapqcConfig {
 profile = "ncsc-2028"          # ncsc-2028 | dora | nist-8547
 target_dsa = "ml-dsa-65"       # ml-dsa-44 | ml-dsa-65 | ml-dsa-87
 fail_on = "none"               # none | low | medium | high | critical | blocker
+cbom_spec = "1.7"              # 1.6 | 1.7
 
 [network]
 mtu = 1500                     # Ethernet/VPN MTU in bytes for ClientHello checks
@@ -209,6 +224,11 @@ crqc_horizon_years = 10
 # [[mosca.paths]]
 # glob = "payments/**"
 # data_retention_years = 10
+
+# Optional explicit service boundaries for split Dockerfile/proxy layouts
+# [[services]]
+# name = "gateway"
+# paths = ["docker/gateway/**", "nginx/gateway/**"]
 "#
     }
 }
@@ -268,6 +288,7 @@ data_retention_years = 8
             target_dsa: None,
             fail_on: Some(FailOn::Blocker),
             max_file_bytes: Some(1_000_000),
+            cbom_spec: None,
         };
 
         let merged = LookapqcConfig::load_and_merge(dir.path(), None, &overrides).unwrap();

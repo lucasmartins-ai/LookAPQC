@@ -16,7 +16,8 @@ use lookapqc_codemod::{
 };
 use lookapqc_core::renderers::{self, OutputFormat};
 use lookapqc_core::{
-    CliOverrides, CoreError, FailOn, LookapqcConfig, PolicyProfile, TargetDsa, scan_repo,
+    CbomSpecVersion, CliOverrides, CoreError, FailOn, LookapqcConfig, PolicyProfile, TargetDsa,
+    scan_repo,
 };
 use lookapqc_verify::{
     ProbePolicy, VerifyError, VerifyOptions, render_verify_json, render_verify_terminal,
@@ -80,9 +81,13 @@ enum Commands {
         #[arg(long, value_enum, default_value_t = FormatArg::Terminal)]
         format: FormatArg,
 
-        /// Write CycloneDX 1.7 CBOM JSON to <PATH> in the same pass
+        /// Write CycloneDX CBOM JSON to <PATH> in the same pass
         #[arg(long, value_name = "PATH")]
         out_cbom: Option<PathBuf>,
+
+        /// CycloneDX specVersion to emit (`1.6` or `1.7`, default `1.7`)
+        #[arg(long, value_enum)]
+        cbom_spec: Option<CbomSpecArg>,
 
         /// Write SARIF 2.1.0 JSON to <PATH> in the same pass
         #[arg(long, value_name = "PATH")]
@@ -354,6 +359,23 @@ impl From<TargetDsaArg> for TargetDsa {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
+enum CbomSpecArg {
+    #[value(name = "1.6")]
+    V1_6,
+    #[value(name = "1.7")]
+    V1_7,
+}
+
+impl From<CbomSpecArg> for CbomSpecVersion {
+    fn from(value: CbomSpecArg) -> Self {
+        match value {
+            CbomSpecArg::V1_6 => Self::V1_6,
+            CbomSpecArg::V1_7 => Self::V1_7,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
 enum FailOnArg {
     None,
     Low,
@@ -402,6 +424,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
             path,
             format,
             out_cbom,
+            cbom_spec,
             out_sarif,
             out_json,
             policy,
@@ -422,6 +445,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 target_dsa: target_dsa.map(Into::into),
                 fail_on: fail_on.map(Into::into),
                 max_file_bytes,
+                cbom_spec: cbom_spec.map(Into::into),
             };
 
             let resolved_config =
@@ -472,6 +496,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 target_dsa: target_dsa.map(Into::into),
                 fail_on: None,
                 max_file_bytes,
+                cbom_spec: None,
             };
             let resolved_config =
                 LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
@@ -507,6 +532,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 target_dsa: target_dsa.map(Into::into),
                 fail_on: None,
                 max_file_bytes,
+                cbom_spec: None,
             };
             let resolved_config =
                 LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
@@ -541,6 +567,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 target_dsa: target_dsa.map(Into::into),
                 fail_on: None,
                 max_file_bytes,
+                cbom_spec: None,
             };
             let resolved_config =
                 LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
@@ -584,6 +611,7 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 target_dsa: target_dsa.map(Into::into),
                 fail_on: None,
                 max_file_bytes,
+                cbom_spec: None,
             };
             let resolved_config =
                 LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;

@@ -72,6 +72,7 @@ pub fn finalize(
     let mut report = Report {
         policy: config.policy.profile,
         target_dsa: config.policy.target_dsa,
+        cbom_spec: config.policy.cbom_spec,
         timestamp,
         summary: ReportSummary::default(),
         findings,
@@ -139,6 +140,7 @@ mod tests {
             version_raw: "alpine:3.22".into(),
             confidence: RuntimeConfidence::InferredFromBaseImage,
             is_final_stage: true,
+            stage_index: 1,
             span: SourceSpan::new("Dockerfile", 1, 1, 1, 16),
         });
         modern_store.proxies.push(ProxyFact {

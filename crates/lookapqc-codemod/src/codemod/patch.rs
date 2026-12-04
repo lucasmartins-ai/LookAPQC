@@ -264,10 +264,7 @@ pub fn write_patched_atomic(
             });
         }
 
-        fs::rename(&temp_path, &verified_target).map_err(|source| RemediateError::Io {
-            path: verified_target,
-            source,
-        })?;
+        replace_target_atomically(&temp_path, &verified_target)?;
         Ok(())
     })();
 
@@ -275,6 +272,48 @@ pub fn write_patched_atomic(
         let _ = fs::remove_file(&temp_path);
     }
     write_res
+}
+
+fn replace_target_atomically(
+    temp_path: &Path,
+    verified_target: &Path,
+) -> Result<(), RemediateError> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp_path, verified_target).map_err(|source| RemediateError::Io {
+            path: verified_target.to_path_buf(),
+            source,
+        })
+    }
+
+    #[cfg(windows)]
+    {
+        // On Windows, `fs::rename` fails when `verified_target` already exists.
+        // Swap via a sibling backup file and restore if installing the new file fails.
+        let parent = verified_target.parent().unwrap_or_else(|| Path::new("."));
+        let name = verified_target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("target");
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let backup_path = parent.join(format!(".{name}.lookapqc.bak.{}.{seq}", std::process::id()));
+
+        fs::rename(verified_target, &backup_path).map_err(|source| RemediateError::Io {
+            path: verified_target.to_path_buf(),
+            source,
+        })?;
+
+        if let Err(err) = fs::rename(temp_path, verified_target) {
+            let _ = fs::rename(&backup_path, verified_target);
+            return Err(RemediateError::Io {
+                path: verified_target.to_path_buf(),
+                source: err,
+            });
+        }
+
+        let _ = fs::remove_file(&backup_path);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

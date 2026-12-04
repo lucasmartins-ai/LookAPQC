@@ -1,6 +1,7 @@
 pub mod blast_radius;
 pub mod policy_risk;
 pub mod runtime_pin;
+pub mod scope;
 
 use crate::config::LookapqcConfig;
 use crate::error::CoreError;
@@ -13,8 +14,9 @@ pub fn correlate(
     config: &LookapqcConfig,
     timestamp: Option<String>,
 ) -> Result<Report, CoreError> {
-    let pin_out = runtime_pin::evaluate(store, config.policy.target_dsa);
+    let scope = scope::ServiceScopeResolver::new(&config.services)?;
+    let pin_out = runtime_pin::evaluate(store, config.policy.target_dsa, &scope);
     let mut findings = pin_out.findings;
-    findings.extend(blast_radius::evaluate(store, config));
+    findings.extend(blast_radius::evaluate(store, config, &scope));
     policy_risk::finalize(store, findings, pin_out.assets, config, timestamp)
 }

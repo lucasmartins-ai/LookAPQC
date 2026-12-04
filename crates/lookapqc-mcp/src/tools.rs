@@ -4,7 +4,9 @@ use lookapqc_codemod::{
     CodemodOptions, build_plan, extract_all_agent_slices, extract_slice, run_codemod,
 };
 use lookapqc_core::renderers::{self, OutputFormat};
-use lookapqc_core::{CliOverrides, LookapqcConfig, PolicyProfile, TargetDsa, scan_repo};
+use lookapqc_core::{
+    CbomSpecVersion, CliOverrides, LookapqcConfig, PolicyProfile, TargetDsa, scan_repo,
+};
 use lookapqc_verify::{VerifyOptions, verify_sandbox};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -20,7 +22,7 @@ pub fn tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "scan_cbom",
-            "description": "Scan the workspace repository in read-only mode to produce a deterministic PQC cryptographic bill of materials (agent-json, cyclonedx, or sarif), runtime pin findings (LPQC001-LPQC012), and byte-budget analysis.",
+            "description": "Scan the workspace repository in read-only mode to produce a deterministic PQC cryptographic bill of materials (agent-json, cyclonedx 1.6/1.7, or sarif), runtime pin findings (LPQC001-LPQC013), and byte-budget analysis.",
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
@@ -28,6 +30,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "properties": {
                     "path": { "type": "string", "description": "Subdirectory inside the workspace root (defaults to workspace root)." },
                     "format": { "type": "string", "enum": ["agent-json", "cyclonedx", "sarif"], "default": "agent-json" },
+                    "cbom_spec": { "type": "string", "enum": ["1.6", "1.7"], "default": "1.7" },
                     "policy": { "type": "string", "enum": ["ncsc-2028", "dora", "nist-8547"] },
                     "target_dsa": { "type": "string", "enum": ["ml-dsa-44", "ml-dsa-65", "ml-dsa-87"] },
                     "config": { "type": "string", "description": "Path inside workspace to lookapqc.toml." },
@@ -146,6 +149,7 @@ pub fn tool_definitions() -> Vec<Value> {
 struct ScanCbomArgs {
     path: Option<String>,
     format: Option<String>,
+    cbom_spec: Option<String>,
     policy: Option<String>,
     target_dsa: Option<String>,
     config: Option<String>,
@@ -244,12 +248,23 @@ fn handle_scan_cbom(policy: &McpServerPolicy, raw: Value) -> Result<Value, ToolD
             )));
         }
     };
+    let cbom_spec = match args.cbom_spec.as_deref() {
+        None => None,
+        Some("1.6") => Some(CbomSpecVersion::V1_6),
+        Some("1.7") => Some(CbomSpecVersion::V1_7),
+        Some(other) => {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "unsupported cbom_spec `{other}` (expected 1.6 or 1.7)"
+            )));
+        }
+    };
     let (target_dir, resolved_cfg) = load_scoped_config(
         policy,
         args.path.as_deref(),
         args.config.as_deref(),
         args.policy.as_deref(),
         args.target_dsa.as_deref(),
+        cbom_spec,
         args.max_file_bytes,
     )?;
 
@@ -272,6 +287,7 @@ fn handle_plan_migration(policy: &McpServerPolicy, raw: Value) -> Result<Value, 
         args.config.as_deref(),
         args.policy.as_deref(),
         args.target_dsa.as_deref(),
+        None,
         args.max_file_bytes,
     )?;
 
@@ -301,6 +317,7 @@ fn handle_apply_codemod(policy: &McpServerPolicy, raw: Value) -> Result<Value, T
         args.config.as_deref(),
         args.policy.as_deref(),
         args.target_dsa.as_deref(),
+        None,
         args.max_file_bytes,
     )?;
     let report = scan_repo(&target_dir, &resolved_cfg, None)
@@ -346,6 +363,7 @@ fn handle_get_refactor_slice(
         args.config.as_deref(),
         args.policy.as_deref(),
         args.target_dsa.as_deref(),
+        None,
         args.max_file_bytes,
     )?;
     let report = scan_repo(&target_dir, &resolved_cfg, None)
@@ -375,6 +393,7 @@ fn handle_verify_sandbox(policy: &McpServerPolicy, raw: Value) -> Result<Value, 
         args.config.as_deref(),
         args.policy.as_deref(),
         args.target_dsa.as_deref(),
+        None,
         args.max_file_bytes,
     )?;
 
@@ -400,6 +419,7 @@ fn load_scoped_config(
     config_arg: Option<&str>,
     profile_arg: Option<&str>,
     dsa_arg: Option<&str>,
+    cbom_spec: Option<CbomSpecVersion>,
     max_file_bytes: Option<usize>,
 ) -> Result<(std::path::PathBuf, LookapqcConfig), ToolDispatchError> {
     let target_dir = policy
@@ -437,6 +457,7 @@ fn load_scoped_config(
         target_dsa,
         fail_on: None,
         max_file_bytes,
+        cbom_spec,
     };
 
     let cfg =
