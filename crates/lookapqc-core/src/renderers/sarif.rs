@@ -310,7 +310,13 @@ mod tests {
             max_length: Some(512),
             span: SourceSpan::new("prisma/schema.prisma", 19, 19, 1, 30),
         });
-        correlate(&store, &LookapqcConfig::default(), None).unwrap()
+        correlate(
+            &store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap()
     }
 
     #[test]

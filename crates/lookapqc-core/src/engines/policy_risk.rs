@@ -152,7 +152,13 @@ mod tests {
             span: SourceSpan::new("nginx.conf", 4, 4, 1, 25),
         });
 
-        let report = correlate(&modern_store, &LookapqcConfig::default(), None).unwrap();
+        let report = correlate(
+            &modern_store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let f = report
             .findings
             .iter()
@@ -164,7 +170,13 @@ mod tests {
         // 2. Bookworm + classical pin -> BlockedByRuntime, safe_to_codemod = false
         let mut legacy_store = modern_store.clone();
         legacy_store.runtimes[0].name = "debian:bookworm".into();
-        let legacy_report = correlate(&legacy_store, &LookapqcConfig::default(), None).unwrap();
+        let legacy_report = correlate(
+            &legacy_store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let lf = legacy_report
             .findings
             .iter()
@@ -178,7 +190,13 @@ mod tests {
             proxies: modern_store.proxies,
             ..Default::default()
         };
-        let unknown_report = correlate(&unknown_store, &LookapqcConfig::default(), None).unwrap();
+        let unknown_report = correlate(
+            &unknown_store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let uf = unknown_report
             .findings
             .iter()
@@ -233,7 +251,13 @@ mod tests {
             span: SourceSpan::new("certs/bundle.pem", 1, 1, 1, 10),
         });
 
-        let report = correlate(&store, &LookapqcConfig::default(), None).unwrap();
+        let report = correlate(
+            &store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let f11 = report
             .findings
             .iter()
@@ -283,7 +307,13 @@ mod tests {
             not_after_epoch: None,
             span: SourceSpan::new("certs/fullchain.pem", 1, 1, 1, 10),
         });
-        let report = correlate(&store, &LookapqcConfig::default(), None).unwrap();
+        let report = correlate(
+            &store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let f10 = report
             .findings
             .iter()
@@ -320,7 +350,13 @@ mod tests {
             max_length: Some(1024),
             span: SourceSpan::new("db/001.sql", 5, 5, 1, 1),
         });
-        let report = correlate(&store, &LookapqcConfig::default(), None).unwrap();
+        let report = correlate(
+            &store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let token = report
             .findings
             .iter()
@@ -379,7 +415,13 @@ mod tests {
             let mut cfg = LookapqcConfig::default();
             cfg.policy.profile = profile;
             cfg.mosca.data_retention_years = Some(25);
-            let report = correlate(&store, &cfg, None).unwrap();
+            let report = correlate(
+                &store,
+                &cfg,
+                &crate::compat::CompatDb::load_embedded().unwrap(),
+                None,
+            )
+            .unwrap();
             for rule in ["LPQC009", "LPQC010"] {
                 let f = report.findings.iter().find(|f| f.rule == rule).unwrap();
                 assert!(f.is_advisory(), "{rule} under {profile:?}");
@@ -409,7 +451,13 @@ mod tests {
         });
 
         let default_cfg = LookapqcConfig::default();
-        let r_off = correlate(&store, &default_cfg, None).unwrap();
+        let r_off = correlate(
+            &store,
+            &default_cfg,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         assert!(!r_off.findings.iter().any(|f| f.mosca_urgent));
 
         let mut mosca_cfg = LookapqcConfig::default();
@@ -417,7 +465,13 @@ mod tests {
             glob: "payments/**".into(),
             data_retention_years: 10,
         });
-        let r_on = correlate(&store, &mosca_cfg, None).unwrap();
+        let r_on = correlate(
+            &store,
+            &mosca_cfg,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let f = r_on.findings.iter().find(|f| f.rule == "LPQC006").unwrap();
         assert!(f.mosca_urgent);
         assert_eq!(f.severity, Severity::Critical);
@@ -439,7 +493,13 @@ mod tests {
 
         let mut cfg = LookapqcConfig::default();
         cfg.policy.profile = PolicyProfile::Dora;
-        let report = correlate(&store, &cfg, None).unwrap();
+        let report = correlate(
+            &store,
+            &cfg,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let f7 = report
             .findings
             .iter()

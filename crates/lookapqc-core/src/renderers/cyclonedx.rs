@@ -264,10 +264,22 @@ mod tests {
     fn emits_configurable_spec_version_with_distinct_deterministic_serial() {
         let mut cfg16 = LookapqcConfig::default();
         cfg16.policy.cbom_spec = CbomSpecVersion::V1_6;
-        let rep16 = correlate(&FactStore::default(), &cfg16, None).unwrap();
+        let rep16 = correlate(
+            &FactStore::default(),
+            &cfg16,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let json16: serde_json::Value = serde_json::from_str(&render(&rep16).unwrap()).unwrap();
 
-        let rep17 = correlate(&FactStore::default(), &LookapqcConfig::default(), None).unwrap();
+        let rep17 = correlate(
+            &FactStore::default(),
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let json17: serde_json::Value = serde_json::from_str(&render(&rep17).unwrap()).unwrap();
 
         assert_eq!(json16["specVersion"], "1.6");
@@ -283,7 +295,13 @@ mod tests {
             effective_header_limit_bytes: None,
             span: crate::model::SourceSpan::new("nginx.conf", 2, 2, 1, 20),
         });
-        let hndl16 = correlate(&hndl_store, &cfg16, None).unwrap();
+        let hndl16 = correlate(
+            &hndl_store,
+            &cfg16,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
         let hndl_json: serde_json::Value = serde_json::from_str(&render(&hndl16).unwrap()).unwrap();
         assert_eq!(
             hndl_json["components"][0]["cryptoProperties"]["algorithmProperties"]["primitive"],

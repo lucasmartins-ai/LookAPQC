@@ -110,7 +110,8 @@ pub fn scan_repo_with_overrides(
     store.diagnostics.extend(walk_output.diagnostics);
     store.sort_canonical();
 
-    engines::correlate(&store, config, timestamp)
+    let db = CompatDb::load_embedded()?;
+    engines::correlate(&store, config, &db, timestamp)
 }
 
 fn has_backslash_component(root: &Path, abs_path: &Path) -> bool {

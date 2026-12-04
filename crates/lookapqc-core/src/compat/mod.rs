@@ -317,7 +317,7 @@ impl CompatDb {
         Self::from_files(EMBEDDED_FILES.iter().copied())
     }
 
-    fn from_files<'a>(
+    pub(crate) fn from_files<'a>(
         files: impl IntoIterator<Item = (&'a str, &'a str)>,
     ) -> Result<Self, CoreError> {
         let mut db_version: Option<String> = None;

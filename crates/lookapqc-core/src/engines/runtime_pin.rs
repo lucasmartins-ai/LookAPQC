@@ -1,3 +1,4 @@
+use crate::compat::{CompatDb, CompatOwner, CompatVersion};
 use crate::engines::scope::ServiceScopeResolver;
 use crate::model::{
     AssetRecord, CertFact, CertKind, CryptoFact, CryptoPurpose, FactStore, Finding, ProxyDirective,
@@ -11,6 +12,39 @@ pub struct RuntimePinOutput {
     pub assets: Vec<AssetRecord>,
 }
 
+/// Version boundaries for one scan, resolved once from the compatibility database.
+struct Boundaries<'a> {
+    db: &'a CompatDb,
+    openssl: Option<CompatVersion>,
+    go: Option<CompatVersion>,
+    openssh: Option<CompatVersion>,
+    envoy: Option<CompatVersion>,
+    caddy: Option<CompatVersion>,
+}
+
+impl<'a> Boundaries<'a> {
+    fn new(db: &'a CompatDb) -> Self {
+        Self {
+            db,
+            openssl: db.boundary_version(CompatOwner::OpenSsl),
+            go: db.boundary_version(CompatOwner::GoTls),
+            openssh: db.boundary_version(CompatOwner::OpenSsh),
+            envoy: db.boundary_version(CompatOwner::Envoy),
+            caddy: db.boundary_version(CompatOwner::Caddy),
+        }
+    }
+}
+
+/// Renders a boundary for action text (`"3.5"`), or `"?"` when the database has none.
+fn show(boundary: Option<CompatVersion>) -> String {
+    boundary.map_or_else(|| "?".to_string(), |v| v.to_string())
+}
+
+/// `Some(true)` when `version >= boundary`; `None` when the database declares no boundary.
+fn meets(version: (u32, u32), boundary: Option<CompatVersion>) -> Option<bool> {
+    boundary.map(|b| version >= b.as_tuple())
+}
+
 #[derive(Debug, Clone)]
 enum RuntimeStatus {
     Compatible(SourceSpan),
@@ -22,8 +56,10 @@ pub fn evaluate(
     store: &FactStore,
     target_dsa: TargetDsa,
     scope: &ServiceScopeResolver,
+    db: &CompatDb,
 ) -> RuntimePinOutput {
     let mut out = RuntimePinOutput::default();
+    let b = Boundaries::new(db);
 
     for rt in &store.runtimes {
         if rt.kind == RuntimeKind::GoDebugDisableMlKem && rt.is_final_stage {
@@ -40,7 +76,7 @@ pub fn evaluate(
                 size_budget: None,
                 safe_to_codemod: false,
                 mosca_urgent: false,
-                action: "Remove `tlsmlkem=0` from Dockerfile `ENV GODEBUG` so Go 1.24+ retains default X25519MLKEM768 key exchange.".to_string(),
+                action: format!("Remove `tlsmlkem=0` from Dockerfile `ENV GODEBUG` so Go {}+ retains default X25519MLKEM768 key exchange.", show(b.go)),
             });
         }
     }
@@ -50,25 +86,25 @@ pub fn evaluate(
         let openssl_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
             matches!(r.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
         });
-        let openssl_status = resolve_openssl_status(&openssl_runtimes);
+        let openssl_status = resolve_openssl_status(&openssl_runtimes, &b);
 
         match proxy.system {
             ProxySystem::Nginx => {
-                evaluate_nginx_proxy(proxy, &openssl_status, &mut out);
+                evaluate_nginx_proxy(proxy, &openssl_status, &b, &mut out);
             }
             ProxySystem::OpenSsh => {
                 let ssh_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
                     r.kind == RuntimeKind::OpenSshRuntime
                 });
-                let openssh_status = resolve_openssh_status(&ssh_runtimes, &openssl_status);
-                evaluate_openssh_proxy(proxy, &openssh_status, &mut out);
+                let openssh_status = resolve_openssh_status(&ssh_runtimes, &openssl_status, &b);
+                evaluate_openssh_proxy(proxy, &openssh_status, &b, &mut out);
             }
             ProxySystem::Envoy => {
                 let envoy_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
                     r.kind == RuntimeKind::EnvoyRuntime
                 });
-                let envoy_status = resolve_envoy_status(&envoy_runtimes);
-                evaluate_envoy_proxy(proxy, &envoy_status, &mut out);
+                let envoy_status = resolve_envoy_status(&envoy_runtimes, &b);
+                evaluate_envoy_proxy(proxy, &envoy_status, &b, &mut out);
             }
             ProxySystem::Caddy => {
                 let caddy_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
@@ -77,9 +113,9 @@ pub fn evaluate(
                 let go_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
                     r.kind == RuntimeKind::GoToolchain
                 });
-                let go_status = resolve_go_status(&go_runtimes);
-                let caddy_status = resolve_caddy_status(&caddy_runtimes, &go_status);
-                evaluate_caddy_proxy(proxy, &caddy_status, &mut out);
+                let go_status = resolve_go_status(&go_runtimes, &b);
+                let caddy_status = resolve_caddy_status(&caddy_runtimes, &go_status, &b);
+                evaluate_caddy_proxy(proxy, &caddy_status, &b, &mut out);
             }
             ProxySystem::CloudTlsPolicy => {
                 evaluate_cloud_tls_policy(proxy, &mut out);
@@ -101,8 +137,8 @@ pub fn evaluate(
             })
             .into_iter()
             .next();
-        let openssl_status = resolve_openssl_status(&openssl_runtimes);
-        let go_status = resolve_go_status(&go_runtimes);
+        let openssl_status = resolve_openssl_status(&openssl_runtimes, &b);
+        let go_status = resolve_go_status(&go_runtimes, &b);
 
         evaluate_crypto_fact(
             crypto,
@@ -112,6 +148,7 @@ pub fn evaluate(
             &go_status,
             godebug_disable,
             target_dsa,
+            &b,
             &mut out,
         );
     }
@@ -123,28 +160,37 @@ pub fn evaluate(
     out
 }
 
-fn resolve_openssl_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+/// Maps a parsed version against a boundary: `Compatible`/`Legacy`, or `Unknown` without one.
+fn classify(
+    version: (u32, u32),
+    boundary: Option<CompatVersion>,
+    span: &SourceSpan,
+) -> RuntimeStatus {
+    match meets(version, boundary) {
+        Some(true) => RuntimeStatus::Compatible(span.clone()),
+        Some(false) => RuntimeStatus::Legacy(span.clone()),
+        None => RuntimeStatus::Unknown,
+    }
+}
+
+fn resolve_openssl_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeStatus {
     // Only final runtime stages (or non-Docker manifests) govern OpenSSL behavior.
     for rt in runtimes {
         if rt.kind == RuntimeKind::OpenSslHint
             && rt.is_final_stage
-            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+            && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            if (maj, min) >= (3, 5) {
-                return RuntimeStatus::Compatible(rt.span.clone());
-            }
-            return RuntimeStatus::Legacy(rt.span.clone());
+            return classify(version, b.openssl, &rt.span);
         }
     }
 
     for rt in runtimes {
         if rt.kind == RuntimeKind::OsBaseImage && rt.is_final_stage {
             let lower = rt.name.to_ascii_lowercase();
-            if is_modern_openssl_base_image(&lower) {
-                return RuntimeStatus::Compatible(rt.span.clone());
-            }
-            if is_legacy_openssl_base_image(&lower) {
-                return RuntimeStatus::Legacy(rt.span.clone());
+            match b.db.openssl_image_is_modern(&lower) {
+                Some(true) => return RuntimeStatus::Compatible(rt.span.clone()),
+                Some(false) => return RuntimeStatus::Legacy(rt.span.clone()),
+                None => {}
             }
         }
     }
@@ -152,51 +198,14 @@ fn resolve_openssl_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
     RuntimeStatus::Unknown
 }
 
-fn is_modern_openssl_base_image(image: &str) -> bool {
-    image.contains("trixie")
-        || image.contains("debian:13")
-        || image.contains("debian:sid")
-        || image.contains("ubuntu:25.")
-        || image.contains("ubuntu:26.")
-        || image.contains("alpine:3.22")
-        || image.contains("alpine:3.23")
-        || image.contains("alpine:3.24")
-        || image.contains("alpine3.22")
-        || image.contains("alpine3.23")
-        || image.contains("alpine3.24")
-}
-
-fn is_legacy_openssl_base_image(image: &str) -> bool {
-    image.contains("bookworm")
-        || image.contains("bullseye")
-        || image.contains("buster")
-        || image.contains("debian:12")
-        || image.contains("debian:11")
-        || image.contains("debian:10")
-        || image.contains("ubuntu:20.04")
-        || image.contains("ubuntu:22.04")
-        || image.contains("ubuntu:24.04")
-        || image.contains("alpine:3.18")
-        || image.contains("alpine:3.19")
-        || image.contains("alpine:3.20")
-        || image.contains("alpine:3.21")
-        || image.contains("alpine3.18")
-        || image.contains("alpine3.19")
-        || image.contains("alpine3.20")
-        || image.contains("alpine3.21")
-}
-
-fn resolve_go_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+fn resolve_go_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeStatus {
     // Prefer exact `go.mod` toolchain declarations, then fallback to builder `FROM golang:...` stage.
     for rt in runtimes {
         if rt.kind == RuntimeKind::GoToolchain
             && rt.confidence == RuntimeConfidence::Exact
-            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+            && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            if (maj, min) >= (1, 24) {
-                return RuntimeStatus::Compatible(rt.span.clone());
-            }
-            return RuntimeStatus::Legacy(rt.span.clone());
+            return classify(version, b.go, &rt.span);
         }
     }
 
@@ -209,11 +218,8 @@ fn resolve_go_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
         .collect();
     builder_go.sort_by_key(|a| std::cmp::Reverse(a.stage_index));
     for rt in builder_go {
-        if let Some((maj, min)) = parse_major_minor(&rt.version_raw) {
-            if (maj, min) >= (1, 24) {
-                return RuntimeStatus::Compatible(rt.span.clone());
-            }
-            return RuntimeStatus::Legacy(rt.span.clone());
+        if let Some(version) = parse_major_minor(&rt.version_raw) {
+            return classify(version, b.go, &rt.span);
         }
     }
 
@@ -223,44 +229,40 @@ fn resolve_go_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
 fn resolve_openssh_status(
     runtimes: &[&RuntimeFact],
     openssl_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
 ) -> RuntimeStatus {
     for rt in runtimes {
         if rt.kind == RuntimeKind::OpenSshRuntime
-            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+            && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            if (maj, min) >= (9, 9) {
-                return RuntimeStatus::Compatible(rt.span.clone());
-            }
-            return RuntimeStatus::Legacy(rt.span.clone());
+            return classify(version, b.openssh, &rt.span);
         }
     }
     openssl_status.clone()
 }
 
-fn resolve_envoy_status(runtimes: &[&RuntimeFact]) -> RuntimeStatus {
+fn resolve_envoy_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeStatus {
     for rt in runtimes {
         if rt.kind == RuntimeKind::EnvoyRuntime && rt.is_final_stage {
             let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
-            if let Some((maj, min)) = parse_major_minor(tag) {
-                if (maj, min) >= (1, 33) {
-                    return RuntimeStatus::Compatible(rt.span.clone());
-                }
-                return RuntimeStatus::Legacy(rt.span.clone());
+            if let Some(version) = parse_major_minor(tag) {
+                return classify(version, b.envoy, &rt.span);
             }
         }
     }
     RuntimeStatus::Unknown
 }
 
-fn resolve_caddy_status(runtimes: &[&RuntimeFact], go_status: &RuntimeStatus) -> RuntimeStatus {
+fn resolve_caddy_status(
+    runtimes: &[&RuntimeFact],
+    go_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
+) -> RuntimeStatus {
     for rt in runtimes {
         if rt.kind == RuntimeKind::CaddyRuntime && rt.is_final_stage {
             let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
-            if let Some((maj, min)) = parse_major_minor(tag) {
-                if (maj, min) >= (2, 10) {
-                    return RuntimeStatus::Compatible(rt.span.clone());
-                }
-                return RuntimeStatus::Legacy(rt.span.clone());
+            if let Some(version) = parse_major_minor(tag) {
+                return classify(version, b.caddy, &rt.span);
             }
         }
     }
@@ -290,8 +292,10 @@ fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
 fn evaluate_nginx_proxy(
     proxy: &ProxyFact,
     openssl_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    let openssl = show(b.openssl);
     match proxy.directive {
         ProxyDirective::SslProtocols => {
             let has_legacy_proto = proxy.values.iter().any(|v| {
@@ -325,9 +329,12 @@ fn evaluate_nginx_proxy(
                     proxy.span.clone(),
                     proxy.values.join(" "),
                     "TLSv1.3 (X25519MLKEM768)",
-                    "Enable TLSv1.3 so OpenSSL 3.5+ can negotiate X25519MLKEM768.",
-                    "Upgrade base image to OpenSSL 3.5+ and enable TLSv1.3 in Nginx.",
+                    &format!("Enable TLSv1.3 so OpenSSL {openssl}+ can negotiate X25519MLKEM768."),
+                    &format!(
+                        "Upgrade base image to OpenSSL {openssl}+ and enable TLSv1.3 in Nginx."
+                    ),
                     openssl_status,
+                    b,
                     out,
                 );
             } else {
@@ -358,13 +365,12 @@ fn evaluate_nginx_proxy(
                             readiness: ReadinessStatus::BlockedByRuntime,
                             primary: proxy.span.clone(),
                             related: vec![rt_span.clone()],
-                            current_alg: "TLSv1.3 (classical OpenSSL < 3.5)".to_string(),
+                            current_alg: format!("TLSv1.3 (classical OpenSSL < {openssl})"),
                             target_alg: "X25519MLKEM768".to_string(),
                             size_budget: None,
                             safe_to_codemod: false,
                             mosca_urgent: false,
-                            action: "Upgrade container base image to OpenSSL 3.5+ (e.g., Debian Trixie or Alpine 3.22+) before enabling PQC curves."
-                                .to_string(),
+                            action: format!("Upgrade container base image to OpenSSL {openssl}+ (e.g., Debian Trixie or Alpine 3.22+) before enabling PQC curves."),
                         });
                     }
                     RuntimeStatus::Unknown => {}
@@ -395,9 +401,14 @@ fn evaluate_nginx_proxy(
                 proxy.span.clone(),
                 joined,
                 "X25519MLKEM768",
-                "Remove or update classical ssl_ecdh_curve pin so OpenSSL 3.5+ defaults to X25519MLKEM768.",
-                "Upgrade base image to OpenSSL 3.5+ before updating ssl_ecdh_curve; modifying Nginx now would fail nginx -t.",
+                &format!(
+                    "Remove or update classical ssl_ecdh_curve pin so OpenSSL {openssl}+ defaults to X25519MLKEM768."
+                ),
+                &format!(
+                    "Upgrade base image to OpenSSL {openssl}+ before updating ssl_ecdh_curve; modifying Nginx now would fail nginx -t."
+                ),
                 openssl_status,
+                b,
                 out,
             );
         }
@@ -408,8 +419,10 @@ fn evaluate_nginx_proxy(
 fn evaluate_envoy_proxy(
     proxy: &ProxyFact,
     envoy_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    let envoy = show(b.envoy);
     match proxy.directive {
         ProxyDirective::TlsMinVersion => {
             if proxy.values.iter().any(|v| {
@@ -448,8 +461,11 @@ fn evaluate_envoy_proxy(
                     proxy.values.join(" "),
                     "TLSv1_3 (X25519MLKEM768)",
                     "Raise Envoy tls_maximum_protocol_version to TLSv1_3 and configure X25519MLKEM768.",
-                    "Upgrade Envoy to v1.33+ (BoringSSL ML-KEM) before enabling TLSv1_3/X25519MLKEM768.",
+                    &format!(
+                        "Upgrade Envoy to v{envoy}+ (BoringSSL ML-KEM) before enabling TLSv1_3/X25519MLKEM768."
+                    ),
                     envoy_status,
+                    b,
                     out,
                 );
                 for f in &mut out.findings[before_len..] {
@@ -482,8 +498,11 @@ fn evaluate_envoy_proxy(
                 joined,
                 "X25519MLKEM768",
                 "Update Envoy tls_params.ecdh_curves to include X25519MLKEM768 with classical fallback.",
-                "Upgrade Envoy to v1.33+ (BoringSSL ML-KEM) before updating ecdh_curves.",
+                &format!(
+                    "Upgrade Envoy to v{envoy}+ (BoringSSL ML-KEM) before updating ecdh_curves."
+                ),
                 envoy_status,
+                b,
                 out,
             );
             for f in &mut out.findings[before_len..] {
@@ -497,8 +516,10 @@ fn evaluate_envoy_proxy(
 fn evaluate_caddy_proxy(
     proxy: &ProxyFact,
     caddy_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    let (caddy, go) = (show(b.caddy), show(b.go));
     match proxy.directive {
         ProxyDirective::TlsMinVersion => {
             let has_legacy = proxy.values.iter().any(|v| {
@@ -536,9 +557,12 @@ fn evaluate_caddy_proxy(
                     proxy.span.clone(),
                     proxy.values.join(" "),
                     "tls1.3 (x25519mlkem768)",
-                    "Allow tls1.3 in Caddyfile `tls { protocols ... }` so Caddy 2.10+ negotiates x25519mlkem768.",
-                    "Upgrade Caddy to 2.10+ (Go 1.24+) and allow tls1.3.",
+                    &format!(
+                        "Allow tls1.3 in Caddyfile `tls {{ protocols ... }}` so Caddy {caddy}+ negotiates x25519mlkem768."
+                    ),
+                    &format!("Upgrade Caddy to {caddy}+ (Go {go}+) and allow tls1.3."),
                     caddy_status,
+                    b,
                     out,
                 );
                 for f in &mut out.findings[before_len..] {
@@ -571,8 +595,9 @@ fn evaluate_caddy_proxy(
                 joined,
                 "x25519mlkem768",
                 "Remove classical `curves` pin or include `x25519mlkem768` in Caddyfile `tls` block.",
-                "Upgrade Caddy to 2.10+ (Go 1.24+) before configuring PQC curves.",
+                &format!("Upgrade Caddy to {caddy}+ (Go {go}+) before configuring PQC curves."),
                 caddy_status,
+                b,
                 out,
             );
             for f in &mut out.findings[before_len..] {
@@ -653,16 +678,18 @@ fn evaluate_cloud_tls_policy(proxy: &ProxyFact, out: &mut RuntimePinOutput) {
 fn evaluate_openssh_proxy(
     proxy: &ProxyFact,
     openssh_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    let openssh = show(b.openssh);
     match proxy.directive {
         ProxyDirective::KexAlgorithms => {
             let joined = proxy.values.join(",");
             let list = KexList::parse(&proxy.values);
 
             match list.modifier {
-                // `+list` appends to and `^list` prepends to the defaults, so the OpenSSH 9.9+
-                // default `mlkem768x25519-sha256` stays offered.
+                // `+list` appends to and `^list` prepends to the defaults, so the default
+                // `mlkem768x25519-sha256` of a compatible OpenSSH stays offered.
                 Some('+') | Some('^') => {
                     out.assets.push(kex_asset(&list, &joined, proxy));
                     return;
@@ -691,7 +718,7 @@ fn evaluate_openssh_proxy(
                     false,
                     ReadinessStatus::BlockedByRuntime,
                     "LPQC004",
-                    "Upgrade OpenSSH to 9.9+ before removing or updating KexAlgorithms.",
+                    format!("Upgrade OpenSSH to {openssh}+ before removing or updating KexAlgorithms."),
                 ),
                 // The codemod only prepends to explicit lists; a `-` exclusion is a deliberate
                 // operator choice that needs a human edit.
@@ -703,21 +730,21 @@ fn evaluate_openssh_proxy(
                     false,
                     ReadinessStatus::BlockedByPin,
                     "LPQC005",
-                    "KexAlgorithms `-` list removes mlkem768x25519-sha256 from the OpenSSH defaults; drop that pattern from the exclusion list.",
+                    "KexAlgorithms `-` list removes mlkem768x25519-sha256 from the OpenSSH defaults; drop that pattern from the exclusion list.".to_string(),
                 ),
                 RuntimeStatus::Compatible(rt_span) => (
                     vec![rt_span.clone()],
                     true,
                     ReadinessStatus::BlockedByPin,
                     "LPQC005",
-                    "Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+.",
+                    format!("Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH {openssh}+."),
                 ),
                 RuntimeStatus::Unknown => (
                     vec![],
                     false,
                     ReadinessStatus::BlockedByPin,
                     "LPQC005",
-                    "Verify OpenSSH >= 9.9 runtime and remove classical KexAlgorithms pin.",
+                    format!("Verify OpenSSH >= {openssh} runtime and remove classical KexAlgorithms pin."),
                 ),
             };
 
@@ -734,7 +761,7 @@ fn evaluate_openssh_proxy(
                 size_budget: None,
                 safe_to_codemod,
                 mosca_urgent: false,
-                action: action.to_string(),
+                action,
             });
         }
         ProxyDirective::HostKeyAlgorithms => {
@@ -768,8 +795,10 @@ fn evaluate_crypto_fact(
     go_status: &RuntimeStatus,
     godebug_disable: Option<&RuntimeFact>,
     target_dsa: TargetDsa,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    let (go, openssl) = (show(b.go), show(b.openssl));
     if crypto.is_obsolete_draft {
         out.findings.push(Finding {
             id: String::new(),
@@ -834,6 +863,7 @@ fn evaluate_crypto_fact(
                     "Raise maximum TLS version to TLS 1.3 so hybrid PQC key exchange can negotiate.",
                     "Upgrade runtime toolchain and raise maximum TLS version to TLS 1.3.",
                     rt_status,
+                    b,
                     out,
                 );
             }
@@ -882,7 +912,7 @@ fn evaluate_crypto_fact(
                         size_budget: None,
                         safe_to_codemod: false,
                         mosca_urgent: false,
-                        action: "Remove `tlsmlkem=0` from container GODEBUG so Go 1.24+ retains default X25519MLKEM768 key exchange.".to_string(),
+                        action: format!("Remove `tlsmlkem=0` from container GODEBUG so Go {go}+ retains default X25519MLKEM768 key exchange."),
                     });
                     return;
                 }
@@ -917,8 +947,7 @@ fn evaluate_crypto_fact(
                             size_budget: None,
                             safe_to_codemod: false,
                             mosca_urgent: false,
-                            action: "Upgrade Go (>= 1.24) or OpenSSL (>= 3.5) base runtime to enable default X25519MLKEM768."
-                                .to_string(),
+                            action: format!("Upgrade Go (>= {go}) or OpenSSL (>= {openssl}) base runtime to enable default X25519MLKEM768."),
                         });
                     }
                     RuntimeStatus::Unknown => {
@@ -948,8 +977,11 @@ fn evaluate_crypto_fact(
                 crypto.algorithm.clone(),
                 "X25519MLKEM768",
                 "Remove classical curve pin so runtime defaults to X25519MLKEM768.",
-                "Upgrade runtime (Go >= 1.24 / OpenSSL >= 3.5) before removing classical curve pin.",
+                &format!(
+                    "Upgrade runtime (Go >= {go} / OpenSSL >= {openssl}) before removing classical curve pin."
+                ),
                 rt_status,
+                b,
                 out,
             );
         }
@@ -1207,6 +1239,7 @@ fn evaluate_cert_fact(cert: &CertFact, target_dsa: TargetDsa, out: &mut RuntimeP
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_tls_pin_or_runtime(
     primary: SourceSpan,
     current_alg: String,
@@ -1214,6 +1247,7 @@ fn emit_tls_pin_or_runtime(
     pin_action: &str,
     runtime_action: &str,
     rt_status: &RuntimeStatus,
+    b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
     match rt_status {
@@ -1265,8 +1299,11 @@ fn emit_tls_pin_or_runtime(
                 size_budget: None,
                 safe_to_codemod: false,
                 mosca_urgent: false,
-                action: "Runtime version could not be confirmed; verify OpenSSL >= 3.5 or Go >= 1.24 before modifying pin."
-                    .to_string(),
+                action: format!(
+                    "Runtime version could not be confirmed; verify OpenSSL >= {} or Go >= {} before modifying pin.",
+                    show(b.openssl),
+                    show(b.go)
+                ),
             });
         }
     }
@@ -1310,7 +1347,7 @@ fn make_asset(
     }
 }
 
-/// The ML-KEM hybrid KEX OpenSSH 9.9+ offers by default (and 10.0+ prefers).
+/// The ML-KEM hybrid KEX a compatible OpenSSH offers by default (see `compat/openssh.toml`).
 const OPENSSH_MLKEM_KEX: &str = "mlkem768x25519-sha256";
 
 /// A parsed `KexAlgorithms` value. OpenSSH applies a leading `+`, `-` or `^` to the whole
@@ -1569,7 +1606,12 @@ mod tests {
 
     fn eval(value: &str) -> RuntimePinOutput {
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        evaluate(&sshd_kex(value), TargetDsa::MlDsa65, &scope)
+        evaluate(
+            &sshd_kex(value),
+            TargetDsa::MlDsa65,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        )
     }
 
     #[test]
@@ -1649,7 +1691,12 @@ mod tests {
 
     fn eval_data(alg: &str, target: TargetDsa) -> RuntimePinOutput {
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        evaluate(&data_encryption_store(alg), target, &scope)
+        evaluate(
+            &data_encryption_store(alg),
+            target,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        )
     }
 
     #[test]
@@ -1728,7 +1775,12 @@ mod tests {
             span: SourceSpan::new("signer.go", 8, 8, 2, 20),
         });
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let out = evaluate(&store, TargetDsa::MlDsa87, &scope);
+        let out = evaluate(
+            &store,
+            TargetDsa::MlDsa87,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        );
         assert!(out.findings.is_empty());
         assert_eq!(out.assets.len(), 1);
         assert_eq!(out.assets[0].nist_quantum_level, Some(2));
@@ -1771,7 +1823,12 @@ mod tests {
         }
 
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+        let out = evaluate(
+            &store,
+            TargetDsa::MlDsa65,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        );
 
         let gw = out
             .findings
@@ -1857,7 +1914,12 @@ mod tests {
         });
 
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+        let out = evaluate(
+            &store,
+            TargetDsa::MlDsa65,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        );
 
         let nginx = out
             .findings
@@ -1913,7 +1975,12 @@ mod tests {
         });
 
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let out = evaluate(&store, TargetDsa::MlDsa65, &scope);
+        let out = evaluate(
+            &store,
+            TargetDsa::MlDsa65,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        );
         let go_f = out
             .findings
             .iter()
@@ -1921,5 +1988,66 @@ mod tests {
             .unwrap();
         assert_eq!(go_f.rule, "LPQC004");
         assert_eq!(go_f.readiness, ReadinessStatus::BlockedByRuntime);
+    }
+
+    fn nginx_pin_on_alpine_322() -> FactStore {
+        let mut store = FactStore::default();
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "alpine:3.22".into(),
+            version_raw: "alpine:3.22".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 16),
+        });
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Nginx,
+            scope_path: vec!["http".into()],
+            directive: ProxyDirective::SslEcdhCurve,
+            values: vec!["prime256v1".into()],
+            effective_header_limit_bytes: None,
+            span: SourceSpan::new("nginx.conf", 3, 3, 1, 25),
+        });
+        store
+    }
+
+    fn openssl_db(entry: &str, image: &str) -> CompatDb {
+        let text = format!(
+            "schema = 1\ndb_version = \"t\"\n{entry}\n[[image]]\nid = \"alpine\"\npatterns = [\"alpine:3.22\"]\nos_family = \"alpine\"\nopenssl = \"{image}\"\nsource = \"https://example.org\"\nlast_verified = \"2026-12-04\"\n"
+        );
+        CompatDb::from_files([("t.toml", text.as_str())]).unwrap()
+    }
+
+    const OPENSSL_36: &str = "[[entry]]\nid = \"o\"\nowner = \"openssl\"\ncompatible_from = \"3.6\"\ndefault_behavior = \"x\"\nsource = \"https://example.org\"\nlast_verified = \"2026-12-04\"\n";
+
+    #[test]
+    fn openssl_boundary_and_image_mapping_come_from_the_compat_db() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let store = nginx_pin_on_alpine_322();
+
+        let embedded = evaluate(
+            &store,
+            TargetDsa::MlDsa65,
+            &scope,
+            &CompatDb::load_embedded().unwrap(),
+        );
+        assert_eq!(embedded.findings[0].rule, "LPQC003");
+
+        // Raising the boundary above the image's OpenSSL turns the same image legacy, and the
+        // action text follows the database boundary.
+        let raised = evaluate(
+            &store,
+            TargetDsa::MlDsa65,
+            &scope,
+            &openssl_db(OPENSSL_36, "3.5"),
+        );
+        assert_eq!(raised.findings[0].rule, "LPQC004");
+        assert!(raised.findings[0].action.contains("OpenSSL 3.6+"));
+
+        // Without an OpenSSL boundary the runtime cannot be judged.
+        let no_boundary = evaluate(&store, TargetDsa::MlDsa65, &scope, &openssl_db("", "3.5"));
+        assert_eq!(no_boundary.findings[0].rule, "LPQC006");
+        assert!(!no_boundary.findings[0].safe_to_codemod);
     }
 }
