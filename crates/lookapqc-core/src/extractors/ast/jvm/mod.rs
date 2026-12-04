@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 use crate::compat::{CompatDb, CompatOwner};
-use crate::model::CryptoPurpose;
+use crate::extractors::schema::classify_crypto_column;
+use crate::model::{ColumnStorage, CryptoPurpose, FactStore, SchemaFact, SchemaSource, SourceSpan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JcaClassification {
@@ -530,6 +531,134 @@ pub fn jpa_default_column_length() -> usize {
             })
             .map_or(255, |v| v as usize)
     })
+}
+
+pub(crate) const JPA_PACKAGES: &[&str] = &["jakarta.persistence", "javax.persistence"];
+
+#[derive(Debug, Default)]
+pub(crate) struct JpaColumnAnnotation {
+    pub name: Option<String>,
+    pub length: Option<usize>,
+    pub column_definition: Option<String>,
+}
+
+/// Shared JPA `@Column` fact emitter used by Java, Kotlin, and Scala extractors.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_jpa_column_fact(
+    table_name: &str,
+    field_name: &str,
+    storage: ColumnStorage,
+    col_ann: &JpaColumnAnnotation,
+    has_lob: bool,
+    span: SourceSpan,
+    store: &mut FactStore,
+) {
+    if has_lob {
+        return;
+    }
+
+    // Check explicit `columnDefinition` first (e.g. `TEXT`, `BYTEA`, `VARCHAR(512)`).
+    let mut effective_length = col_ann.length;
+    let mut declared_type_override: Option<String> = None;
+    if let Some(ref def) = col_ann.column_definition {
+        let upper = def.trim().to_ascii_uppercase();
+        if is_unbounded_jpa_column_def(&upper) {
+            return;
+        }
+        if effective_length.is_none()
+            && let Some(n) = parse_jpa_column_def_length(&upper)
+        {
+            effective_length = Some(n);
+            declared_type_override = Some(def.trim().to_string());
+        }
+    }
+
+    // Per `compat/orm-defaults.toml`, `@Column.length` defaults to 255 for string-valued columns.
+    if effective_length.is_none() && storage == ColumnStorage::Text {
+        effective_length = Some(jpa_default_column_length());
+    }
+
+    let Some(max_length) = effective_length else {
+        return;
+    };
+
+    let (column_name, hint, confidence) = if let Some(ref explicit_name) = col_ann.name {
+        if let Some((h, c)) = classify_crypto_column(explicit_name, table_name) {
+            (explicit_name.clone(), h, c)
+        } else if let Some((h, c)) = classify_crypto_column(field_name, table_name) {
+            (explicit_name.clone(), h, c)
+        } else {
+            return;
+        }
+    } else {
+        let Some((h, c)) = classify_crypto_column(field_name, table_name) else {
+            return;
+        };
+        (field_name.to_string(), h, c)
+    };
+
+    let declared_type = declared_type_override.unwrap_or_else(|| match (storage, col_ann.length) {
+        (ColumnStorage::Text, Some(n)) => format!("@Column(length = {n})"),
+        (ColumnStorage::Text, None) => format!("@Column (default length = {max_length})"),
+        (ColumnStorage::Binary, Some(n)) => format!("@Column(length = {n}) byte[]"),
+        (ColumnStorage::Binary, None) => format!("@Column(length = {max_length}) byte[]"),
+    });
+
+    store.schemas.push(SchemaFact {
+        source: SchemaSource::Jpa,
+        table_name: table_name.to_string(),
+        column_name,
+        artifact_hint: hint,
+        confidence,
+        storage,
+        declared_type,
+        max_length: Some(max_length),
+        span,
+    });
+}
+
+fn is_unbounded_jpa_column_def(upper: &str) -> bool {
+    if upper.contains("(MAX)") {
+        return true;
+    }
+    let first_tok = upper
+        .split(|c: char| c.is_ascii_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    matches!(
+        first_tok,
+        "TEXT"
+            | "MEDIUMTEXT"
+            | "LONGTEXT"
+            | "CLOB"
+            | "NCLOB"
+            | "BYTEA"
+            | "BLOB"
+            | "MEDIUMBLOB"
+            | "LONGBLOB"
+    )
+}
+
+fn parse_jpa_column_def_length(upper: &str) -> Option<usize> {
+    for kw in [
+        "CHARACTER VARYING",
+        "NVARCHAR",
+        "VARCHAR",
+        "CHAR",
+        "VARBINARY",
+        "BINARY",
+    ] {
+        if let Some(pos) = upper.find(kw) {
+            let after = upper[pos + kw.len()..].trim_start();
+            if let Some(inner) = after.strip_prefix('(')
+                && let Some(end) = inner.find(')')
+                && let Ok(n) = inner[..end].trim().parse::<usize>()
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 /// Tracks JVM package declaration, single/aliased/wildcard/static imports across

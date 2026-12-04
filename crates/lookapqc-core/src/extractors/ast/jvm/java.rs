@@ -3,14 +3,16 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::jvm::{
-    JvmImports, JwtLibraryKind, classify_jca, classify_jwt_alg, classify_protocol_pin,
+    JPA_PACKAGES, JpaColumnAnnotation, JvmImports, JwtLibraryKind, classify_jca, classify_jwt_alg,
+    classify_protocol_pin, emit_jpa_column_fact,
 };
 use crate::extractors::ast::{
     classify_cookie_token_signal, detect_obsolete_draft, node_text, parse_tree, span_for_node,
     unquote_string,
 };
 use crate::model::{
-    CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
+    ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
+    ScanDiagnostic,
 };
 
 #[derive(Debug, Default)]
@@ -48,6 +50,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
 
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     let mut walk_classes = Vec::new();
+    let mut table_stack = Vec::new();
     let mut current_method: Option<String> = None;
     walk_java_node(
         root,
@@ -56,6 +59,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         &imports,
         &consts,
         &mut walk_classes,
+        &mut table_stack,
         &mut current_method,
         &mut seen_drafts,
         store,
@@ -216,6 +220,7 @@ fn walk_java_node(
     imports: &JvmImports,
     consts: &JavaConsts,
     class_stack: &mut Vec<String>,
+    table_stack: &mut Vec<String>,
     current_method: &mut Option<String>,
     seen_drafts: &mut HashSet<(u32, &'static str)>,
     store: &mut FactStore,
@@ -230,6 +235,9 @@ fn walk_java_node(
                 .map(|n| node_text(n, src).trim().to_string());
             if let Some(ref cls) = name {
                 class_stack.push(cls.clone());
+                let table = extract_java_jpa_table_name(node, src, imports, consts)
+                    .unwrap_or_else(|| cls.clone());
+                table_stack.push(table);
             }
             let prev_method = current_method.take();
             let mut cursor = node.walk();
@@ -241,6 +249,7 @@ fn walk_java_node(
                     imports,
                     consts,
                     class_stack,
+                    table_stack,
                     current_method,
                     seen_drafts,
                     store,
@@ -249,6 +258,7 @@ fn walk_java_node(
             *current_method = prev_method;
             if name.is_some() {
                 class_stack.pop();
+                table_stack.pop();
             }
             return;
         }
@@ -266,6 +276,7 @@ fn walk_java_node(
                     imports,
                     consts,
                     class_stack,
+                    table_stack,
                     current_method,
                     seen_drafts,
                     store,
@@ -273,6 +284,11 @@ fn walk_java_node(
             }
             *current_method = prev_method;
             return;
+        }
+        "field_declaration" => {
+            if let Some(table_name) = table_stack.last() {
+                inspect_java_jpa_field(node, rel_path, src, table_name, imports, consts, store);
+            }
         }
         _ => {}
     }
@@ -333,11 +349,159 @@ fn walk_java_node(
             imports,
             consts,
             class_stack,
+            table_stack,
             current_method,
             seen_drafts,
             store,
         );
     }
+}
+
+fn extract_java_jpa_table_name(
+    class_node: Node<'_>,
+    src: &str,
+    imports: &JvmImports,
+    consts: &JavaConsts,
+) -> Option<String> {
+    let mut table_name: Option<String> = None;
+    let mut entity_name: Option<String> = None;
+
+    let mut cursor = class_node.walk();
+    for child in class_node.children(&mut cursor) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        let mut mc = child.walk();
+        for ann in child.named_children(&mut mc) {
+            if !matches!(ann.kind(), "annotation" | "marker_annotation") {
+                continue;
+            }
+            let Some(ann_name_node) = ann.child_by_field_name("name") else {
+                continue;
+            };
+            let ann_name = node_text(ann_name_node, src).trim();
+            if imports.matches_class(ann_name, JPA_PACKAGES, "Table") {
+                if let Some(n) = extract_java_annotation_string_arg(ann, "name", src, consts) {
+                    table_name = Some(n);
+                }
+            } else if imports.matches_class(ann_name, JPA_PACKAGES, "Entity")
+                && let Some(n) = extract_java_annotation_string_arg(ann, "name", src, consts)
+            {
+                entity_name = Some(n);
+            }
+        }
+    }
+    table_name.or(entity_name)
+}
+
+fn inspect_java_jpa_field(
+    field_node: Node<'_>,
+    rel_path: &str,
+    src: &str,
+    table_name: &str,
+    imports: &JvmImports,
+    consts: &JavaConsts,
+    store: &mut FactStore,
+) {
+    let Some(type_node) = field_node.child_by_field_name("type") else {
+        return;
+    };
+    let type_txt = node_text(type_node, src).trim();
+    let storage = match type_txt {
+        "String" | "java.lang.String" => ColumnStorage::Text,
+        "byte[]" | "Byte[]" | "java.lang.Byte[]" => ColumnStorage::Binary,
+        _ => return,
+    };
+
+    let mut has_column = false;
+    let mut has_lob = false;
+    let mut col_ann = JpaColumnAnnotation::default();
+
+    let mut cursor = field_node.walk();
+    for child in field_node.children(&mut cursor) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        let mut mc = child.walk();
+        for ann in child.named_children(&mut mc) {
+            if !matches!(ann.kind(), "annotation" | "marker_annotation") {
+                continue;
+            }
+            let Some(ann_name_node) = ann.child_by_field_name("name") else {
+                continue;
+            };
+            let ann_name = node_text(ann_name_node, src).trim();
+            if imports.matches_class(ann_name, JPA_PACKAGES, "Lob") {
+                has_lob = true;
+            } else if imports.matches_class(ann_name, JPA_PACKAGES, "Column") {
+                has_column = true;
+                col_ann.name = extract_java_annotation_string_arg(ann, "name", src, consts);
+                col_ann.length = extract_java_annotation_usize_arg(ann, "length", src);
+                col_ann.column_definition =
+                    extract_java_annotation_string_arg(ann, "columnDefinition", src, consts);
+            }
+        }
+    }
+
+    if !has_column {
+        return;
+    }
+
+    let mut vc = field_node.walk();
+    for child in field_node.named_children(&mut vc) {
+        if child.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(name_node) = child.child_by_field_name("name") else {
+            continue;
+        };
+        let field_name = node_text(name_node, src).trim();
+        if field_name.is_empty() {
+            continue;
+        }
+        emit_jpa_column_fact(
+            table_name,
+            field_name,
+            storage,
+            &col_ann,
+            has_lob,
+            span_for_node(rel_path, field_node),
+            store,
+        );
+    }
+}
+
+fn find_java_annotation_arg<'a>(ann: Node<'a>, key: &str, src: &str) -> Option<Node<'a>> {
+    let args = ann.child_by_field_name("arguments")?;
+    let mut cursor = args.walk();
+    for child in args.named_children(&mut cursor) {
+        if child.kind() == "element_value_pair"
+            && let (Some(k), Some(v)) = (
+                child.child_by_field_name("key"),
+                child.child_by_field_name("value"),
+            )
+            && node_text(k, src).trim() == key
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn extract_java_annotation_string_arg(
+    ann: Node<'_>,
+    key: &str,
+    src: &str,
+    consts: &JavaConsts,
+) -> Option<String> {
+    let val = find_java_annotation_arg(ann, key, src)?;
+    resolve_java_string(val, src, consts)
+}
+
+fn extract_java_annotation_usize_arg(ann: Node<'_>, key: &str, src: &str) -> Option<usize> {
+    let val = find_java_annotation_arg(ann, key, src)?;
+    let raw = node_text(val, src).trim().replace('_', "");
+    raw.parse::<usize>().ok()
 }
 
 fn inspect_java_call(
@@ -1102,5 +1266,116 @@ public class HealthController {
                 .iter()
                 .any(|d| d.kind == DiagnosticKind::ParseError)
         );
+    }
+
+    #[test]
+    fn extracts_jpa_columns_with_orm_defaults_lob_exclusion_binary_and_table_corroboration() {
+        use crate::model::{ArtifactConfidence, ArtifactHint, ColumnStorage, SchemaSource};
+
+        let java = r#"
+package com.acme.model;
+
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Lob;
+import jakarta.persistence.Table;
+
+@Entity
+@Table(name = "auth_sessions")
+public class SessionRecord {
+    @Column(length = 255)
+    private String publicKey;
+
+    @Column
+    private String accessToken;
+
+    @Lob
+    @Column(name = "pem_certificate")
+    private String certificate;
+
+    @Column(length = 512)
+    private byte[] signature;
+
+    @Column(length = 255)
+    private String token;
+
+    @Column(columnDefinition = "TEXT")
+    private String idToken;
+
+    @Column(length = 255)
+    private String username;
+}
+
+@Entity
+class GenericDocument {
+    @Column(length = 128)
+    private byte[] signature;
+}
+"#;
+        let mut store = FactStore::default();
+        extract("SessionRecord.java", java.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        // 1. @Column(length = 255) String publicKey -> Jpa, High, Text, 255
+        let pk = store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "publicKey")
+            .expect("expected publicKey schema fact");
+        assert_eq!(pk.source, SchemaSource::Jpa);
+        assert_eq!(pk.table_name, "auth_sessions");
+        assert_eq!(pk.artifact_hint, ArtifactHint::PublicKey);
+        assert_eq!(pk.confidence, ArtifactConfidence::High);
+        assert_eq!(pk.storage, ColumnStorage::Text);
+        assert_eq!(pk.max_length, Some(255));
+
+        // 2. @Column without length -> 255 from compat/orm-defaults.toml
+        let access = store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "accessToken")
+            .expect("expected accessToken schema fact");
+        assert_eq!(access.source, SchemaSource::Jpa);
+        assert_eq!(access.storage, ColumnStorage::Text);
+        assert_eq!(access.max_length, Some(255));
+
+        // 3. @Lob and columnDefinition="TEXT" -> no length limit, so no fact
+        assert!(
+            !store
+                .schemas
+                .iter()
+                .any(|s| s.column_name == "certificate" || s.column_name == "pem_certificate")
+        );
+        assert!(!store.schemas.iter().any(|s| s.column_name == "idToken"));
+        assert!(!store.schemas.iter().any(|s| s.column_name == "username"));
+
+        // 4. byte[] signature -> Binary; corroborated by @Table(name = "auth_sessions") -> High
+        let auth_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "auth_sessions" && s.column_name == "signature")
+            .expect("expected auth_sessions.signature");
+        assert_eq!(auth_sig.storage, ColumnStorage::Binary);
+        assert_eq!(auth_sig.max_length, Some(512));
+        assert_eq!(auth_sig.confidence, ArtifactConfidence::High);
+
+        // 5. Ambiguous `token` corroborated by `@Table(name = "auth_sessions")` -> High
+        let auth_tok = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "auth_sessions" && s.column_name == "token")
+            .expect("expected auth_sessions.token");
+        assert_eq!(auth_tok.artifact_hint, ArtifactHint::Token);
+        assert_eq!(auth_tok.confidence, ArtifactConfidence::High);
+
+        // 6. Uncorroborated `signature` on `GenericDocument` -> Binary + Ambiguous
+        let doc_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "GenericDocument" && s.column_name == "signature")
+            .expect("expected GenericDocument.signature");
+        assert_eq!(doc_sig.storage, ColumnStorage::Binary);
+        assert_eq!(doc_sig.max_length, Some(128));
+        assert_eq!(doc_sig.confidence, ArtifactConfidence::Ambiguous);
     }
 }
