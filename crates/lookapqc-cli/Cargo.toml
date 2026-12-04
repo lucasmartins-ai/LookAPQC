@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
+lookapqc-codemod = { path = "../lookapqc-codemod" }
 lookapqc-core = { path = "../lookapqc-core" }
 
 [dev-dependencies]

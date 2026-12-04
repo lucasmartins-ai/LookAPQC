@@ -160,3 +160,80 @@ fn refuses_symlink_output_and_dangling_init_target() {
         .unwrap();
     assert_eq!(init_res.status.code(), Some(2));
 }
+
+#[test]
+fn plan_codemod_and_slice_cli_workflow_end_to_end() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+    let orig_nginx = "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve prime256v1;\n  large_client_header_buffers 4 4k;\n}\n";
+    fs::write(dir.path().join("nginx.conf"), orig_nginx).unwrap();
+    fs::write(
+        dir.path().join("auth.ts"),
+        "import jwt from 'jsonwebtoken';\nexport function sign(p: any, k: string) { return jwt.sign(p, k, { algorithm: 'RS256' }); }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("schema.prisma"),
+        "model Session {\n  id String @id\n  accessToken String @db.VarChar(512)\n}\n",
+    )
+    .unwrap();
+
+    let out_dir = tempdir().unwrap();
+    let plan_out = out_dir.path().join("plan.json");
+
+    // 1. plan --format json --out
+    let plan_res = Command::new(bin_path())
+        .args(["plan"])
+        .arg(dir.path())
+        .args(["--format", "json", "--out"])
+        .arg(&plan_out)
+        .output()
+        .unwrap();
+    assert_eq!(plan_res.status.code(), Some(0));
+    assert!(plan_out.exists());
+
+    // 2. codemod default (dry-run) must NOT mutate nginx.conf
+    let dry_res = Command::new(bin_path())
+        .args(["codemod"])
+        .arg(dir.path())
+        .args(["--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry_res.status.code(), Some(0));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("nginx.conf")).unwrap(),
+        orig_nginx
+    );
+
+    // 3. codemod --apply mutates nginx.conf cleanly
+    let apply_res = Command::new(bin_path())
+        .args(["codemod"])
+        .arg(dir.path())
+        .args(["--apply", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(apply_res.status.code(), Some(0));
+    let updated_nginx = fs::read_to_string(dir.path().join("nginx.conf")).unwrap();
+    assert!(updated_nginx.contains("X25519MLKEM768:X25519:prime256v1"));
+    assert!(updated_nginx.contains("large_client_header_buffers 4 16k;"));
+
+    // 4. slice --all-agent-refactors --format json outputs schema slice
+    let slice_res = Command::new(bin_path())
+        .args(["slice"])
+        .arg(dir.path())
+        .args(["--all-agent-refactors", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(slice_res.status.code(), Some(0));
+    let slice_stdout = String::from_utf8_lossy(&slice_res.stdout);
+    assert!(slice_stdout.contains("model Session"));
+
+    // 5. slice --finding missing ID returns exit code 2
+    let bad_slice = Command::new(bin_path())
+        .args(["slice"])
+        .arg(dir.path())
+        .args(["--finding", "f-9999"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_slice.status.code(), Some(2));
+}

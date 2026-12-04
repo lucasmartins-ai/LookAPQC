@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashSet;
+use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
@@ -8,10 +9,41 @@ use std::process::ExitCode;
 use std::time::SystemTime;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use lookapqc_codemod::{
+    CodemodOptions, RemediateError, build_plan, extract_all_agent_slices, extract_slice,
+    render_codemod_json, render_codemod_terminal, render_plan_json, render_plan_terminal,
+    render_slice_json, render_slice_terminal, render_slices_json, run_codemod,
+};
 use lookapqc_core::renderers::{self, OutputFormat};
 use lookapqc_core::{
     CliOverrides, CoreError, FailOn, LookapqcConfig, PolicyProfile, TargetDsa, scan_repo,
 };
+
+enum CliError {
+    Core(CoreError),
+    Remediate(RemediateError),
+}
+
+impl fmt::Display for CliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Core(e) => write!(f, "{e}"),
+            Self::Remediate(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl From<CoreError> for CliError {
+    fn from(value: CoreError) -> Self {
+        Self::Core(value)
+    }
+}
+
+impl From<RemediateError> for CliError {
+    fn from(value: RemediateError) -> Self {
+        Self::Remediate(value)
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -73,6 +105,115 @@ enum Commands {
         timestamp: bool,
     },
 
+    /// Build a deterministic, dependency-ordered PQC migration plan
+    Plan {
+        /// Target repository directory to analyze
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Output format (`terminal` or `json`)
+        #[arg(long, value_enum, default_value_t = SubFormatArg::Terminal)]
+        format: SubFormatArg,
+
+        /// Write plan output to <PATH>
+        #[arg(long, value_name = "PATH")]
+        out: Option<PathBuf>,
+
+        /// Regulatory policy profile
+        #[arg(long, value_enum)]
+        policy: Option<PolicyArg>,
+
+        /// Target ML-DSA parameter set
+        #[arg(long, value_enum)]
+        target_dsa: Option<TargetDsaArg>,
+
+        /// Path to lookapqc.toml
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Maximum file size in bytes for source/config/schema files
+        #[arg(long, value_name = "N")]
+        max_file_bytes: Option<usize>,
+    },
+
+    /// Preview or apply runtime-gated deterministic codemods (dry-run by default)
+    Codemod {
+        /// Target repository directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Preview diffs without modifying files (default behavior)
+        #[arg(long, conflicts_with = "apply")]
+        dry_run: bool,
+
+        /// Atomically write verified codemod changes to disk
+        #[arg(long)]
+        apply: bool,
+
+        /// Comma-separated list of finding IDs (f-*) or plan step IDs (p-*) to apply
+        #[arg(long, value_delimiter = ',', value_name = "ID,...")]
+        only: Vec<String>,
+
+        /// Run optional external validators (gofmt, sshd, nginx) when available in PATH
+        #[arg(long)]
+        verify_tools: bool,
+
+        /// Output format (`terminal` or `json`)
+        #[arg(long, value_enum, default_value_t = SubFormatArg::Terminal)]
+        format: SubFormatArg,
+
+        /// Regulatory policy profile
+        #[arg(long, value_enum)]
+        policy: Option<PolicyArg>,
+
+        /// Target ML-DSA parameter set
+        #[arg(long, value_enum)]
+        target_dsa: Option<TargetDsaArg>,
+
+        /// Path to lookapqc.toml
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Maximum file size in bytes for source/config/schema files
+        #[arg(long, value_name = "N")]
+        max_file_bytes: Option<usize>,
+    },
+
+    /// Extract minimal AST/block refactor slices and PQC invariants for AI coding agents
+    Slice {
+        /// Target repository directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Finding ID (e.g. f-0001) to slice
+        #[arg(long, value_name = "ID", conflicts_with = "all_agent_refactors")]
+        finding: Option<String>,
+
+        /// Extract slices for all AgentRefactor and ImmediateHygiene findings
+        #[arg(long, required_unless_present = "finding")]
+        all_agent_refactors: bool,
+
+        /// Output format (`terminal` or `json`)
+        #[arg(long, value_enum, default_value_t = SubFormatArg::Terminal)]
+        format: SubFormatArg,
+
+        /// Regulatory policy profile
+        #[arg(long, value_enum)]
+        policy: Option<PolicyArg>,
+
+        /// Target ML-DSA parameter set
+        #[arg(long, value_enum)]
+        target_dsa: Option<TargetDsaArg>,
+
+        /// Path to lookapqc.toml
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Maximum file size in bytes for source/config/schema files
+        #[arg(long, value_name = "N")]
+        max_file_bytes: Option<usize>,
+    },
+
     /// Generate a documented lookapqc.toml with safe defaults in the current directory
     Init,
 }
@@ -94,6 +235,12 @@ impl From<FormatArg> for OutputFormat {
             FormatArg::Sarif => Self::Sarif,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum SubFormatArg {
+    Terminal,
+    Json,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -177,9 +324,9 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: Cli) -> Result<ExitCode, CoreError> {
+fn run(cli: Cli) -> Result<ExitCode, CliError> {
     match cli.command {
-        Commands::Init => run_init(Path::new("lookapqc.toml")),
+        Commands::Init => run_init(Path::new("lookapqc.toml")).map_err(CliError::from),
         Commands::Scan {
             path,
             format,
@@ -232,11 +379,7 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             }
 
             let primary_out = renderers::render(&report, format.into(), no_color)?;
-            let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "{primary_out}").map_err(|source| CoreError::OutputWriteError {
-                path: PathBuf::from("<stdout>"),
-                source,
-            })?;
+            write_stdout(&primary_out)?;
 
             if report.exceeds_fail_on(resolved_config.policy.fail_on) {
                 Ok(ExitCode::from(1))
@@ -244,7 +387,120 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                 Ok(ExitCode::SUCCESS)
             }
         }
+        Commands::Plan {
+            path,
+            format,
+            out,
+            policy,
+            target_dsa,
+            config,
+            max_file_bytes,
+        } => {
+            let overrides = CliOverrides {
+                profile: policy.map(Into::into),
+                target_dsa: target_dsa.map(Into::into),
+                fail_on: None,
+                max_file_bytes,
+            };
+            let resolved_config =
+                LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
+            let report = scan_repo(&path, &resolved_config, None)?;
+            let plan = build_plan(&report, &resolved_config);
+            let no_color = std::env::var_os("NO_COLOR").is_some();
+
+            let rendered = match format {
+                SubFormatArg::Terminal => render_plan_terminal(&plan, no_color),
+                SubFormatArg::Json => render_plan_json(&plan)?,
+            };
+
+            if let Some(out_path) = out {
+                write_output_file(&out_path, &rendered)?;
+            }
+            write_stdout(&rendered)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Codemod {
+            path,
+            dry_run: _,
+            apply,
+            only,
+            verify_tools,
+            format,
+            policy,
+            target_dsa,
+            config,
+            max_file_bytes,
+        } => {
+            let overrides = CliOverrides {
+                profile: policy.map(Into::into),
+                target_dsa: target_dsa.map(Into::into),
+                fail_on: None,
+                max_file_bytes,
+            };
+            let resolved_config =
+                LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
+            let report = scan_repo(&path, &resolved_config, None)?;
+            let opts = CodemodOptions {
+                apply,
+                only,
+                verify_tools,
+            };
+            let codemod_report = run_codemod(&path, &report, &resolved_config, &opts)?;
+            let no_color = std::env::var_os("NO_COLOR").is_some();
+
+            let rendered = match format {
+                SubFormatArg::Terminal => render_codemod_terminal(&codemod_report, no_color),
+                SubFormatArg::Json => render_codemod_json(&codemod_report)?,
+            };
+            write_stdout(&rendered)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Slice {
+            path,
+            finding,
+            all_agent_refactors: _,
+            format,
+            policy,
+            target_dsa,
+            config,
+            max_file_bytes,
+        } => {
+            let overrides = CliOverrides {
+                profile: policy.map(Into::into),
+                target_dsa: target_dsa.map(Into::into),
+                fail_on: None,
+                max_file_bytes,
+            };
+            let resolved_config =
+                LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
+            let report = scan_repo(&path, &resolved_config, None)?;
+            let no_color = std::env::var_os("NO_COLOR").is_some();
+
+            let rendered = if let Some(finding_id) = finding {
+                let slice = extract_slice(&path, &report, &resolved_config, &finding_id)?;
+                match format {
+                    SubFormatArg::Terminal => render_slice_terminal(&[slice], no_color),
+                    SubFormatArg::Json => render_slice_json(&slice)?,
+                }
+            } else {
+                let slices = extract_all_agent_slices(&path, &report, &resolved_config)?;
+                match format {
+                    SubFormatArg::Terminal => render_slice_terminal(&slices, no_color),
+                    SubFormatArg::Json => render_slices_json(&slices)?,
+                }
+            };
+            write_stdout(&rendered)?;
+            Ok(ExitCode::SUCCESS)
+        }
     }
+}
+
+fn write_stdout(text: &str) -> Result<(), CoreError> {
+    let mut stdout = std::io::stdout().lock();
+    writeln!(stdout, "{text}").map_err(|source| CoreError::OutputWriteError {
+        path: PathBuf::from("<stdout>"),
+        source,
+    })
 }
 
 fn validate_distinct_outputs(paths: &[Option<&Path>]) -> Result<(), CoreError> {
