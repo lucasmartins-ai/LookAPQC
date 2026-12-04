@@ -24,6 +24,13 @@ pub fn finalize(
     }
 
     for finding in &mut findings {
+        // Advisory budgets (fragmentation, extra RTT, unconfirmed artifact) keep the severity
+        // their engine assigned: elevating them would turn a permanent, unfixable projection
+        // into a `--fail-on` gate violation.
+        if finding.is_advisory() {
+            continue;
+        }
+
         // 1. Apply policy profile severity rules.
         match config.policy.profile {
             PolicyProfile::Ncsc2028 => {}
@@ -101,12 +108,10 @@ fn build_summary(report: &Report) -> ReportSummary {
             ReadinessStatus::ObsoleteDraft => summary.obsolete_draft += 1,
             ReadinessStatus::UnknownRuntime => summary.unknown_runtime += 1,
         }
-        if finding
-            .size_budget
-            .as_ref()
-            .is_some_and(|b| b.status == SizeBudgetStatus::SizeOverflow)
-        {
-            summary.size_overflows += 1;
+        match finding.size_budget.as_ref().map(|b| b.status) {
+            Some(SizeBudgetStatus::SizeOverflow) => summary.size_overflows += 1,
+            Some(SizeBudgetStatus::SizeAdvisory) => summary.size_advisories += 1,
+            _ => {}
         }
     }
 
@@ -119,9 +124,9 @@ mod tests {
     use crate::config::MoscaPathRule;
     use crate::engines::correlate;
     use crate::model::{
-        ArtifactHint, CertFact, CertKind, CryptoFact, CryptoPurpose, Language, ProxyDirective,
-        ProxyFact, ProxySystem, RuntimeConfidence, RuntimeFact, RuntimeKind, SchemaFact,
-        SchemaSource, SourceSpan,
+        ArtifactConfidence, ArtifactHint, CertFact, CertKind, ColumnStorage, CryptoFact,
+        CryptoPurpose, FailOn, Language, ProxyDirective, ProxyFact, ProxySystem, RuntimeConfidence,
+        RuntimeFact, RuntimeKind, SchemaFact, SchemaSource, SourceSpan,
     };
 
     #[test]
@@ -207,6 +212,8 @@ mod tests {
             table_name: "Session".into(),
             column_name: "accessToken".into(),
             artifact_hint: ArtifactHint::Token,
+            confidence: ArtifactConfidence::High,
+            storage: ColumnStorage::Text,
             declared_type: "@db.VarChar(512)".into(),
             max_length: Some(512),
             span: SourceSpan::new("prisma/schema.prisma", 8, 8, 1, 20),
@@ -219,6 +226,7 @@ mod tests {
             signature_alg: Some("sha256WithRSAEncryption".into()),
             der_bytes: Some(900),
             chain_length: 3,
+            chain_roots: 0,
             not_after_epoch: None,
             span: SourceSpan::new("certs/bundle.pem", 1, 1, 1, 10),
         });
@@ -252,8 +260,138 @@ mod tests {
             .find(|f| f.rule == "LPQC010")
             .unwrap();
         let b10 = f10.size_budget.as_ref().unwrap();
-        assert_eq!(b10.projected_bytes, 17_400);
-        assert_eq!(b10.status, SizeBudgetStatus::SizeOverflow);
+        // 3 x 5,800 B ML-DSA-65 certs + 1,200 B ServerHello + 3,317 B CertificateVerify.
+        assert_eq!(b10.projected_bytes, 21_917);
+        assert_eq!(b10.status, SizeBudgetStatus::SizeAdvisory);
+        assert!(!f10.is_blocker());
+    }
+
+    #[test]
+    fn iw10_projection_excludes_self_signed_roots() {
+        let mut store = FactStore::default();
+        store.certs.push(CertFact {
+            kind: CertKind::X509Certificate,
+            subject_cn: Some("app.test".into()),
+            public_key_alg: "RSA".into(),
+            key_bits: Some(2048),
+            signature_alg: Some("sha256WithRSAEncryption".into()),
+            der_bytes: Some(900),
+            chain_length: 3,
+            chain_roots: 1,
+            not_after_epoch: None,
+            span: SourceSpan::new("certs/fullchain.pem", 1, 1, 1, 10),
+        });
+        let report = correlate(&store, &LookapqcConfig::default(), None).unwrap();
+        let f10 = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC010")
+            .unwrap();
+        let b10 = f10.size_budget.as_ref().unwrap();
+        // 2 served certs x 5,800 B + 1,200 B + 3,317 B.
+        assert_eq!(b10.projected_bytes, 16_117);
+        assert_eq!(b10.status, SizeBudgetStatus::SizeAdvisory);
+    }
+
+    #[test]
+    fn ambiguous_schema_column_overflow_is_advisory_not_blocker() {
+        let mut store = FactStore::default();
+        store.schemas.push(SchemaFact {
+            source: SchemaSource::SqlDdl,
+            table_name: "devices".into(),
+            column_name: "token".into(),
+            artifact_hint: ArtifactHint::Token,
+            confidence: ArtifactConfidence::Ambiguous,
+            storage: ColumnStorage::Text,
+            declared_type: "VARCHAR(255)".into(),
+            max_length: Some(255),
+            span: SourceSpan::new("db/001.sql", 4, 4, 1, 1),
+        });
+        store.schemas.push(SchemaFact {
+            source: SchemaSource::SqlDdl,
+            table_name: "devices".into(),
+            column_name: "public_key".into(),
+            artifact_hint: ArtifactHint::PublicKey,
+            confidence: ArtifactConfidence::High,
+            storage: ColumnStorage::Binary,
+            declared_type: "VARBINARY(1024)".into(),
+            max_length: Some(1024),
+            span: SourceSpan::new("db/001.sql", 5, 5, 1, 1),
+        });
+        let report = correlate(&store, &LookapqcConfig::default(), None).unwrap();
+        let token = report
+            .findings
+            .iter()
+            .find(|f| f.current_alg.starts_with("devices.token"))
+            .unwrap();
+        assert_eq!(token.severity, Severity::Medium);
+        assert_eq!(
+            token.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeAdvisory
+        );
+        assert!(!token.matches_fail_on(FailOn::Blocker));
+
+        // Binary SPKI DER for ML-DSA-65 is 1,974 B, not the 2,700 B PEM form.
+        let pk = report
+            .findings
+            .iter()
+            .find(|f| f.current_alg.starts_with("devices.public_key"))
+            .unwrap();
+        let b = pk.size_budget.as_ref().unwrap();
+        assert_eq!(b.projected_bytes, 1_974);
+        assert_eq!(b.status, SizeBudgetStatus::SizeOverflow);
+        assert!(pk.matches_fail_on(FailOn::Blocker));
+        assert_eq!(report.summary.size_advisories, 1);
+    }
+
+    #[test]
+    fn advisories_never_trip_blocker_under_strict_profiles_or_mosca() {
+        let mut store = FactStore::default();
+        // Fully migrated edge: PQC group pinned, but a 3-cert chain and default MSS.
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Nginx,
+            scope_path: vec!["http".into()],
+            directive: ProxyDirective::SslEcdhCurve,
+            values: vec!["X25519MLKEM768".into()],
+            effective_header_limit_bytes: None,
+            span: SourceSpan::new("edge/nginx.conf", 2, 2, 1, 30),
+        });
+        store.certs.push(CertFact {
+            kind: CertKind::X509Certificate,
+            subject_cn: Some("app.test".into()),
+            public_key_alg: "RSA".into(),
+            key_bits: Some(2048),
+            signature_alg: Some("sha256WithRSAEncryption".into()),
+            der_bytes: Some(900),
+            chain_length: 3,
+            chain_roots: 0,
+            not_after_epoch: None,
+            span: SourceSpan::new("edge/certs/bundle.pem", 1, 1, 1, 10),
+        });
+
+        for profile in [
+            PolicyProfile::Ncsc2028,
+            PolicyProfile::Dora,
+            PolicyProfile::Nist8547,
+        ] {
+            let mut cfg = LookapqcConfig::default();
+            cfg.policy.profile = profile;
+            cfg.mosca.data_retention_years = Some(25);
+            let report = correlate(&store, &cfg, None).unwrap();
+            for rule in ["LPQC009", "LPQC010"] {
+                let f = report.findings.iter().find(|f| f.rule == rule).unwrap();
+                assert!(f.is_advisory(), "{rule} under {profile:?}");
+                assert_eq!(f.severity, Severity::Low, "{rule} under {profile:?}");
+                assert!(!f.mosca_urgent, "{rule} under {profile:?}");
+            }
+            let tripped: Vec<_> = report
+                .findings
+                .iter()
+                .filter(|f| f.matches_fail_on(FailOn::Blocker))
+                .map(|f| f.rule.as_str())
+                .collect();
+            assert!(tripped.is_empty(), "{profile:?} tripped {tripped:?}");
+        }
     }
 
     #[test]

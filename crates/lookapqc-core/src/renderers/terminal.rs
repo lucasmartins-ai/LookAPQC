@@ -24,7 +24,7 @@ pub fn render(report: &Report, no_color: bool) -> String {
     let s = &report.summary;
     let _ = writeln!(
         out,
-        "\n{bold}[1/4] Readiness Summary{reset}\n  {green}quantum_safe={}{reset}  {cyan}ready_by_default={}{reset}  {yellow}blocked_by_pin={}{reset}  {red}blocked_by_runtime={}{reset}\n  external_blocker={}  {red}obsolete_draft={}{reset}  unknown_runtime={}  {red}size_overflows={}{reset}  diagnostics={}",
+        "\n{bold}[1/4] Readiness Summary{reset}\n  {green}quantum_safe={}{reset}  {cyan}ready_by_default={}{reset}  {yellow}blocked_by_pin={}{reset}  {red}blocked_by_runtime={}{reset}\n  external_blocker={}  {red}obsolete_draft={}{reset}  unknown_runtime={}  {red}size_overflows={}{reset}  size_advisories={}  diagnostics={}",
         s.quantum_safe,
         s.ready_by_default,
         s.blocked_by_pin,
@@ -33,6 +33,7 @@ pub fn render(report: &Report, no_color: bool) -> String {
         s.obsolete_draft,
         s.unknown_runtime,
         s.size_overflows,
+        s.size_advisories,
         s.diagnostics
     );
 

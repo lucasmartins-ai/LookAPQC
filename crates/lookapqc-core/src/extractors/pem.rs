@@ -53,6 +53,7 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
                 signature_alg: None,
                 der_bytes: None,
                 chain_length: 0,
+                chain_roots: 0,
                 not_after_epoch: None,
                 span: SourceSpan::new(rel_path, line_no, line_no, 1, trimmed.len() as u32),
             });
@@ -91,6 +92,8 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     }
 
     let mut cert_facts: Vec<CertFact> = Vec::new();
+    // (subject, issuer) raw DER names, aligned with `cert_facts`.
+    let mut names: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let pem_bytes = cert_only_pem.as_bytes();
 
     for (cert_idx, pem_res) in Pem::iter_from_buffer(pem_bytes).enumerate() {
@@ -104,6 +107,10 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
                 let der_len = pem.contents.len();
                 match X509Certificate::from_der(&pem.contents) {
                     Ok((_, cert)) => {
+                        names.push((
+                            cert.subject().as_raw().to_vec(),
+                            cert.issuer().as_raw().to_vec(),
+                        ));
                         cert_facts.push(cert_to_fact(rel_path, &cert, der_len, 0, line_no));
                     }
                     Err(err) => {
@@ -128,8 +135,19 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     }
 
     let chain_len = cert_facts.len() as u32;
+    // A served root is a self-signed certificate that issued the certificate before it in
+    // the bundle. Unrelated self-signed certificates concatenated together are not a chain
+    // link and still count as served bytes.
+    let roots_after_head = names
+        .windows(2)
+        .filter(|pair| {
+            let (prev_issuer, (subject, issuer)) = (&pair[0].1, &pair[1]);
+            subject == issuer && subject == prev_issuer
+        })
+        .count() as u32;
     if let Some(first) = cert_facts.first_mut() {
         first.chain_length = chain_len;
+        first.chain_roots = roots_after_head;
     }
     store.certs.extend(cert_facts);
 }
@@ -189,6 +207,7 @@ fn extract_ssh_pub(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
             signature_alg: None,
             der_bytes: None,
             chain_length: 0,
+            chain_roots: 0,
             not_after_epoch: None,
             span: SourceSpan::new(rel_path, line_no, line_no, 1, line.len() as u32),
         });
@@ -241,6 +260,7 @@ fn cert_to_fact(
         signature_alg,
         der_bytes: Some(der_len),
         chain_length,
+        chain_roots: 0,
         not_after_epoch,
         span: SourceSpan::new(rel_path, line_no, line_no, 1, 1),
     }

@@ -1,11 +1,12 @@
 use sqlparser::ast::{
-    AlterColumnOperation, AlterTableOperation, CharacterLength, DataType, Statement,
+    AlterColumnOperation, AlterTableOperation, BinaryLength, CharacterLength, DataType, Statement,
 };
 use sqlparser::dialect::{GenericDialect, MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
 
 use crate::model::{
-    ArtifactHint, DiagnosticKind, FactStore, ScanDiagnostic, SchemaFact, SchemaSource, SourceSpan,
+    ArtifactConfidence, ArtifactHint, ColumnStorage, DiagnosticKind, FactStore, ScanDiagnostic,
+    SchemaFact, SchemaSource, SourceSpan,
 };
 use crate::walker::FileKind;
 
@@ -27,39 +28,145 @@ pub fn extract(rel_path: &str, bytes: &[u8], kind: FileKind, store: &mut FactSto
     }
 }
 
-/// Classifies a database/ORM column name as storing cryptographic artifacts while
-/// rejecting common non-cryptographic metadata columns.
-pub fn classify_crypto_column(column_name: &str) -> Option<ArtifactHint> {
+/// Qualifiers that, placed right before `token`, mark an opaque random or third-party
+/// value rather than a signed JWT (`csrf_token`, `fcm_token`, `page_token`, ...).
+const OPAQUE_TOKEN_QUALIFIERS: &[&str] = &[
+    "csrf",
+    "reset",
+    "verification",
+    "verify",
+    "invite",
+    "invitation",
+    "mfa",
+    "otp",
+    "fcm",
+    "device",
+    "push",
+    "apns",
+    "stripe",
+    "cursor",
+    "page",
+    "continuation",
+    "state",
+    "idempotency",
+    "unsubscribe",
+    "confirmation",
+    "remember",
+];
+
+/// Suffixes naming metadata about an artifact rather than the artifact itself.
+const METADATA_SUFFIXES: &[&str] = &[
+    "_id",
+    "_hash",
+    "_at",
+    "_date",
+    "_time",
+    "_count",
+    "_type",
+    "_status",
+    "_version",
+    "_enabled",
+    "_fingerprint",
+    "_thumbprint",
+    "_serial",
+    "_url",
+    "_uri",
+    "_path",
+    "_name",
+    "_issuer",
+    "_subject",
+    "_kid",
+    "_alg",
+    "_algorithm",
+];
+
+/// Table-name tokens that corroborate an ambiguous token/signature column.
+const AUTH_TABLE_TOKENS: &[&str] = &[
+    "auth",
+    "authentication",
+    "session",
+    "sessions",
+    "oauth",
+    "oauth2",
+    "jwt",
+    "jwts",
+    "credential",
+    "credentials",
+    "identity",
+    "identities",
+    "sso",
+    "oidc",
+    "openid",
+];
+
+/// Table-name tokens that corroborate an ambiguous certificate/public-key column.
+const PKI_TABLE_TOKENS: &[&str] = &[
+    "certificate",
+    "certificates",
+    "cert",
+    "certs",
+    "pki",
+    "tls",
+    "ssl",
+    "x509",
+    "ca",
+    "jwks",
+];
+
+/// Classifies a database/ORM column as storing a cryptographic artifact, with the
+/// confidence of that call, while rejecting common non-cryptographic metadata columns.
+///
+/// Specific names (`jwt`, `id_token`, `public_key`, `certificate`, ...) are `High`.
+/// Generic names (`token`, `sig`, `signature`, `cert`) are `Ambiguous` unless the table
+/// name corroborates them (`sessions.token`, `certificates.cert`).
+pub fn classify_crypto_column(
+    column_name: &str,
+    table_name: &str,
+) -> Option<(ArtifactHint, ArtifactConfidence)> {
+    let (hint, confidence) = classify_column_name(column_name)?;
+    if confidence == ArtifactConfidence::High {
+        return Some((hint, confidence));
+    }
+    let corroborating = match hint {
+        ArtifactHint::Token | ArtifactHint::Signature => AUTH_TABLE_TOKENS,
+        ArtifactHint::PublicKey | ArtifactHint::Certificate => PKI_TABLE_TOKENS,
+    };
+    let table_tokens = identifier_tokens(table_name);
+    if table_tokens
+        .iter()
+        .any(|t| corroborating.contains(&t.as_str()))
+    {
+        return Some((hint, ArtifactConfidence::High));
+    }
+    Some((hint, ArtifactConfidence::Ambiguous))
+}
+
+fn classify_column_name(column_name: &str) -> Option<(ArtifactHint, ArtifactConfidence)> {
+    use ArtifactConfidence::{Ambiguous, High};
+
     let snake = to_snake_lower(column_name);
     if snake.is_empty() {
         return None;
     }
 
     // 1. Negative exclusions checked first.
-    if matches!(
-        snake.as_str(),
-        "csrf_token"
-            | "reset_token"
-            | "verification_token"
-            | "invite_token"
-            | "mfa_token"
-            | "otp_token"
-    ) {
-        return None;
-    }
     if snake.contains("_expires") || snake.starts_with("expires_") {
         return None;
     }
-    for suffix in [
-        "_id", "_hash", "_at", "_date", "_time", "_count", "_type", "_status", "_version",
-        "_enabled",
-    ] {
-        if snake.ends_with(suffix) {
-            return None;
-        }
+    if METADATA_SUFFIXES
+        .iter()
+        .any(|suffix| snake.ends_with(suffix))
+    {
+        return None;
     }
 
     let tokens: Vec<&str> = snake.split('_').filter(|t| !t.is_empty()).collect();
+    let opaque_qualified = tokens
+        .windows(2)
+        .any(|w| w[1] == "token" && OPAQUE_TOKEN_QUALIFIERS.contains(&w[0]));
+    if opaque_qualified {
+        return None;
+    }
 
     // 2. Positive patterns.
     if matches!(
@@ -69,43 +176,52 @@ pub fn classify_crypto_column(column_name: &str) -> Option<ArtifactHint> {
         || tokens.contains(&"pubkey")
         || tokens.contains(&"jwks")
     {
-        return Some(ArtifactHint::PublicKey);
+        return Some((ArtifactHint::PublicKey, High));
     }
 
-    if matches!(snake.as_str(), "cert" | "certificate" | "x509" | "pem")
-        || tokens.contains(&"cert")
-        || tokens.contains(&"certificate")
-        || tokens.contains(&"x509")
-        || tokens.contains(&"pem")
-    {
-        return Some(ArtifactHint::Certificate);
+    if tokens.contains(&"certificate") || tokens.contains(&"x509") || tokens.contains(&"pem") {
+        return Some((ArtifactHint::Certificate, High));
+    }
+    if tokens.contains(&"cert") {
+        return Some((ArtifactHint::Certificate, Ambiguous));
     }
 
-    if matches!(snake.as_str(), "signature" | "sig" | "jws")
-        || tokens.contains(&"signature")
-        || tokens.contains(&"sig")
-        || tokens.contains(&"jws")
-    {
-        return Some(ArtifactHint::Signature);
+    if tokens.contains(&"jws") {
+        return Some((ArtifactHint::Signature, High));
+    }
+    if tokens.contains(&"signature") || tokens.contains(&"sig") {
+        return Some((ArtifactHint::Signature, Ambiguous));
     }
 
-    if matches!(
-        snake.as_str(),
-        "jwt"
-            | "token"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "auth_token"
-            | "bearer_token"
-            | "session_jwt"
-    ) || tokens.contains(&"jwt")
-        || tokens.contains(&"token")
+    if tokens.contains(&"jwt")
+        || matches!(
+            snake.as_str(),
+            "access_token" | "refresh_token" | "id_token" | "session_jwt"
+        )
+        || snake.ends_with("_id_token")
     {
-        return Some(ArtifactHint::Token);
+        return Some((ArtifactHint::Token, High));
+    }
+    if tokens.contains(&"token") {
+        return Some((ArtifactHint::Token, Ambiguous));
     }
 
     None
+}
+
+/// Lower-case word tokens of an identifier, ignoring schema qualifiers and quotes
+/// (`"public"."OAuthTokens"` -> `["oauth", "tokens"]`).
+fn identifier_tokens(identifier: &str) -> Vec<String> {
+    let last = identifier.rsplit('.').next().unwrap_or(identifier);
+    let cleaned: String = last
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    to_snake_lower(&cleaned)
+        .split('_')
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect()
 }
 
 fn has_adjacent_tokens(tokens: &[&str], first: &str, second: &str) -> bool {
@@ -143,24 +259,16 @@ fn extract_sql(rel_path: &str, text: &str, store: &mut FactStore) {
         for stmt in stmts {
             match stmt {
                 Statement::CreateTable(ct) => {
-                    let table_name = ct.name.to_string();
+                    let table_name = strip_sql_quotes(&ct.name.to_string());
                     for col in ct.columns {
-                        let col_name = col.name.value.clone();
-                        if let Some(hint) = classify_crypto_column(&col_name)
-                            && let Some((declared_type, max_length)) =
-                                inspect_sql_datatype(&col.data_type)
-                        {
-                            let line = find_column_line(text, &col_name);
-                            store.schemas.push(SchemaFact {
-                                source: SchemaSource::SqlDdl,
-                                table_name: strip_sql_quotes(&table_name),
-                                column_name: col_name,
-                                artifact_hint: hint,
-                                declared_type,
-                                max_length,
-                                span: SourceSpan::new(rel_path, line, line, 1, 1),
-                            });
-                        }
+                        push_sql_column(
+                            rel_path,
+                            text,
+                            &table_name,
+                            col.name.value,
+                            &col.data_type,
+                            store,
+                        );
                     }
                 }
                 Statement::AlterTable(alter) => {
@@ -168,43 +276,27 @@ fn extract_sql(rel_path: &str, text: &str, store: &mut FactStore) {
                     for op in alter.operations {
                         match op {
                             AlterTableOperation::AddColumn { column_def, .. } => {
-                                let col_name = column_def.name.value.clone();
-                                if let Some(hint) = classify_crypto_column(&col_name)
-                                    && let Some((declared_type, max_length)) =
-                                        inspect_sql_datatype(&column_def.data_type)
-                                {
-                                    let line = find_column_line(text, &col_name);
-                                    store.schemas.push(SchemaFact {
-                                        source: SchemaSource::SqlDdl,
-                                        table_name: table_name.clone(),
-                                        column_name: col_name,
-                                        artifact_hint: hint,
-                                        declared_type,
-                                        max_length,
-                                        span: SourceSpan::new(rel_path, line, line, 1, 1),
-                                    });
-                                }
+                                push_sql_column(
+                                    rel_path,
+                                    text,
+                                    &table_name,
+                                    column_def.name.value,
+                                    &column_def.data_type,
+                                    store,
+                                );
                             }
                             AlterTableOperation::AlterColumn {
                                 column_name,
                                 op: AlterColumnOperation::SetDataType { data_type, .. },
                             } => {
-                                let col_name = column_name.value;
-                                if let Some(hint) = classify_crypto_column(&col_name)
-                                    && let Some((declared_type, max_length)) =
-                                        inspect_sql_datatype(&data_type)
-                                {
-                                    let line = find_column_line(text, &col_name);
-                                    store.schemas.push(SchemaFact {
-                                        source: SchemaSource::SqlDdl,
-                                        table_name: table_name.clone(),
-                                        column_name: col_name,
-                                        artifact_hint: hint,
-                                        declared_type,
-                                        max_length,
-                                        span: SourceSpan::new(rel_path, line, line, 1, 1),
-                                    });
-                                }
+                                push_sql_column(
+                                    rel_path,
+                                    text,
+                                    &table_name,
+                                    column_name.value,
+                                    &data_type,
+                                    store,
+                                );
                             }
                             _ => {}
                         }
@@ -242,7 +334,35 @@ fn parse_sql_with_dialects(text: &str) -> Option<Vec<Statement>> {
     Parser::parse_sql(&generic, text).ok()
 }
 
-fn inspect_sql_datatype(dt: &DataType) -> Option<(String, Option<usize>)> {
+fn push_sql_column(
+    rel_path: &str,
+    text: &str,
+    table_name: &str,
+    col_name: String,
+    data_type: &DataType,
+    store: &mut FactStore,
+) {
+    let Some((hint, confidence)) = classify_crypto_column(&col_name, table_name) else {
+        return;
+    };
+    let Some((declared_type, max_length, storage)) = inspect_sql_datatype(data_type) else {
+        return;
+    };
+    let line = find_column_line(text, &col_name);
+    store.schemas.push(SchemaFact {
+        source: SchemaSource::SqlDdl,
+        table_name: table_name.to_string(),
+        column_name: col_name,
+        artifact_hint: hint,
+        confidence,
+        storage,
+        declared_type,
+        max_length,
+        span: SourceSpan::new(rel_path, line, line, 1, 1),
+    });
+}
+
+fn inspect_sql_datatype(dt: &DataType) -> Option<(String, Option<usize>, ColumnStorage)> {
     match dt {
         DataType::Varchar(len)
         | DataType::CharVarying(len)
@@ -251,9 +371,25 @@ fn inspect_sql_datatype(dt: &DataType) -> Option<(String, Option<usize>)> {
         | DataType::Char(len)
         | DataType::Character(len) => {
             let max_len = len.as_ref().and_then(extract_char_length);
-            Some((dt.to_string(), max_len))
+            Some((dt.to_string(), max_len, ColumnStorage::Text))
         }
-        DataType::Text | DataType::String(_) => Some((dt.to_string(), None)),
+        DataType::Text | DataType::String(_) => Some((dt.to_string(), None, ColumnStorage::Text)),
+        DataType::Binary(len) => Some((
+            dt.to_string(),
+            len.map(|n| n as usize),
+            ColumnStorage::Binary,
+        )),
+        DataType::Varbinary(len) => {
+            let max_len = match len {
+                Some(BinaryLength::IntegerLength { length }) => Some(*length as usize),
+                Some(BinaryLength::Max) | None => None,
+            };
+            Some((dt.to_string(), max_len, ColumnStorage::Binary))
+        }
+        DataType::TinyBlob => Some((dt.to_string(), Some(255), ColumnStorage::Binary)),
+        DataType::Blob(_) | DataType::MediumBlob | DataType::LongBlob | DataType::Bytea => {
+            Some((dt.to_string(), None, ColumnStorage::Binary))
+        }
         _ => None,
     }
 }
@@ -339,18 +475,20 @@ fn try_push_fallback_column(
         return;
     };
     let col_name = strip_sql_quotes(raw_col);
-    let Some(hint) = classify_crypto_column(&col_name) else {
+    let Some((hint, confidence)) = classify_crypto_column(&col_name, table_name) else {
         return;
     };
     let rest: String = parts.collect::<Vec<_>>().join(" ");
     let upper = rest.to_ascii_uppercase();
 
-    if let Some((declared, max_len)) = parse_fallback_varchar_or_text(&rest, &upper) {
+    if let Some((declared, max_len, storage)) = parse_fallback_column_type(&rest, &upper) {
         store.schemas.push(SchemaFact {
             source: SchemaSource::SqlDdl,
             table_name: table_name.to_string(),
             column_name: col_name,
             artifact_hint: hint,
+            confidence,
+            storage,
             declared_type: declared,
             max_length: max_len,
             span: SourceSpan::new(rel_path, line_no, line_no, 1, 1),
@@ -358,23 +496,43 @@ fn try_push_fallback_column(
     }
 }
 
-fn parse_fallback_varchar_or_text(rest: &str, upper: &str) -> Option<(String, Option<usize>)> {
-    for kw in ["CHARACTER VARYING", "VARCHAR", "NVARCHAR", "CHAR"] {
-        if let Some(pos) = upper.find(kw) {
-            let after = &rest[pos + kw.len()..].trim_start();
-            if let Some(inner) = after.strip_prefix('(')
-                && let Some(end) = inner.find(')')
-            {
-                let num_str = inner[..end].trim();
-                if let Ok(n) = num_str.parse::<usize>() {
-                    return Some((format!("{kw}({n})"), Some(n)));
-                }
-            }
-            return Some((kw.to_string(), None));
+fn parse_fallback_column_type(
+    rest: &str,
+    upper: &str,
+) -> Option<(String, Option<usize>, ColumnStorage)> {
+    // The type keyword that appears first wins (so `VARCHAR(255) CHARACTER SET binary`
+    // stays text); on a tie the longer keyword wins (`VARBINARY` over `BINARY`).
+    let earliest = [
+        ("VARBINARY", ColumnStorage::Binary),
+        ("BINARY", ColumnStorage::Binary),
+        ("CHARACTER VARYING", ColumnStorage::Text),
+        ("NVARCHAR", ColumnStorage::Text),
+        ("VARCHAR", ColumnStorage::Text),
+        ("CHAR", ColumnStorage::Text),
+    ]
+    .into_iter()
+    .filter_map(|(kw, storage)| upper.find(kw).map(|pos| (pos, kw, storage)))
+    .min_by_key(|&(pos, kw, _)| (pos, std::cmp::Reverse(kw.len())));
+    if let Some((pos, kw, storage)) = earliest {
+        let after = rest[pos + kw.len()..].trim_start();
+        if let Some(inner) = after.strip_prefix('(')
+            && let Some(end) = inner.find(')')
+            && let Ok(n) = inner[..end].trim().parse::<usize>()
+        {
+            return Some((format!("{kw}({n})"), Some(n), storage));
+        }
+        return Some((kw.to_string(), None, storage));
+    }
+    if upper.contains("TINYBLOB") {
+        return Some(("TINYBLOB".to_string(), Some(255), ColumnStorage::Binary));
+    }
+    for kw in ["BYTEA", "BLOB"] {
+        if upper.contains(kw) {
+            return Some((kw.to_string(), None, ColumnStorage::Binary));
         }
     }
     if upper.contains("TEXT") {
-        return Some(("TEXT".to_string(), None));
+        return Some(("TEXT".to_string(), None, ColumnStorage::Text));
     }
     None
 }
@@ -436,20 +594,27 @@ fn extract_prisma(rel_path: &str, text: &str, store: &mut FactStore) {
             continue;
         };
         let base_type = field_type.trim_end_matches('?').trim_end_matches("[]");
-        if base_type != "String" {
-            continue;
-        }
+        let storage = match base_type {
+            "String" => ColumnStorage::Text,
+            "Bytes" => ColumnStorage::Binary,
+            _ => continue,
+        };
 
-        let Some(hint) = classify_crypto_column(field_name) else {
+        let Some((hint, confidence)) = classify_crypto_column(field_name, model_name) else {
             continue;
         };
 
-        let (declared_type, max_length) = parse_prisma_string_attr(line);
+        let (declared_type, max_length) = match storage {
+            ColumnStorage::Text => parse_prisma_string_attr(line),
+            ColumnStorage::Binary => parse_prisma_bytes_attr(line),
+        };
         store.schemas.push(SchemaFact {
             source: SchemaSource::Prisma,
             table_name: model_name.clone(),
             column_name: field_name.to_string(),
             artifact_hint: hint,
+            confidence,
+            storage,
             declared_type,
             max_length,
             span: SourceSpan::new(rel_path, line_no, line_no, 1, raw_line.len() as u32),
@@ -475,34 +640,64 @@ fn parse_prisma_string_attr(line: &str) -> (String, Option<usize>) {
     ("String".to_string(), None)
 }
 
+fn parse_prisma_bytes_attr(line: &str) -> (String, Option<usize>) {
+    for attr in ["@db.VarBinary(", "@db.Binary("] {
+        if let Some(pos) = line.find(attr) {
+            let after = &line[pos + attr.len()..];
+            if let Some(end) = after.find(')')
+                && let Ok(n) = after[..end].trim().parse::<usize>()
+            {
+                return (format!("{attr}{n})"), Some(n));
+            }
+        }
+    }
+    if line.contains("@db.TinyBlob") {
+        return ("@db.TinyBlob".to_string(), Some(255));
+    }
+    ("Bytes".to_string(), None)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn classifies_positive_and_excludes_negative_columns() {
-        assert_eq!(
-            classify_crypto_column("access_token"),
-            Some(ArtifactHint::Token)
-        );
-        assert_eq!(
-            classify_crypto_column("accessToken"),
-            Some(ArtifactHint::Token)
-        );
-        assert_eq!(
-            classify_crypto_column("jws_signature"),
-            Some(ArtifactHint::Signature)
-        );
-        assert_eq!(
-            classify_crypto_column("publicKey"),
-            Some(ArtifactHint::PublicKey)
-        );
-        assert_eq!(
-            classify_crypto_column("client_cert"),
-            Some(ArtifactHint::Certificate)
-        );
+        use ArtifactConfidence::{Ambiguous, High};
+        let cases = [
+            ("access_token", "accounts", ArtifactHint::Token, High),
+            ("accessToken", "Account", ArtifactHint::Token, High),
+            ("id_token", "accounts", ArtifactHint::Token, High),
+            ("google_id_token", "users", ArtifactHint::Token, High),
+            ("session_jwt", "users", ArtifactHint::Token, High),
+            ("jws_signature", "events", ArtifactHint::Signature, High),
+            ("publicKey", "devices", ArtifactHint::PublicKey, High),
+            ("x509_chain", "devices", ArtifactHint::Certificate, High),
+            // Generic names stay ambiguous without a corroborating table name...
+            ("token", "devices", ArtifactHint::Token, Ambiguous),
+            ("auth_token", "users", ArtifactHint::Token, Ambiguous),
+            ("signature", "documents", ArtifactHint::Signature, Ambiguous),
+            (
+                "client_cert",
+                "devices",
+                ArtifactHint::Certificate,
+                Ambiguous,
+            ),
+            // ...and become high-confidence when the table corroborates them.
+            ("token", "user_sessions", ArtifactHint::Token, High),
+            ("token", "public.\"OAuthTokens\"", ArtifactHint::Token, High),
+            ("sig", "jwt_audit", ArtifactHint::Signature, High),
+            ("cert", "tls_certificates", ArtifactHint::Certificate, High),
+        ];
+        for (col, table, hint, confidence) in cases {
+            assert_eq!(
+                classify_crypto_column(col, table),
+                Some((hint, confidence)),
+                "{table}.{col}"
+            );
+        }
 
-        // Negative exclusions must yield None
+        // Negative exclusions must yield None, whatever the table.
         for col in [
             "user_id",
             "password_hash",
@@ -516,19 +711,107 @@ mod tests {
             "token_expires_at",
             "csrf_token",
             "reset_token",
+            "password_reset_token",
             "verification_token",
             "invite_token",
             "mfa_token",
             "otp_token",
+            "fcm_token",
+            "device_token",
+            "push_token",
+            "stripe_token",
+            "next_page_token",
+            "remember_token",
+            "cert_fingerprint",
+            "cert_serial",
+            "certificate_url",
+            "jwt_kid",
+            "signature_algorithm",
             "signal",
             "assigned_to",
         ] {
             assert_eq!(
-                classify_crypto_column(col),
+                classify_crypto_column(col, "auth_sessions"),
                 None,
                 "false positive for {col}"
             );
         }
+    }
+
+    #[test]
+    fn parses_binary_sql_and_prisma_columns() {
+        let sql = r#"
+CREATE TABLE devices (
+    id BIGINT PRIMARY KEY,
+    public_key VARBINARY(1024),
+    signature BINARY(64),
+    certificate BYTEA,
+    access_token VARCHAR(255) CHARACTER SET binary
+);
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "db/devices.sql",
+            sql.as_bytes(),
+            FileKind::SqlSchema,
+            &mut store,
+        );
+        let cols: Vec<_> = store
+            .schemas
+            .iter()
+            .map(|f| (f.column_name.as_str(), f.storage, f.max_length))
+            .collect();
+        assert_eq!(
+            cols,
+            vec![
+                ("public_key", ColumnStorage::Binary, Some(1024)),
+                ("signature", ColumnStorage::Binary, Some(64)),
+                ("certificate", ColumnStorage::Binary, None),
+                ("access_token", ColumnStorage::Text, Some(255)),
+            ]
+        );
+
+        let prisma = r#"
+model Device {
+  id        Int    @id
+  publicKey Bytes  @db.VarBinary(1024)
+  token     String @db.VarChar(255)
+}
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "prisma/schema.prisma",
+            prisma.as_bytes(),
+            FileKind::PrismaSchema,
+            &mut store,
+        );
+        assert_eq!(store.schemas.len(), 2);
+        assert_eq!(store.schemas[0].storage, ColumnStorage::Binary);
+        assert_eq!(store.schemas[0].max_length, Some(1024));
+        assert_eq!(store.schemas[1].confidence, ArtifactConfidence::Ambiguous);
+    }
+
+    #[test]
+    fn fallback_parser_keeps_binary_and_text_apart() {
+        let sql = r#"
+CREATE TABLE ${schema}.certs (
+    cert VARBINARY(4096),
+    token VARCHAR(255) CHARACTER SET binary
+);
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "db/flyway.sql",
+            sql.as_bytes(),
+            FileKind::SqlSchema,
+            &mut store,
+        );
+        assert_eq!(store.schemas.len(), 2);
+        assert_eq!(store.schemas[0].storage, ColumnStorage::Binary);
+        assert_eq!(store.schemas[0].max_length, Some(4096));
+        assert_eq!(store.schemas[0].confidence, ArtifactConfidence::High);
+        assert_eq!(store.schemas[1].storage, ColumnStorage::Text);
+        assert_eq!(store.schemas[1].confidence, ArtifactConfidence::Ambiguous);
     }
 
     #[test]

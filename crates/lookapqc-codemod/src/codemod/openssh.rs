@@ -41,6 +41,17 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<Option<TextEdit>, Strin
     }
 
     let val_str = code_part[val_rel..].trim_end();
+    // A leading `+`, `-` or `^` modifies the OpenSSH defaults instead of replacing them;
+    // prepending a name would corrupt the operator, so these lines need a human edit.
+    if let Some(op) = val_str
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '+' | '-' | '^'))
+    {
+        return Err(format!(
+            "KexAlgorithms uses the `{op}` list modifier; refusing automatic edit of a defaults-relative list"
+        ));
+    }
     let lower = val_str.to_ascii_lowercase();
     if lower.contains("-mlkem") {
         return Err(
@@ -125,8 +136,25 @@ mod tests {
     }
 
     #[test]
+    fn refuses_list_modifiers() {
+        for cfg in [
+            "KexAlgorithms +curve25519-sha256,ecdh-sha2-nistp256\n",
+            "KexAlgorithms ^curve25519-sha256\n",
+            "KexAlgorithms -*25519*\n",
+        ] {
+            let err = plan_edit(cfg, &ssh_finding(1)).unwrap_err();
+            assert!(err.contains("list modifier"), "{cfg}: {err}");
+        }
+    }
+
+    #[test]
     fn refuses_explicit_negative_mlkem_exclusion() {
         let cfg = "KexAlgorithms -mlkem768x25519-sha256\n";
+        let err = plan_edit(cfg, &ssh_finding(1)).unwrap_err();
+        assert!(err.contains("`-` list modifier"));
+
+        // A stray `-mlkem*` entry inside an explicit list is refused as well.
+        let cfg = "KexAlgorithms curve25519-sha256,-mlkem768x25519-sha256\n";
         let err = plan_edit(cfg, &ssh_finding(1)).unwrap_err();
         assert!(err.contains("-mlkem"));
     }

@@ -110,8 +110,11 @@ fn fixture_python_crypto_and_three_cert_bundle() {
         .find(|f| f.rule == "LPQC010")
         .expect("expected LPQC010 IW10 projection on 3-cert bundle");
     let budget = f10.size_budget.as_ref().unwrap();
-    assert_eq!(budget.projected_bytes, 17_400);
-    assert_eq!(budget.status, SizeBudgetStatus::SizeOverflow);
+    // 3 served ML-DSA-65 certs (5,800 B each) + ServerHello (1,200 B) + CertificateVerify
+    // (3,317 B). Over IW10, but an extra round trip is an advisory, not a blocker.
+    assert_eq!(budget.projected_bytes, 21_917);
+    assert_eq!(budget.status, SizeBudgetStatus::SizeAdvisory);
+    assert!(!f10.matches_fail_on(lookapqc_core::FailOn::Blocker));
 }
 
 #[test]

@@ -84,6 +84,9 @@ pub struct CertFact {
     pub signature_alg: Option<String>,
     pub der_bytes: Option<usize>,
     pub chain_length: u32,
+    /// Self-signed (root) certificates in the bundle besides the head certificate. Set on the
+    /// bundle head only; servers should not send roots, so IW10 projections exclude them.
+    pub chain_roots: u32,
     pub not_after_epoch: Option<i64>,
     pub span: SourceSpan,
 }
@@ -105,6 +108,25 @@ pub enum ArtifactHint {
     Certificate,
 }
 
+/// How strongly a column name implies it stores a cryptographic artifact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactConfidence {
+    /// Name is specific to a signed/structured artifact (`jwt`, `id_token`, `public_key`, ...),
+    /// or an ambiguous name corroborated by an auth/session/PKI table name.
+    High,
+    /// Generic name (`token`, `sig`, `cert`, `signature`) that often holds opaque random values.
+    Ambiguous,
+}
+
+/// Column storage class: text columns hold base64url/PEM; binary columns hold raw bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnStorage {
+    Text,
+    Binary,
+}
+
 /// Database or ORM column potentially storing cryptographic artifacts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct SchemaFact {
@@ -112,6 +134,8 @@ pub struct SchemaFact {
     pub table_name: String,
     pub column_name: String,
     pub artifact_hint: ArtifactHint,
+    pub confidence: ArtifactConfidence,
+    pub storage: ColumnStorage,
     pub declared_type: String,
     pub max_length: Option<usize>,
     pub span: SourceSpan,

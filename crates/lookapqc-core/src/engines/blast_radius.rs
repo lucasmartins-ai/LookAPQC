@@ -1,14 +1,23 @@
 use crate::config::LookapqcConfig;
 use crate::extractors::nginx::effective_nginx_header_limit;
 use crate::model::{
-    ArtifactHint, CryptoPurpose, FactStore, Finding, Language, ProxyDirective, ProxySystem,
-    ReadinessStatus, RuntimeKind, Severity, SizeBudget, SizeBudgetKind, SizeBudgetStatus,
-    SourceSpan, TargetDsa, ThreatClass,
+    ArtifactConfidence, ArtifactHint, ColumnStorage, CryptoPurpose, FactStore, Finding, Language,
+    ProxyDirective, ProxySystem, ReadinessStatus, RuntimeKind, Severity, SizeBudget,
+    SizeBudgetKind, SizeBudgetStatus, SourceSpan, TargetDsa, ThreatClass,
 };
 
 pub const CLIENT_HELLO_X25519_MLKEM768_BYTES: usize = 1_620;
 pub const IPV4_TCP_MSS_BYTES: usize = 1_460;
 pub const TCP_IW10_BYTES: usize = 14_600;
+/// TLS 1.3 ServerHello carrying an X25519MLKEM768 key share (1,088 B ML-KEM-768 ciphertext
+/// plus 32 B X25519 share and framing).
+pub const SERVER_HELLO_MLKEM768_BYTES: usize = 1_200;
+/// CertificateVerify framing around the signature (handshake header, scheme, length).
+pub const CERTIFICATE_VERIFY_OVERHEAD_BYTES: usize = 8;
+/// Cookie name and `=` allowance on top of the JWT value (RFC 6265 §6.1 counts name + value).
+pub const COOKIE_NAME_ALLOWANCE_BYTES: usize = 32;
+/// Minimum per-cookie size browsers must support (RFC 6265 §6.1); larger cookies are dropped.
+pub const BROWSER_COOKIE_LIMIT_BYTES: usize = 4_096;
 pub const NODE_DEFAULT_HEADER_BYTES: usize = 16_384;
 
 #[derive(Debug, Clone, Copy)]
@@ -16,6 +25,8 @@ pub struct DsaSizeProfile {
     pub sig_bytes: usize,
     pub jwt_bytes: usize,
     pub pem_pk_bytes: usize,
+    /// Raw SubjectPublicKeyInfo DER (public key + 22 B ASN.1 header), for binary columns.
+    pub pk_der_bytes: usize,
     pub der_bytes: usize,
 }
 
@@ -26,18 +37,21 @@ impl DsaSizeProfile {
                 sig_bytes: 2_420,
                 jwt_bytes: 3_550,
                 pem_pk_bytes: 1_850,
+                pk_der_bytes: 1_334,
                 der_bytes: 4_200,
             },
             TargetDsa::MlDsa65 => Self {
                 sig_bytes: 3_309,
                 jwt_bytes: 4_750,
                 pem_pk_bytes: 2_700,
+                pk_der_bytes: 1_974,
                 der_bytes: 5_800,
             },
             TargetDsa::MlDsa87 => Self {
                 sig_bytes: 4_627,
                 jwt_bytes: 6_500,
                 pem_pk_bytes: 3_550,
+                pk_der_bytes: 2_614,
                 der_bytes: 7_800,
             },
         }
@@ -99,12 +113,17 @@ fn check_client_hello_mtu_mss(
         )
     };
 
-    let budget = make_budget(kind, CLIENT_HELLO_X25519_MLKEM768_BYTES, limit_bytes);
-    if budget.status != SizeBudgetStatus::SizeOk {
+    // A ClientHello larger than one segment is not a protocol failure: TCP segments it, and
+    // QUIC spreads it over several Initial packets (RFC 9000 sets 1,200 B as the *minimum*
+    // Initial datagram size, not a ceiling). The only risk is legacy middleboxes/DPI that
+    // drop a fragmented ClientHello, so this is a staging advisory, never a blocker.
+    // A ClientHello that fits in one segment (even tightly) is not reported at all.
+    let budget = advisory_budget(kind, CLIENT_HELLO_X25519_MLKEM768_BYTES, limit_bytes);
+    if budget.status == SizeBudgetStatus::SizeAdvisory {
         findings.push(Finding {
             id: String::new(),
             rule: "LPQC009".to_string(),
-            severity: Severity::Medium,
+            severity: Severity::Low,
             threat_class: ThreatClass::HndlConfidentiality,
             readiness: ReadinessStatus::ReadyByDefault,
             primary,
@@ -115,7 +134,7 @@ fn check_client_hello_mtu_mss(
             safe_to_codemod: false,
             mosca_urgent: false,
             action: format!(
-                "Projected X25519MLKEM768 ClientHello ({CLIENT_HELLO_X25519_MLKEM768_BYTES} B) exceeds {label}; validate middlebox/WAF packet reassembly in staging."
+                "Projected X25519MLKEM768 ClientHello ({CLIENT_HELLO_X25519_MLKEM768_BYTES} B) spans more than one {label} segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
             ),
         });
     }
@@ -131,32 +150,40 @@ fn check_x509_chain_iw10(
         if cert.chain_length == 0 {
             continue;
         }
-        let projected = (cert.chain_length as usize).saturating_mul(sizes.der_bytes);
-        let budget = make_budget(SizeBudgetKind::X509ChainIw10, projected, TCP_IW10_BYTES);
+        // The server's first flight under IW10 carries the served chain (leaf + intermediates,
+        // never the root), the ServerHello with the ML-KEM-768 share, and CertificateVerify.
+        let served_certs = cert.chain_length.saturating_sub(cert.chain_roots).max(1) as usize;
+        let chain_bytes = served_certs.saturating_mul(sizes.der_bytes);
+        let cert_verify_bytes = sizes.sig_bytes + CERTIFICATE_VERIFY_OVERHEAD_BYTES;
+        let projected = chain_bytes + SERVER_HELLO_MLKEM768_BYTES + cert_verify_bytes;
+        // An overflow costs one extra round trip; it does not break the handshake.
+        let budget = advisory_budget(SizeBudgetKind::X509ChainIw10, projected, TCP_IW10_BYTES);
         if budget.status == SizeBudgetStatus::SizeOk {
             continue;
         }
-        let severity = if budget.status == SizeBudgetStatus::SizeOverflow {
-            Severity::High
+        let root_note = if cert.chain_roots > 0 {
+            format!(
+                " The bundle also holds {} self-signed root(s), excluded here; do not serve them.",
+                cert.chain_roots
+            )
         } else {
-            Severity::Medium
+            String::new()
         };
         findings.push(Finding {
             id: String::new(),
             rule: "LPQC010".to_string(),
-            severity,
+            severity: Severity::Low,
             threat_class: ThreatClass::ForgeLaterLongLived,
             readiness: ReadinessStatus::ExternalBlocker,
             primary: cert.span.clone(),
             related: vec![],
-            current_alg: format!("{}-cert chain", cert.chain_length),
+            current_alg: format!("{served_certs}-cert chain"),
             target_alg: target_dsa.as_str().to_string(),
             size_budget: Some(budget),
             safe_to_codemod: false,
             mosca_urgent: false,
             action: format!(
-                "Projected {}-cert {} chain ({projected} B) approaches/exceeds TCP IW10 ({TCP_IW10_BYTES} B); minimize intermediate certs or expect extra handshake RTT.",
-                cert.chain_length,
+                "Projected {} server first flight: {served_certs}-cert chain ({chain_bytes} B) + ServerHello ({SERVER_HELLO_MLKEM768_BYTES} B) + CertificateVerify ({cert_verify_bytes} B) = {projected} B vs TCP IW10 ({TCP_IW10_BYTES} B); beyond it the handshake needs an extra RTT. Trim intermediates or enable TLS certificate compression (RFC 8879).{root_note}",
                 target_dsa.as_str()
             ),
         });
@@ -212,12 +239,15 @@ fn check_http_jwt_header_budget(
         return;
     }
 
-    // Link schema token overflow spans if present.
+    // Link schema token columns; generic names (`token`, `sig`) without corroboration
+    // are left out so they do not inflate the header finding's evidence.
     for schema in &store.schemas {
-        if matches!(
-            schema.artifact_hint,
-            ArtifactHint::Token | ArtifactHint::Signature
-        ) {
+        if schema.confidence == ArtifactConfidence::High
+            && matches!(
+                schema.artifact_hint,
+                ArtifactHint::Token | ArtifactHint::Signature
+            )
+        {
             related_spans.push(schema.span.clone());
         }
     }
@@ -264,16 +294,29 @@ fn check_schema_columns(
             continue;
         };
 
-        let projected = match schema.artifact_hint {
-            ArtifactHint::Token => sizes.jwt_bytes,
-            ArtifactHint::Signature => sizes.sig_bytes.div_ceil(3) * 4,
-            ArtifactHint::PublicKey => sizes.pem_pk_bytes,
-            ArtifactHint::Certificate => sizes.der_bytes.div_ceil(3) * 4 + 64,
+        // Text columns hold the encoded form (base64url JWS, PEM); binary columns hold
+        // raw bytes, roughly a quarter smaller for signatures and keys.
+        let projected = match (schema.storage, schema.artifact_hint) {
+            (_, ArtifactHint::Token) => sizes.jwt_bytes,
+            (ColumnStorage::Text, ArtifactHint::Signature) => sizes.sig_bytes.div_ceil(3) * 4,
+            (ColumnStorage::Binary, ArtifactHint::Signature) => sizes.sig_bytes,
+            (ColumnStorage::Text, ArtifactHint::PublicKey) => sizes.pem_pk_bytes,
+            (ColumnStorage::Binary, ArtifactHint::PublicKey) => sizes.pk_der_bytes,
+            (ColumnStorage::Text, ArtifactHint::Certificate) => {
+                sizes.der_bytes.div_ceil(3) * 4 + 64
+            }
+            (ColumnStorage::Binary, ArtifactHint::Certificate) => sizes.der_bytes,
         };
 
-        let budget = make_budget(SizeBudgetKind::SchemaColumn, projected, limit);
+        let ambiguous = schema.confidence == ArtifactConfidence::Ambiguous;
+        let mut budget = make_budget(SizeBudgetKind::SchemaColumn, projected, limit);
         if budget.status == SizeBudgetStatus::SizeOk {
             continue;
+        }
+        // A generic column name (`token`, `sig`, `cert`) may hold an opaque value that never
+        // grows: report it, but never as a blocker.
+        if ambiguous && budget.status == SizeBudgetStatus::SizeOverflow {
+            budget.status = SizeBudgetStatus::SizeAdvisory;
         }
 
         let mut related = Vec::new();
@@ -297,10 +340,24 @@ fn check_schema_columns(
             ArtifactHint::PublicKey | ArtifactHint::Certificate => ThreatClass::ForgeLaterLongLived,
         };
 
-        let severity = if budget.status == SizeBudgetStatus::SizeOverflow {
-            Severity::Critical
+        let severity = match (budget.status, ambiguous) {
+            (SizeBudgetStatus::SizeOverflow, _) => Severity::Critical,
+            (SizeBudgetStatus::SizeAdvisory, _) => Severity::Medium,
+            (_, true) => Severity::Low,
+            (_, false) => Severity::Medium,
+        };
+        let artifact = match schema.artifact_hint {
+            ArtifactHint::Token => "signed JWT",
+            ArtifactHint::Signature => "signature",
+            ArtifactHint::PublicKey => "public key",
+            ArtifactHint::Certificate => "certificate",
+        };
+        let confirm_note = if ambiguous {
+            format!(
+                " The column name is generic: confirm it stores a {artifact} (not an opaque random value) before migrating."
+            )
         } else {
-            Severity::Medium
+            String::new()
         };
 
         findings.push(Finding {
@@ -317,15 +374,38 @@ fn check_schema_columns(
             safe_to_codemod: false,
             mosca_urgent: false,
             action: format!(
-                "Migrate `{}.{}` from {} to TEXT/unbounded column before storing {} payloads (~{} chars).",
+                "Migrate `{}.{}` from {} to an unbounded {} column before storing {} payloads (~{} {}).{}",
                 schema.table_name,
                 schema.column_name,
                 schema.declared_type,
+                match schema.storage {
+                    ColumnStorage::Text => "TEXT",
+                    ColumnStorage::Binary => "BYTEA/BLOB",
+                },
                 target_dsa.as_str(),
-                projected
+                projected,
+                match schema.storage {
+                    ColumnStorage::Text => "chars",
+                    ColumnStorage::Binary => "bytes",
+                },
+                confirm_note
             ),
         });
     }
+}
+
+/// Like `make_budget`, but an exceeded limit is reported as `SizeAdvisory` instead of
+/// `SizeOverflow`, for limits that degrade (fragmentation, extra RTT) rather than break.
+pub fn advisory_budget(
+    kind: SizeBudgetKind,
+    projected_bytes: usize,
+    limit_bytes: usize,
+) -> SizeBudget {
+    let mut budget = make_budget(kind, projected_bytes, limit_bytes);
+    if budget.status == SizeBudgetStatus::SizeOverflow {
+        budget.status = SizeBudgetStatus::SizeAdvisory;
+    }
+    budget
 }
 
 pub fn make_budget(kind: SizeBudgetKind, projected_bytes: usize, limit_bytes: usize) -> SizeBudget {

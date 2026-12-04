@@ -22,7 +22,6 @@ pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
     let openssl_status = resolve_openssl_status(&store.runtimes);
     let go_status = resolve_go_status(&store.runtimes);
     let openssh_status = resolve_openssh_status(&store.runtimes, &openssl_status);
-
     for proxy in &store.proxies {
         match proxy.system {
             ProxySystem::Nginx => {
@@ -301,66 +300,59 @@ fn evaluate_openssh_proxy(
     match proxy.directive {
         ProxyDirective::KexAlgorithms => {
             let joined = proxy.values.join(",");
-            let disables_mlkem = proxy
-                .values
-                .iter()
-                .any(|v| v.starts_with('-') && v.to_ascii_lowercase().contains("mlkem"));
-            let has_pqc_kex = !disables_mlkem
-                && proxy.values.iter().any(|v| {
-                    let lower = v.to_ascii_lowercase();
-                    lower.contains("mlkem768x25519") || lower.contains("sntrup761x25519")
-                });
-            let additive_only = !disables_mlkem && proxy.values.iter().all(|v| v.starts_with('+'));
+            let list = KexList::parse(&proxy.values);
 
-            if has_pqc_kex {
-                out.assets.push(make_asset(
-                    "openssh-kex-pqc",
-                    "mlkem768x25519-sha256",
-                    "algorithm",
-                    Some("kem"),
-                    Some("mlkem768x25519-sha256"),
-                    None,
-                    Some(3),
-                    None,
-                    ReadinessStatus::QuantumSafe,
-                    ThreatClass::HndlConfidentiality,
-                    false,
-                    proxy.span.clone(),
-                ));
-                return;
-            }
-            if additive_only {
-                out.assets.push(make_asset(
-                    "openssh-kex-additive",
-                    &joined,
-                    "protocol",
-                    Some("kem"),
-                    None,
-                    None,
-                    None,
-                    None,
-                    ReadinessStatus::ReadyByDefault,
-                    ThreatClass::HndlConfidentiality,
-                    false,
-                    proxy.span.clone(),
-                ));
-                return;
+            match list.modifier {
+                // `+list` appends to and `^list` prepends to the defaults, so the OpenSSH 9.9+
+                // default `mlkem768x25519-sha256` stays offered.
+                Some('+') | Some('^') => {
+                    out.assets.push(kex_asset(&list, &joined, proxy));
+                    return;
+                }
+                // `-list` removes patterns from the defaults: only a finding when a pattern
+                // removes the PQC KEX.
+                Some('-') => {
+                    if !list.removes_mlkem() {
+                        out.assets.push(kex_asset(&list, &joined, proxy));
+                        return;
+                    }
+                }
+                // Explicit list: replaces the defaults entirely.
+                _ => {
+                    if list.has_pqc() {
+                        out.assets.push(kex_asset(&list, &joined, proxy));
+                        return;
+                    }
+                }
             }
 
+            let subtractive = list.modifier == Some('-');
             let (related, safe_to_codemod, readiness, rule, action) = match openssh_status {
-                RuntimeStatus::Compatible(rt_span) => (
-                    vec![rt_span.clone()],
-                    true,
-                    ReadinessStatus::BlockedByPin,
-                    "LPQC005",
-                    "Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+.",
-                ),
                 RuntimeStatus::Legacy(rt_span) => (
                     vec![rt_span.clone()],
                     false,
                     ReadinessStatus::BlockedByRuntime,
                     "LPQC004",
                     "Upgrade OpenSSH to 9.9+ before removing or updating KexAlgorithms.",
+                ),
+                // The codemod only prepends to explicit lists; a `-` exclusion is a deliberate
+                // operator choice that needs a human edit.
+                _ if subtractive => (
+                    match openssh_status {
+                        RuntimeStatus::Compatible(rt_span) => vec![rt_span.clone()],
+                        _ => vec![],
+                    },
+                    false,
+                    ReadinessStatus::BlockedByPin,
+                    "LPQC005",
+                    "KexAlgorithms `-` list removes mlkem768x25519-sha256 from the OpenSSH defaults; drop that pattern from the exclusion list.",
+                ),
+                RuntimeStatus::Compatible(rt_span) => (
+                    vec![rt_span.clone()],
+                    true,
+                    ReadinessStatus::BlockedByPin,
+                    "LPQC005",
+                    "Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+.",
                 ),
                 RuntimeStatus::Unknown => (
                     vec![],
@@ -835,5 +827,202 @@ fn make_asset(
             "action_required".to_string()
         },
         span,
+    }
+}
+
+/// The ML-KEM hybrid KEX OpenSSH 9.9+ offers by default (and 10.0+ prefers).
+const OPENSSH_MLKEM_KEX: &str = "mlkem768x25519-sha256";
+
+/// A parsed `KexAlgorithms` value. OpenSSH applies a leading `+`, `-` or `^` to the whole
+/// comma-separated list, so the extractor's first value carries it.
+struct KexList {
+    modifier: Option<char>,
+    names: Vec<String>,
+}
+
+impl KexList {
+    fn parse(values: &[String]) -> Self {
+        let modifier = values
+            .first()
+            .and_then(|v| v.trim_start().chars().next())
+            .filter(|c| matches!(c, '+' | '-' | '^'));
+        let names = values
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let v = v.trim();
+                let v = if idx == 0 && modifier.is_some() {
+                    &v[1..]
+                } else {
+                    v
+                };
+                v.to_ascii_lowercase()
+            })
+            .filter(|v| !v.is_empty())
+            .collect();
+        Self { modifier, names }
+    }
+
+    fn has_pqc(&self) -> bool {
+        self.names
+            .iter()
+            .any(|n| n.contains("mlkem768x25519") || n.contains("sntrup761x25519"))
+    }
+
+    /// For a `-` list: true when any pattern removes `mlkem768x25519-sha256`.
+    fn removes_mlkem(&self) -> bool {
+        self.names
+            .iter()
+            .any(|pattern| wildcard_match(pattern, OPENSSH_MLKEM_KEX))
+    }
+}
+
+fn kex_asset(list: &KexList, joined: &str, proxy: &ProxyFact) -> AssetRecord {
+    // A `-` list that keeps mlkem only leaves the runtime default in place; an explicit,
+    // `+` or `^` list that names a PQC KEX offers it outright.
+    if list.modifier != Some('-') && list.has_pqc() {
+        make_asset(
+            "openssh-kex-pqc",
+            "mlkem768x25519-sha256",
+            "algorithm",
+            Some("kem"),
+            Some("mlkem768x25519-sha256"),
+            None,
+            Some(3),
+            None,
+            ReadinessStatus::QuantumSafe,
+            ThreatClass::HndlConfidentiality,
+            false,
+            proxy.span.clone(),
+        )
+    } else {
+        let id = match list.modifier {
+            Some('-') => "openssh-kex-subtractive",
+            _ => "openssh-kex-additive",
+        };
+        make_asset(
+            id,
+            joined,
+            "protocol",
+            Some("kem"),
+            None,
+            None,
+            None,
+            None,
+            ReadinessStatus::ReadyByDefault,
+            ThreatClass::HndlConfidentiality,
+            false,
+            proxy.span.clone(),
+        )
+    }
+}
+
+/// OpenSSH pattern matching (`*` any run, `?` one character), as in `match_pattern()`.
+fn wildcard_match(pattern: &str, name: &str) -> bool {
+    let p = pattern.as_bytes();
+    let n = name.as_bytes();
+    let (mut pi, mut ni) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == n[ni]) {
+            pi += 1;
+            ni += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star = Some((pi, ni));
+            pi += 1;
+        } else if let Some((sp, sn)) = star {
+            pi = sp + 1;
+            ni = sn + 1;
+            star = Some((sp, sn + 1));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ProxySystem, SourceSpan};
+
+    fn sshd_kex(value: &str) -> FactStore {
+        let mut store = FactStore::default();
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::OpenSsh,
+            scope_path: vec![],
+            directive: ProxyDirective::KexAlgorithms,
+            values: value.split(',').map(str::to_string).collect(),
+            effective_header_limit_bytes: None,
+            span: SourceSpan::new("etc/ssh/sshd_config", 3, 3, 1, 40),
+        });
+        store
+    }
+
+    fn eval(value: &str) -> RuntimePinOutput {
+        evaluate(&sshd_kex(value), TargetDsa::MlDsa65)
+    }
+
+    #[test]
+    fn additive_and_prepend_lists_keep_defaults() {
+        for value in [
+            "+diffie-hellman-group14-sha256,curve25519-sha256",
+            "^curve25519-sha256",
+        ] {
+            let out = eval(value);
+            assert!(out.findings.is_empty(), "{value}: {:?}", out.findings);
+            assert_eq!(out.assets.len(), 1);
+            assert_eq!(out.assets[0].readiness, ReadinessStatus::ReadyByDefault);
+        }
+        let out = eval("^mlkem768x25519-sha256,curve25519-sha256");
+        assert!(out.findings.is_empty());
+        assert_eq!(out.assets[0].readiness, ReadinessStatus::QuantumSafe);
+    }
+
+    #[test]
+    fn subtractive_list_is_a_finding_only_when_it_removes_mlkem() {
+        let out = eval("-diffie-hellman-group1-sha1,ecdh-sha2-nistp256");
+        assert!(out.findings.is_empty());
+        assert_eq!(out.assets[0].readiness, ReadinessStatus::ReadyByDefault);
+
+        for value in [
+            "-mlkem768x25519-sha256",
+            "-*25519*",
+            "-sntrup761x25519-sha512,mlkem768x25519-sha???",
+        ] {
+            let out = eval(value);
+            assert_eq!(out.findings.len(), 1, "{value}");
+            let f = &out.findings[0];
+            assert_eq!(f.rule, "LPQC005");
+            assert_eq!(f.readiness, ReadinessStatus::BlockedByPin);
+            assert!(!f.safe_to_codemod, "{value}");
+            assert!(
+                out.assets.is_empty(),
+                "{value} must not read as quantum-safe"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_classical_list_still_blocks_on_pin() {
+        let out = eval("curve25519-sha256,ecdh-sha2-nistp256");
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].rule, "LPQC005");
+    }
+
+    #[test]
+    fn wildcard_matches_openssh_patterns() {
+        assert!(wildcard_match("*", "mlkem768x25519-sha256"));
+        assert!(wildcard_match("mlkem*", "mlkem768x25519-sha256"));
+        assert!(wildcard_match("*25519*", "mlkem768x25519-sha256"));
+        assert!(wildcard_match(
+            "mlkem768x25519-sha2?6",
+            "mlkem768x25519-sha256"
+        ));
+        assert!(!wildcard_match("sntrup*", "mlkem768x25519-sha256"));
+        assert!(!wildcard_match("mlkem768x25519", "mlkem768x25519-sha256"));
     }
 }

@@ -8,8 +8,8 @@ use crate::extractors::ast::{
 };
 use crate::extractors::schema::classify_crypto_column;
 use crate::model::{
-    CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic, SchemaFact,
-    SchemaSource,
+    ColumnStorage, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
+    SchemaFact, SchemaSource,
 };
 use crate::walker::FileKind;
 
@@ -26,7 +26,8 @@ struct TsImports {
     crypto_aliases: HashSet<String>,
     has_drizzle: bool,
     drizzle_table_fns: HashSet<String>,
-    drizzle_col_fns: HashSet<String>,
+    /// Local name -> real Drizzle column builder (`varchar`, `char`, `text`, `binary`, `varbinary`).
+    drizzle_col_fns: HashMap<String, String>,
 }
 
 pub fn extract(rel_path: &str, bytes: &[u8], kind: FileKind, store: &mut FactStore) {
@@ -238,8 +239,10 @@ fn register_module_aliases(
                 let real = orig.as_deref().unwrap_or(local.as_str());
                 if matches!(real, "pgTable" | "mysqlTable" | "sqliteTable") {
                     imports.drizzle_table_fns.insert(local.clone());
-                } else if matches!(real, "varchar" | "char" | "text") {
-                    imports.drizzle_col_fns.insert(local.clone());
+                } else if DRIZZLE_COLUMN_BUILDERS.contains(&real) {
+                    imports
+                        .drizzle_col_fns
+                        .insert(local.clone(), real.to_string());
                 }
             }
         }
@@ -491,6 +494,9 @@ fn inspect_ts_call(
     }
 }
 
+/// Drizzle column builders whose declared length bounds a stored artifact.
+const DRIZZLE_COLUMN_BUILDERS: &[&str] = &["varchar", "char", "text", "binary", "varbinary"];
+
 fn extract_drizzle_table(
     rel_path: &str,
     src: &str,
@@ -517,15 +523,17 @@ fn extract_drizzle_table(
         let Some(val) = child.child_by_field_name("value") else {
             continue;
         };
-        if let Some((col_name, declared_type, max_length)) =
+        if let Some((col_name, declared_type, max_length, storage)) =
             parse_drizzle_column_call(val, src, imports)
-            && let Some(hint) = classify_crypto_column(&col_name)
+            && let Some((hint, confidence)) = classify_crypto_column(&col_name, &table_name)
         {
             store.schemas.push(SchemaFact {
                 source: SchemaSource::DrizzleTs,
                 table_name: table_name.clone(),
                 column_name: col_name,
                 artifact_hint: hint,
+                confidence,
+                storage,
                 declared_type,
                 max_length,
                 span: span_for_node(rel_path, child),
@@ -538,17 +546,24 @@ fn parse_drizzle_column_call(
     node: Node<'_>,
     src: &str,
     imports: &TsImports,
-) -> Option<(String, String, Option<usize>)> {
+) -> Option<(String, String, Option<usize>, ColumnStorage)> {
     if node.kind() != "call_expression" {
         return None;
     }
     let fn_node = node.child_by_field_name("function")?;
     let fn_name = node_text(fn_node, src).trim();
-    let method = fn_name.rsplit('.').next().unwrap_or(fn_name);
-    if !imports.drizzle_col_fns.contains(fn_name) && !matches!(method, "varchar" | "char" | "text")
-    {
+    let method = match imports.drizzle_col_fns.get(fn_name) {
+        Some(real) => real.as_str(),
+        None => fn_name.rsplit('.').next().unwrap_or(fn_name),
+    };
+    if !DRIZZLE_COLUMN_BUILDERS.contains(&method) {
         return None;
     }
+    let storage = if matches!(method, "binary" | "varbinary") {
+        ColumnStorage::Binary
+    } else {
+        ColumnStorage::Text
+    };
 
     let args_node = node.child_by_field_name("arguments")?;
     let args = collect_named_args(args_node);
@@ -556,7 +571,7 @@ fn parse_drizzle_column_call(
     let col_name = unquote_string(node_text(*col_node, src));
 
     if method == "text" {
-        return Some((col_name, "text".to_string(), None));
+        return Some((col_name, "text".to_string(), None, storage));
     }
 
     let mut max_len = None;
@@ -570,7 +585,7 @@ fn parse_drizzle_column_call(
         Some(n) => format!("{method}({n})"),
         None => method.to_string(),
     };
-    Some((col_name, declared, max_len))
+    Some((col_name, declared, max_len, storage))
 }
 
 fn collect_named_args(args_node: Node<'_>) -> Vec<Node<'_>> {

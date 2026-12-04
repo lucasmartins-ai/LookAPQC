@@ -148,6 +148,11 @@ impl ReadinessStatus {
 pub enum SizeBudgetStatus {
     SizeOk,
     SizeTight,
+    /// Projected size exceeds an operational limit that degrades rather than breaks
+    /// (extra TCP segments, an extra handshake RTT), or the artifact behind the limit is
+    /// unconfirmed (ambiguous column names). Reported, never a `--fail-on blocker` trigger,
+    /// and never elevated by policy profiles or the Mosca rule.
+    SizeAdvisory,
     SizeOverflow,
 }
 
@@ -156,6 +161,7 @@ impl SizeBudgetStatus {
         match self {
             Self::SizeOk => "size_ok",
             Self::SizeTight => "size_tight",
+            Self::SizeAdvisory => "size_advisory",
             Self::SizeOverflow => "size_overflow",
         }
     }
@@ -169,6 +175,7 @@ pub enum SizeBudgetKind {
     TlsClientHelloQuic,
     X509ChainIw10,
     HttpHeader,
+    HttpCookie,
     SchemaColumn,
 }
 
@@ -180,6 +187,7 @@ impl SizeBudgetKind {
             Self::TlsClientHelloQuic => "tls_client_hello_quic",
             Self::X509ChainIw10 => "x509_chain_iw10",
             Self::HttpHeader => "http_header",
+            Self::HttpCookie => "http_cookie",
             Self::SchemaColumn => "schema_column",
         }
     }
@@ -213,6 +221,13 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// True when the finding carries a non-blocking `SizeAdvisory` budget.
+    pub fn is_advisory(&self) -> bool {
+        self.size_budget
+            .as_ref()
+            .is_some_and(|b| b.status == SizeBudgetStatus::SizeAdvisory)
+    }
+
     pub fn is_blocker(&self) -> bool {
         self.severity == Severity::Critical
             || self.readiness == ReadinessStatus::ObsoleteDraft
@@ -264,6 +279,7 @@ pub struct ReportSummary {
     pub obsolete_draft: usize,
     pub unknown_runtime: usize,
     pub size_overflows: usize,
+    pub size_advisories: usize,
     pub diagnostics: usize,
 }
 
@@ -370,5 +386,20 @@ mod tests {
             status: SizeBudgetStatus::SizeOverflow,
         });
         assert!(overflow.matches_fail_on(FailOn::Blocker));
+
+        let mut advisory = sample_finding(
+            Severity::Low,
+            ReadinessStatus::ReadyByDefault,
+            ThreatClass::HndlConfidentiality,
+        );
+        advisory.size_budget = Some(SizeBudget {
+            kind: SizeBudgetKind::TlsClientHelloMss,
+            projected_bytes: 1620,
+            limit_bytes: 1460,
+            ratio: 1.11,
+            status: SizeBudgetStatus::SizeAdvisory,
+        });
+        assert!(advisory.is_advisory());
+        assert!(!advisory.matches_fail_on(FailOn::Blocker));
     }
 }

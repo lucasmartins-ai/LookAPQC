@@ -214,12 +214,12 @@ fn rule_catalog() -> Vec<SarifRule> {
         (
             "LPQC009",
             "client-hello-mtu-mss-overflow",
-            "Projected X25519MLKEM768 ClientHello exceeds IPv4 MSS, Ethernet MTU, or QUIC Initial limit.",
+            "Advisory: projected X25519MLKEM768 ClientHello spans more than one IPv4 TCP segment or configured MTU; verify middlebox reassembly in staging.",
         ),
         (
             "LPQC010",
             "x509-chain-iw10-budget",
-            "Projected PQC X.509 certificate chain approaches or exceeds TCP Initial Window 10.",
+            "Advisory: projected PQC server first flight (certificate chain, ServerHello, CertificateVerify) approaches or exceeds TCP Initial Window 10, costing an extra round trip.",
         ),
         (
             "LPQC011",
@@ -251,8 +251,9 @@ mod tests {
     use crate::config::LookapqcConfig;
     use crate::engines::correlate;
     use crate::model::{
-        ArtifactHint, CryptoFact, CryptoPurpose, FactStore, Language, ProxyDirective, ProxyFact,
-        ProxySystem, RuntimeConfidence, RuntimeFact, RuntimeKind, SchemaFact, SchemaSource,
+        ArtifactConfidence, ArtifactHint, ColumnStorage, CryptoFact, CryptoPurpose, FactStore,
+        Language, ProxyDirective, ProxyFact, ProxySystem, RuntimeConfidence, RuntimeFact,
+        RuntimeKind, SchemaFact, SchemaSource,
     };
     use crate::renderers::{OutputFormat, render as render_fmt};
 
@@ -297,6 +298,8 @@ mod tests {
             table_name: "Session".into(),
             column_name: "accessToken".into(),
             artifact_hint: ArtifactHint::Token,
+            confidence: ArtifactConfidence::High,
+            storage: ColumnStorage::Text,
             declared_type: "@db.VarChar(512)".into(),
             max_length: Some(512),
             span: SourceSpan::new("prisma/schema.prisma", 19, 19, 1, 30),
