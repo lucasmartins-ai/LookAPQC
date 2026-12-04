@@ -30,6 +30,11 @@ pub enum FileKind {
     JavaScript,
     Go,
     Python,
+    AppConfig,
+    Java,
+    Kotlin,
+    Scala,
+    CSharp,
 }
 
 impl FileKind {
@@ -97,7 +102,16 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
             if skip_vendor_dirs
                 && matches!(
                     name,
-                    "node_modules" | ".venv" | "__pycache__" | ".next" | ".nuxt"
+                    "node_modules"
+                        | ".venv"
+                        | "__pycache__"
+                        | ".next"
+                        | ".nuxt"
+                        | "target"
+                        | ".gradle"
+                        | "build"
+                        | "bin"
+                        | "obj"
                 )
             {
                 return false;
@@ -349,9 +363,27 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
             | "Cargo.toml"
             | "pyproject.toml"
             | "requirements.txt"
+            | "pom.xml"
+            | "build.gradle"
+            | "build.gradle.kts"
+            | "settings.gradle"
+            | "settings.gradle.kts"
+            | "build.sbt"
+            | "global.json"
+            | "packages.lock.json"
+            | ".java-version"
+            | ".sdkmanrc"
+            | ".tool-versions"
+    ) || matches!(
+        lower_name.as_str(),
+        "directory.packages.props" | "directory.build.props"
     ) || (lower_name.starts_with("requirements") && lower_name.ends_with(".txt"))
+        || (lower_name.ends_with(".csproj") && lower_name.len() > ".csproj".len())
     {
         return Some(FileKind::RuntimeManifest);
+    }
+    if is_spring_app_config(&lower_name) || is_appsettings_json(&lower_name) {
+        return Some(FileKind::AppConfig);
     }
     if lower_name.ends_with(".sql") {
         return Some(FileKind::SqlSchema);
@@ -379,8 +411,37 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
     if lower_name.ends_with(".py") {
         return Some(FileKind::Python);
     }
+    if lower_name.ends_with(".java") {
+        return Some(FileKind::Java);
+    }
+    if lower_name.ends_with(".kt") || lower_name.ends_with(".kts") {
+        return Some(FileKind::Kotlin);
+    }
+    if lower_name.ends_with(".scala") || lower_name.ends_with(".sc") {
+        return Some(FileKind::Scala);
+    }
+    if lower_name.ends_with(".cs") {
+        return Some(FileKind::CSharp);
+    }
 
     None
+}
+
+fn is_spring_app_config(lower_name: &str) -> bool {
+    let Some(rest) = lower_name.strip_prefix("application") else {
+        return false;
+    };
+    (rest.starts_with('.') || rest.starts_with('-'))
+        && (lower_name.ends_with(".properties")
+            || lower_name.ends_with(".yml")
+            || lower_name.ends_with(".yaml"))
+}
+
+fn is_appsettings_json(lower_name: &str) -> bool {
+    let Some(rest) = lower_name.strip_prefix("appsettings") else {
+        return false;
+    };
+    (rest.starts_with('.') || rest.starts_with('-')) && lower_name.ends_with(".json")
 }
 
 #[cfg(test)]
@@ -539,5 +600,118 @@ mod tests {
         let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
         let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["fixtures/node_modules/case.ts"]);
+    }
+
+    #[test]
+    fn classifies_wave1_sources_manifests_and_app_configs() {
+        let cases: &[(&str, Option<FileKind>)] = &[
+            // Sources
+            ("src/main/java/com/acme/Auth.java", Some(FileKind::Java)),
+            ("src/main/kotlin/Auth.kt", Some(FileKind::Kotlin)),
+            ("scripts/deploy.kts", Some(FileKind::Kotlin)),
+            ("src/main/scala/Auth.scala", Some(FileKind::Scala)),
+            ("scripts/check.sc", Some(FileKind::Scala)),
+            ("src/Auth/TokenService.cs", Some(FileKind::CSharp)),
+            // Manifests (including Gradle Kotlin DSL taking precedence over Kotlin source)
+            ("pom.xml", Some(FileKind::RuntimeManifest)),
+            ("services/api/pom.xml", Some(FileKind::RuntimeManifest)),
+            ("build.gradle", Some(FileKind::RuntimeManifest)),
+            ("build.gradle.kts", Some(FileKind::RuntimeManifest)),
+            ("app/build.gradle.kts", Some(FileKind::RuntimeManifest)),
+            ("settings.gradle", Some(FileKind::RuntimeManifest)),
+            ("settings.gradle.kts", Some(FileKind::RuntimeManifest)),
+            ("build.sbt", Some(FileKind::RuntimeManifest)),
+            ("src/WebApi/WebApi.csproj", Some(FileKind::RuntimeManifest)),
+            ("Directory.Packages.props", Some(FileKind::RuntimeManifest)),
+            ("Directory.Build.props", Some(FileKind::RuntimeManifest)),
+            ("global.json", Some(FileKind::RuntimeManifest)),
+            ("packages.lock.json", Some(FileKind::RuntimeManifest)),
+            (".java-version", Some(FileKind::RuntimeManifest)),
+            (".sdkmanrc", Some(FileKind::RuntimeManifest)),
+            (".tool-versions", Some(FileKind::RuntimeManifest)),
+            // App configs
+            (
+                "src/main/resources/application.properties",
+                Some(FileKind::AppConfig),
+            ),
+            (
+                "src/main/resources/application-prod.properties",
+                Some(FileKind::AppConfig),
+            ),
+            (
+                "src/main/resources/application.yml",
+                Some(FileKind::AppConfig),
+            ),
+            (
+                "src/main/resources/application-staging.yaml",
+                Some(FileKind::AppConfig),
+            ),
+            ("appsettings.json", Some(FileKind::AppConfig)),
+            ("appsettings.Production.json", Some(FileKind::AppConfig)),
+            // Negatives
+            ("deploy/applications.yaml", None),
+            ("README.md", None),
+            (".csproj", None),
+        ];
+
+        for &(path, expected) in cases {
+            assert_eq!(
+                classify_path(path),
+                expected,
+                "unexpected classification for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn skips_wave1_build_dirs_by_default_and_allows_lookapqcignore_reinclusion() {
+        let dir = tempdir().unwrap();
+        for rel in [
+            "target/generated/Foo.java",
+            ".gradle/caches/init.kts",
+            "build/classes/Bar.kt",
+            "bin/Debug/App.cs",
+            "obj/Release/Generated.cs",
+            "src/Main.java",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "class X {}\n").unwrap();
+        }
+
+        let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
+        let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["src/Main.java"]);
+
+        // Re-include every skipped wave-1 dir through `.lookapqcignore` negation.
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(
+            dir.path().join(".gitignore"),
+            "target/\n.gradle/\nbuild/\nbin/\nobj/\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".lookapqcignore"),
+            "!target/\n!target/**\n!.gradle/\n!.gradle/**\n!build/\n!build/**\n!bin/\n!bin/**\n!obj/\n!obj/**\n",
+        )
+        .unwrap();
+
+        let reincluded = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
+        let paths: Vec<&str> = reincluded
+            .files
+            .iter()
+            .map(|f| f.rel_path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            vec![
+                ".gradle/caches/init.kts",
+                "bin/Debug/App.cs",
+                "build/classes/Bar.kt",
+                "obj/Release/Generated.cs",
+                "src/Main.java",
+                "target/generated/Foo.java",
+            ]
+        );
     }
 }
