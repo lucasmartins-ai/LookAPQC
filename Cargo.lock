@@ -492,6 +492,7 @@ name = "lookapqc-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "lookapqc-codemod",
  "lookapqc-core",
  "tempfile",
 ]
