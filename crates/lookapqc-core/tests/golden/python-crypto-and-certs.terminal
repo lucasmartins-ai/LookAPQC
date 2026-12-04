@@ -1,0 +1,27 @@
+LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
+
+[1/4] Readiness Summary
+  quantum_safe=0  ready_by_default=0  blocked_by_pin=0  blocked_by_runtime=0
+  external_blocker=5  obsolete_draft=0  unknown_runtime=2  size_overflows=0  size_advisories=2  diagnostics=0
+
+[2/4] High-ROI Pins & Runtimes
+  [MEDIUM] LPQC006 app.py:10 (unknown_runtime) ssl (unverified runtime) -> X25519MLKEM768
+    action: Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX.
+  [MEDIUM] LPQC006 app.py:11 (unknown_runtime) prime256v1 -> X25519MLKEM768
+    action: Runtime version could not be confirmed; verify OpenSSL >= 3.5 or Go >= 1.24 before modifying pin.
+
+[3/4] Byte-Budget Blast Radius
+  [LOW] LPQC009 app.py:10 [tls_client_hello_mtu] 1620 B -> limit 1500 B (ratio 1.08, size_advisory) | related: app.py:11
+    action: Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging.
+  [LOW] LPQC010 certs/bundle.pem:1 [x509_chain_iw10] 21917 B -> limit 14600 B (ratio 1.50, size_advisory)
+    action: Projected ML-DSA-65 server first flight: 3-cert chain (17400 B) + ServerHello (1200 B) + CertificateVerify (3317 B) = 21917 B vs TCP IW10 (14600 B); beyond it the handshake needs an extra RTT. Trim intermediates or enable TLS certificate compression (RFC 8879).
+
+[4/4] External Blockers & Parse Diagnostics
+  [MEDIUM] LPQC007 app.py:6 (forge_later_ephemeral) RS256 -> ML-DSA-65 | related: pyproject.toml:5
+    action: Track RFC 9964 (ML-DSA-65) support in `PyJWT`; ephemeral JWT signing is Forge-Later (not HNDL).
+  [MEDIUM] LPQC008 certs/bundle.pem:1 (forge_later_long_lived) RSA-2048 -> ML-DSA-65
+    action: Coordinate PKI/CA rotation of classical key material toward ML-DSA-65.
+  [MEDIUM] LPQC008 certs/bundle.pem:19 (forge_later_long_lived) RSA-2048 -> ML-DSA-65
+    action: Coordinate PKI/CA rotation of classical key material toward ML-DSA-65.
+  [MEDIUM] LPQC008 certs/bundle.pem:38 (forge_later_long_lived) RSA-2048 -> ML-DSA-65
+    action: Coordinate PKI/CA rotation of classical key material toward ML-DSA-65.

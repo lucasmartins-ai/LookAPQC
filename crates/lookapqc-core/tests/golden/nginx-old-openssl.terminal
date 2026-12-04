@@ -1,0 +1,18 @@
+LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
+
+[1/4] Readiness Summary
+  quantum_safe=0  ready_by_default=0  blocked_by_pin=0  blocked_by_runtime=2
+  external_blocker=0  obsolete_draft=0  unknown_runtime=0  size_overflows=0  size_advisories=1  diagnostics=0
+
+[2/4] High-ROI Pins & Runtimes
+  [HIGH] LPQC004 nginx.conf:4 (blocked_by_runtime) TLSv1.3 (classical OpenSSL < 3.5) -> X25519MLKEM768 | related: Dockerfile:1
+    action: Upgrade container base image to OpenSSL 3.5+ (e.g., Debian Trixie or Alpine 3.22+) before enabling PQC curves.
+  [HIGH] LPQC004 nginx.conf:5 (blocked_by_runtime) prime256v1 -> X25519MLKEM768 | related: Dockerfile:1
+    action: Upgrade base image to OpenSSL 3.5+ before updating ssl_ecdh_curve; modifying Nginx now would fail nginx -t.
+
+[3/4] Byte-Budget Blast Radius
+  [LOW] LPQC009 nginx.conf:4 [tls_client_hello_mtu] 1620 B -> limit 1500 B (ratio 1.08, size_advisory) | related: nginx.conf:5
+    action: Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging.
+
+[4/4] External Blockers & Parse Diagnostics
+  (none)

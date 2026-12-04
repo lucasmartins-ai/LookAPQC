@@ -1,0 +1,16 @@
+LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
+
+[1/4] Readiness Summary
+  quantum_safe=0  ready_by_default=0  blocked_by_pin=1  blocked_by_runtime=0
+  external_blocker=1  obsolete_draft=0  unknown_runtime=0  size_overflows=0  size_advisories=0  diagnostics=0
+
+[2/4] High-ROI Pins & Runtimes
+  [HIGH] LPQC005 sshd_config:2 (blocked_by_pin) curve25519-sha256,ecdh-sha2-nistp256 -> mlkem768x25519-sha256 [safe_to_codemod] | related: Dockerfile:1
+    action: Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+.
+
+[3/4] Byte-Budget Blast Radius
+  (none)
+
+[4/4] External Blockers & Parse Diagnostics
+  [MEDIUM] LPQC008 sshd_config:3 (forge_later_long_lived) ssh-ed25519,rsa-sha2-512 -> ML-DSA host authentication (pending OpenSSH standard)
+    action: Track OpenSSH post-quantum host key signature standardization; session KEX remains protected separately.

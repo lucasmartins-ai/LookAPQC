@@ -1,0 +1,109 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:c755e908-7b55-5f20-9531-e20e232702f7",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lookapqc",
+          "version": "0.2.0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0001",
+      "name": "curve25519-sha256,ecdh-sha2-nistp256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "curve25519-sha256,ecdh-sha2-nistp256",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "sshd_config",
+            "line": 2
+          },
+          {
+            "location": "Dockerfile",
+            "line": 1
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC005"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_pin"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "true"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0002",
+      "name": "ssh-ed25519,rsa-sha2-512",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "ssh-ed25519,rsa-sha2-512",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "sshd_config",
+            "line": 3
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC008"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_long_lived"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    }
+  ]
+}

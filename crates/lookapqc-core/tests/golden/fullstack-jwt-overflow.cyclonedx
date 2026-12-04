@@ -1,0 +1,211 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:5d7f6677-4833-5f64-ac4d-3c014c6d9c30",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lookapqc",
+          "version": "0.2.0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0001",
+      "name": "TLS ClientHello",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "TLS ClientHello",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "deploy/nginx.conf",
+            "line": 5
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC009"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "ready_by_default"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0002",
+      "name": "Session.accessToken (@db.VarChar(512))",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "Session.accessToken (@db.VarChar(512))",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "prisma/schema.prisma",
+            "line": 9
+          },
+          {
+            "location": "src/auth.ts",
+            "line": 6
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC012"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0003",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "RS256",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/auth.ts",
+            "line": 6
+          },
+          {
+            "location": "package-lock.json",
+            "line": 5
+          },
+          {
+            "location": "package.json",
+            "line": 8
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC007"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0004",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "RS256",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/auth.ts",
+            "line": 6
+          },
+          {
+            "location": "deploy/nginx.conf",
+            "line": 2
+          },
+          {
+            "location": "prisma/schema.prisma",
+            "line": 9
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC011"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    }
+  ]
+}

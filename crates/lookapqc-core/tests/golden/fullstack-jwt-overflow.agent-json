@@ -1,0 +1,101 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 0,
+    "blocked_by_runtime": 0,
+    "external_blocker": 3,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 2,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "deploy/nginx.conf:5",
+      "related": [],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC012",
+      "severity": "critical",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "prisma/schema.prisma:9",
+      "related": [
+        "src/auth.ts:6"
+      ],
+      "current_alg": "Session.accessToken (@db.VarChar(512))",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "schema_column",
+        "projected_bytes": 4750,
+        "limit_bytes": 512,
+        "ratio": 9.28,
+        "status": "size_overflow"
+      },
+      "safe_to_codemod": false,
+      "action": "Migrate `Session.accessToken` from @db.VarChar(512) to an unbounded TEXT column before storing ML-DSA-65 payloads (~4750 chars)."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC007",
+      "severity": "medium",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "src/auth.ts:6",
+      "related": [
+        "package-lock.json:5",
+        "package.json:8"
+      ],
+      "current_alg": "RS256",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Track RFC 9964 (ML-DSA-65) support in `jsonwebtoken`; ephemeral JWT signing is Forge-Later (not HNDL)."
+    },
+    {
+      "id": "f-0004",
+      "rule": "LPQC011",
+      "severity": "critical",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "src/auth.ts:6",
+      "related": [
+        "deploy/nginx.conf:2",
+        "prisma/schema.prisma:9"
+      ],
+      "current_alg": "RS256",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "http_header",
+        "projected_bytes": 4757,
+        "limit_bytes": 4096,
+        "ratio": 1.16,
+        "status": "size_overflow"
+      },
+      "safe_to_codemod": false,
+      "action": "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above 4757 B) before adopting ML-DSA-65 JWTs."
+    }
+  ],
+  "diagnostics": []
+}

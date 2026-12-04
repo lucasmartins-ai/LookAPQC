@@ -1,0 +1,46 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 1,
+    "ready_by_default": 0,
+    "blocked_by_pin": 2,
+    "blocked_by_runtime": 0,
+    "external_blocker": 0,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 0,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC003",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "main.tf:5",
+      "related": [],
+      "current_alg": "ELBSecurityPolicy-TLS-1-2-2017-01",
+      "target_alg": "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ",
+      "safe_to_codemod": false,
+      "action": "Update managed cloud TLS policy in Terraform to a PQ-enabled TLS 1.3 policy (e.g. `ELBSecurityPolicy-TLS13-1-2-PQ-2025-07`)."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC002",
+      "severity": "critical",
+      "threat_class": "hygiene_obsolete",
+      "readiness": "blocked_by_pin",
+      "primary": "main.tf:12",
+      "related": [],
+      "current_alg": "ELBSecurityPolicy-2016-08",
+      "target_alg": "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ",
+      "safe_to_codemod": false,
+      "action": "Replace legacy TLS 1.0/1.1 cloud listener policy with a TLS 1.3 PQ-enabled policy."
+    }
+  ],
+  "diagnostics": []
+}

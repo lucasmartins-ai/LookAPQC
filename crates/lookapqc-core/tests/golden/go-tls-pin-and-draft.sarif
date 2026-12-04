@@ -1,0 +1,195 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "lookapqc",
+          "version": "0.2.0",
+          "informationUri": "https://github.com/lucasmartins-ai/LookAPQC",
+          "rules": [
+            {
+              "id": "LPQC001",
+              "name": "obsolete-draft-algorithm",
+              "shortDescription": {
+                "text": "Pre-standard NIST round-3/draft PQC algorithm identifier detected."
+              }
+            },
+            {
+              "id": "LPQC002",
+              "name": "legacy-protocol-or-weak-key",
+              "shortDescription": {
+                "text": "Deprecated TLS < 1.2 protocol, RSA < 2048-bit key, DSA key, or SHA-1 signature."
+              }
+            },
+            {
+              "id": "LPQC003",
+              "name": "tls-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "Explicit classical curve or TLS pin blocks PQC default on verified compatible runtime."
+              }
+            },
+            {
+              "id": "LPQC004",
+              "name": "tls-kex-blocked-by-runtime",
+              "shortDescription": {
+                "text": "Legacy OS/OpenSSL/Go runtime blocks hybrid PQC key exchange until upgraded."
+              }
+            },
+            {
+              "id": "LPQC005",
+              "name": "ssh-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "sshd_config pins classical KexAlgorithms overriding OpenSSH PQC default."
+              }
+            },
+            {
+              "id": "LPQC006",
+              "name": "tls-kex-unknown-runtime",
+              "shortDescription": {
+                "text": "Classical TLS config or pin found without detectable runtime baseline."
+              }
+            },
+            {
+              "id": "LPQC007",
+              "name": "ephemeral-jwt-external-blocker",
+              "shortDescription": {
+                "text": "Application JWT SDK lacks RFC 9964 ML-DSA support in current dependency version."
+              }
+            },
+            {
+              "id": "LPQC008",
+              "name": "long-lived-signature-classical",
+              "shortDescription": {
+                "text": "Classical asymmetric signing or certificate material requires PKI/CA migration."
+              }
+            },
+            {
+              "id": "LPQC009",
+              "name": "client-hello-mtu-mss-overflow",
+              "shortDescription": {
+                "text": "Advisory: projected X25519MLKEM768 ClientHello spans more than one IPv4 TCP segment or configured MTU; verify middlebox reassembly in staging."
+              }
+            },
+            {
+              "id": "LPQC010",
+              "name": "x509-chain-iw10-budget",
+              "shortDescription": {
+                "text": "Advisory: projected PQC server first flight (certificate chain, ServerHello, CertificateVerify) approaches or exceeds TCP Initial Window 10, costing an extra round trip."
+              }
+            },
+            {
+              "id": "LPQC011",
+              "name": "http-header-jwt-buffer-budget",
+              "shortDescription": {
+                "text": "Projected Bearer PQC JWT exceeds or approaches proxy/server HTTP header buffer limit."
+              }
+            },
+            {
+              "id": "LPQC012",
+              "name": "schema-column-size-overflow",
+              "shortDescription": {
+                "text": "Database or ORM column max length is smaller than projected PQC artifact size."
+              }
+            },
+            {
+              "id": "LPQC013",
+              "name": "browser-cookie-jwt-overflow",
+              "shortDescription": {
+                "text": "Projected PQC JWT Set-Cookie exceeds or approaches the 4,096 B RFC 6265 browser cookie limit."
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "LPQC001",
+          "level": "error",
+          "message": {
+            "text": "obsolete_draft (Kyber768 -> X25519MLKEM768 / ML-DSA-65): Replace pre-standard draft `Kyber768` with finalized NIST FIPS 203/204/205 identifiers."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "server.go"
+                },
+                "region": {
+                  "startLine": 9,
+                  "startColumn": 2,
+                  "endLine": 9,
+                  "endColumn": 60
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC003",
+          "level": "error",
+          "message": {
+            "text": "blocked_by_pin (CurveP256 -> X25519MLKEM768): Remove classical curve pin so runtime defaults to X25519MLKEM768."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "server.go"
+                },
+                "region": {
+                  "startLine": 12,
+                  "startColumn": 4,
+                  "endLine": 12,
+                  "endColumn": 50
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "go.mod"
+                },
+                "region": {
+                  "startLine": 3,
+                  "startColumn": 1,
+                  "endLine": 3,
+                  "endColumn": 9
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at go.mod:3"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC009",
+          "level": "note",
+          "message": {
+            "text": "ready_by_default (TLS ClientHello -> X25519MLKEM768): Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "server.go"
+                },
+                "region": {
+                  "startLine": 12,
+                  "startColumn": 4,
+                  "endLine": 12,
+                  "endColumn": 50
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

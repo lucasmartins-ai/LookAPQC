@@ -1,0 +1,144 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:b13f2e14-8328-526e-9516-2ce7199b2050",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lookapqc",
+          "version": "0.2.0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/protocol/cloud-tls-policy",
+      "name": "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "algorithmProperties": {
+          "primitive": "kem",
+          "parameterSetIdentifier": "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07",
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "main.tf",
+            "line": 19
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:readiness",
+          "value": "quantum_safe"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0001",
+      "name": "ELBSecurityPolicy-TLS-1-2-2017-01",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "ELBSecurityPolicy-TLS-1-2-2017-01",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "main.tf",
+            "line": 5
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC003"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_pin"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0002",
+      "name": "ELBSecurityPolicy-2016-08",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "other",
+          "parameterSetIdentifier": "ELBSecurityPolicy-2016-08",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "main.tf",
+            "line": 12
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC002"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_pin"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hygiene_obsolete"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,152 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:ce044e96-f2bf-592e-b8eb-3237da58ec00",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lookapqc",
+          "version": "0.2.0"
+        }
+      ]
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/protocol/nginx-tls-1.3",
+      "name": "Nginx TLS 1.3",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "X25519MLKEM768",
+          "nistQuantumSecurityLevel": 3
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "nginx.conf",
+            "line": 4
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:readiness",
+          "value": "ready_by_default"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0001",
+      "name": "TLS ClientHello",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "TLS ClientHello",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "nginx.conf",
+            "line": 4
+          },
+          {
+            "location": "nginx.conf",
+            "line": 5
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC009"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "ready_by_default"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0002",
+      "name": "prime256v1",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "prime256v1",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "nginx.conf",
+            "line": 5
+          },
+          {
+            "location": "Dockerfile",
+            "line": 2
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC003"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_pin"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "true"
+        }
+      ]
+    }
+  ]
+}

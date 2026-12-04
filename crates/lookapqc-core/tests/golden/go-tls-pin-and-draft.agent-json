@@ -1,0 +1,68 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 1,
+    "blocked_by_runtime": 0,
+    "external_blocker": 0,
+    "obsolete_draft": 1,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC001",
+      "severity": "critical",
+      "threat_class": "hygiene_obsolete",
+      "readiness": "obsolete_draft",
+      "primary": "server.go:9",
+      "related": [],
+      "current_alg": "Kyber768",
+      "target_alg": "X25519MLKEM768 / ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Replace pre-standard draft `Kyber768` with finalized NIST FIPS 203/204/205 identifiers."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC003",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "server.go:12",
+      "related": [
+        "go.mod:3"
+      ],
+      "current_alg": "CurveP256",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": true,
+      "action": "Remove classical curve pin so runtime defaults to X25519MLKEM768."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "server.go:12",
+      "related": [],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    }
+  ],
+  "diagnostics": []
+}

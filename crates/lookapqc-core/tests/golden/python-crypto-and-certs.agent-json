@@ -1,0 +1,142 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 0,
+    "blocked_by_runtime": 0,
+    "external_blocker": 5,
+    "obsolete_draft": 0,
+    "unknown_runtime": 2,
+    "size_overflows": 0,
+    "size_advisories": 2,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC007",
+      "severity": "medium",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "app.py:6",
+      "related": [
+        "pyproject.toml:5"
+      ],
+      "current_alg": "RS256",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Track RFC 9964 (ML-DSA-65) support in `PyJWT`; ephemeral JWT signing is Forge-Later (not HNDL)."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC006",
+      "severity": "medium",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "unknown_runtime",
+      "primary": "app.py:10",
+      "related": [],
+      "current_alg": "ssl (unverified runtime)",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "app.py:10",
+      "related": [
+        "app.py:11"
+      ],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0004",
+      "rule": "LPQC006",
+      "severity": "medium",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "unknown_runtime",
+      "primary": "app.py:11",
+      "related": [],
+      "current_alg": "prime256v1",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Runtime version could not be confirmed; verify OpenSSL >= 3.5 or Go >= 1.24 before modifying pin."
+    },
+    {
+      "id": "f-0005",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "certs/bundle.pem:1",
+      "related": [],
+      "current_alg": "RSA-2048",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+    },
+    {
+      "id": "f-0006",
+      "rule": "LPQC010",
+      "severity": "low",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "certs/bundle.pem:1",
+      "related": [],
+      "current_alg": "3-cert chain",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "x509_chain_iw10",
+        "projected_bytes": 21917,
+        "limit_bytes": 14600,
+        "ratio": 1.5,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected ML-DSA-65 server first flight: 3-cert chain (17400 B) + ServerHello (1200 B) + CertificateVerify (3317 B) = 21917 B vs TCP IW10 (14600 B); beyond it the handshake needs an extra RTT. Trim intermediates or enable TLS certificate compression (RFC 8879)."
+    },
+    {
+      "id": "f-0007",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "certs/bundle.pem:19",
+      "related": [],
+      "current_alg": "RSA-2048",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+    },
+    {
+      "id": "f-0008",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "certs/bundle.pem:38",
+      "related": [],
+      "current_alg": "RSA-2048",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+    }
+  ],
+  "diagnostics": []
+}

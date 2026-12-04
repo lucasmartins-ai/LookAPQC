@@ -1,0 +1,17 @@
+LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
+
+[1/4] Readiness Summary
+  quantum_safe=1  ready_by_default=0  blocked_by_pin=2  blocked_by_runtime=0
+  external_blocker=0  obsolete_draft=0  unknown_runtime=0  size_overflows=0  size_advisories=0  diagnostics=0
+
+[2/4] High-ROI Pins & Runtimes
+  [HIGH] LPQC003 main.tf:5 (blocked_by_pin) ELBSecurityPolicy-TLS-1-2-2017-01 -> ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ
+    action: Update managed cloud TLS policy in Terraform to a PQ-enabled TLS 1.3 policy (e.g. `ELBSecurityPolicy-TLS13-1-2-PQ-2025-07`).
+  [CRITICAL] LPQC002 main.tf:12 (blocked_by_pin) ELBSecurityPolicy-2016-08 -> ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ
+    action: Replace legacy TLS 1.0/1.1 cloud listener policy with a TLS 1.3 PQ-enabled policy.
+
+[3/4] Byte-Budget Blast Radius
+  (none)
+
+[4/4] External Blockers & Parse Diagnostics
+  (none)

@@ -1,0 +1,324 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "lookapqc",
+          "version": "0.2.0",
+          "informationUri": "https://github.com/lucasmartins-ai/LookAPQC",
+          "rules": [
+            {
+              "id": "LPQC001",
+              "name": "obsolete-draft-algorithm",
+              "shortDescription": {
+                "text": "Pre-standard NIST round-3/draft PQC algorithm identifier detected."
+              }
+            },
+            {
+              "id": "LPQC002",
+              "name": "legacy-protocol-or-weak-key",
+              "shortDescription": {
+                "text": "Deprecated TLS < 1.2 protocol, RSA < 2048-bit key, DSA key, or SHA-1 signature."
+              }
+            },
+            {
+              "id": "LPQC003",
+              "name": "tls-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "Explicit classical curve or TLS pin blocks PQC default on verified compatible runtime."
+              }
+            },
+            {
+              "id": "LPQC004",
+              "name": "tls-kex-blocked-by-runtime",
+              "shortDescription": {
+                "text": "Legacy OS/OpenSSL/Go runtime blocks hybrid PQC key exchange until upgraded."
+              }
+            },
+            {
+              "id": "LPQC005",
+              "name": "ssh-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "sshd_config pins classical KexAlgorithms overriding OpenSSH PQC default."
+              }
+            },
+            {
+              "id": "LPQC006",
+              "name": "tls-kex-unknown-runtime",
+              "shortDescription": {
+                "text": "Classical TLS config or pin found without detectable runtime baseline."
+              }
+            },
+            {
+              "id": "LPQC007",
+              "name": "ephemeral-jwt-external-blocker",
+              "shortDescription": {
+                "text": "Application JWT SDK lacks RFC 9964 ML-DSA support in current dependency version."
+              }
+            },
+            {
+              "id": "LPQC008",
+              "name": "long-lived-signature-classical",
+              "shortDescription": {
+                "text": "Classical asymmetric signing or certificate material requires PKI/CA migration."
+              }
+            },
+            {
+              "id": "LPQC009",
+              "name": "client-hello-mtu-mss-overflow",
+              "shortDescription": {
+                "text": "Advisory: projected X25519MLKEM768 ClientHello spans more than one IPv4 TCP segment or configured MTU; verify middlebox reassembly in staging."
+              }
+            },
+            {
+              "id": "LPQC010",
+              "name": "x509-chain-iw10-budget",
+              "shortDescription": {
+                "text": "Advisory: projected PQC server first flight (certificate chain, ServerHello, CertificateVerify) approaches or exceeds TCP Initial Window 10, costing an extra round trip."
+              }
+            },
+            {
+              "id": "LPQC011",
+              "name": "http-header-jwt-buffer-budget",
+              "shortDescription": {
+                "text": "Projected Bearer PQC JWT exceeds or approaches proxy/server HTTP header buffer limit."
+              }
+            },
+            {
+              "id": "LPQC012",
+              "name": "schema-column-size-overflow",
+              "shortDescription": {
+                "text": "Database or ORM column max length is smaller than projected PQC artifact size."
+              }
+            },
+            {
+              "id": "LPQC013",
+              "name": "browser-cookie-jwt-overflow",
+              "shortDescription": {
+                "text": "Projected PQC JWT Set-Cookie exceeds or approaches the 4,096 B RFC 6265 browser cookie limit."
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "LPQC007",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RS256 -> ML-DSA-65): Track RFC 9964 (ML-DSA-65) support in `PyJWT`; ephemeral JWT signing is Forge-Later (not HNDL)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app.py"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 12,
+                  "endLine": 6,
+                  "endColumn": 55
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "pyproject.toml"
+                },
+                "region": {
+                  "startLine": 5,
+                  "startColumn": 1,
+                  "endLine": 5,
+                  "endColumn": 1
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at pyproject.toml:5"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC006",
+          "level": "warning",
+          "message": {
+            "text": "unknown_runtime (ssl (unverified runtime) -> X25519MLKEM768): Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app.py"
+                },
+                "region": {
+                  "startLine": 10,
+                  "startColumn": 11,
+                  "endLine": 10,
+                  "endColumn": 39
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC009",
+          "level": "note",
+          "message": {
+            "text": "ready_by_default (TLS ClientHello -> X25519MLKEM768): Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app.py"
+                },
+                "region": {
+                  "startLine": 10,
+                  "startColumn": 11,
+                  "endLine": 10,
+                  "endColumn": 39
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app.py"
+                },
+                "region": {
+                  "startLine": 11,
+                  "startColumn": 5,
+                  "endLine": 11,
+                  "endColumn": 37
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at app.py:11"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC006",
+          "level": "warning",
+          "message": {
+            "text": "unknown_runtime (prime256v1 -> X25519MLKEM768): Runtime version could not be confirmed; verify OpenSSL >= 3.5 or Go >= 1.24 before modifying pin."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app.py"
+                },
+                "region": {
+                  "startLine": 11,
+                  "startColumn": 5,
+                  "endLine": 11,
+                  "endColumn": 37
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC008",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RSA-2048 -> ML-DSA-65): Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "certs/bundle.pem"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC010",
+          "level": "note",
+          "message": {
+            "text": "external_blocker (3-cert chain -> ML-DSA-65): Projected ML-DSA-65 server first flight: 3-cert chain (17400 B) + ServerHello (1200 B) + CertificateVerify (3317 B) = 21917 B vs TCP IW10 (14600 B); beyond it the handshake needs an extra RTT. Trim intermediates or enable TLS certificate compression (RFC 8879)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "certs/bundle.pem"
+                },
+                "region": {
+                  "startLine": 1,
+                  "startColumn": 1,
+                  "endLine": 1,
+                  "endColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC008",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RSA-2048 -> ML-DSA-65): Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "certs/bundle.pem"
+                },
+                "region": {
+                  "startLine": 19,
+                  "startColumn": 1,
+                  "endLine": 19,
+                  "endColumn": 1
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC008",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RSA-2048 -> ML-DSA-65): Coordinate PKI/CA rotation of classical key material toward ML-DSA-65."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "certs/bundle.pem"
+                },
+                "region": {
+                  "startLine": 38,
+                  "startColumn": 1,
+                  "endLine": 38,
+                  "endColumn": 1
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

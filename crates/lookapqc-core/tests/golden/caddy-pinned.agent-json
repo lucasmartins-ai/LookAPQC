@@ -1,0 +1,57 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 1,
+    "blocked_by_runtime": 0,
+    "external_blocker": 0,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "Caddyfile:3",
+      "related": [
+        "Caddyfile:4"
+      ],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC003",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "Caddyfile:4",
+      "related": [
+        "Dockerfile:1"
+      ],
+      "current_alg": "x25519 secp256r1",
+      "target_alg": "x25519mlkem768",
+      "safe_to_codemod": false,
+      "action": "Remove classical `curves` pin or include `x25519mlkem768` in Caddyfile `tls` block."
+    }
+  ],
+  "diagnostics": []
+}

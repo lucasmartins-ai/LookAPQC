@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 1,
+    "blocked_by_runtime": 0,
+    "external_blocker": 1,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 0,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC005",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "sshd_config:2",
+      "related": [
+        "Dockerfile:1"
+      ],
+      "current_alg": "curve25519-sha256,ecdh-sha2-nistp256",
+      "target_alg": "mlkem768x25519-sha256",
+      "safe_to_codemod": true,
+      "action": "Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "sshd_config:3",
+      "related": [],
+      "current_alg": "ssh-ed25519,rsa-sha2-512",
+      "target_alg": "ML-DSA host authentication (pending OpenSSH standard)",
+      "safe_to_codemod": false,
+      "action": "Track OpenSSH post-quantum host key signature standardization; session KEX remains protected separately."
+    }
+  ],
+  "diagnostics": []
+}

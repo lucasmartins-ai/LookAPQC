@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 0,
+    "blocked_by_runtime": 2,
+    "external_blocker": 0,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC004",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_runtime",
+      "primary": "nginx.conf:4",
+      "related": [
+        "Dockerfile:1"
+      ],
+      "current_alg": "TLSv1.3 (classical OpenSSL < 3.5)",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Upgrade container base image to OpenSSL 3.5+ (e.g., Debian Trixie or Alpine 3.22+) before enabling PQC curves."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "nginx.conf:4",
+      "related": [
+        "nginx.conf:5"
+      ],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC004",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_runtime",
+      "primary": "nginx.conf:5",
+      "related": [
+        "Dockerfile:1"
+      ],
+      "current_alg": "prime256v1",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Upgrade base image to OpenSSL 3.5+ before updating ssl_ecdh_curve; modifying Nginx now would fail nginx -t."
+    }
+  ],
+  "diagnostics": []
+}
