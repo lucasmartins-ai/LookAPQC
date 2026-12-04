@@ -43,6 +43,7 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
 
         if let Some(label) = extract_begin_label(trimmed) {
             if label.contains("PRIVATE KEY") {
+                in_cert = false;
                 in_private_key = true;
                 let alg = classify_private_key_header(label);
                 store.certs.push(CertFact {
@@ -77,6 +78,14 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     }
 
     if cert_only_pem.is_empty() {
+        if store.certs.is_empty() && !text.trim().is_empty() {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "pem".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: "no valid PEM certificate or private key header found".to_string(),
+            });
+        }
         return;
     }
 
@@ -385,5 +394,19 @@ mod tests {
         assert_eq!(store.certs[0].kind, CertKind::SshPublicKey);
         assert_eq!(store.certs[0].public_key_alg, "Ed25519");
         assert_eq!(store.certs[0].key_bits, Some(256));
+    }
+
+    #[test]
+    fn corrupt_pem_text_emits_parse_error_diagnostic() {
+        let mut store = FactStore::default();
+        extract(
+            "certs/broken.pem",
+            b"not a pem block at all",
+            FileKind::PemOrCert,
+            &mut store,
+        );
+        assert!(store.certs.is_empty());
+        assert_eq!(store.diagnostics.len(), 1);
+        assert_eq!(store.diagnostics[0].kind, DiagnosticKind::ParseError);
     }
 }

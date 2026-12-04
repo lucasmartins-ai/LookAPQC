@@ -1,0 +1,839 @@
+use crate::model::{
+    AssetRecord, CertFact, CertKind, CryptoFact, CryptoPurpose, FactStore, Finding, ProxyDirective,
+    ProxyFact, ProxySystem, ReadinessStatus, RuntimeConfidence, RuntimeFact, RuntimeKind, Severity,
+    SourceSpan, TargetDsa, ThreatClass,
+};
+
+#[derive(Debug, Default)]
+pub struct RuntimePinOutput {
+    pub findings: Vec<Finding>,
+    pub assets: Vec<AssetRecord>,
+}
+
+#[derive(Debug, Clone)]
+enum RuntimeStatus {
+    Compatible(SourceSpan),
+    Legacy(SourceSpan),
+    Unknown,
+}
+
+pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
+    let mut out = RuntimePinOutput::default();
+    let openssl_status = resolve_openssl_status(&store.runtimes);
+    let go_status = resolve_go_status(&store.runtimes);
+    let openssh_status = resolve_openssh_status(&store.runtimes, &openssl_status);
+
+    for proxy in &store.proxies {
+        match proxy.system {
+            ProxySystem::Nginx => {
+                evaluate_nginx_proxy(proxy, &openssl_status, &mut out);
+            }
+            ProxySystem::OpenSsh => {
+                evaluate_openssh_proxy(proxy, &openssh_status, &mut out);
+            }
+        }
+    }
+
+    for crypto in &store.cryptos {
+        evaluate_crypto_fact(
+            crypto,
+            store,
+            &openssl_status,
+            &go_status,
+            target_dsa,
+            &mut out,
+        );
+    }
+
+    for cert in &store.certs {
+        evaluate_cert_fact(cert, target_dsa, &mut out);
+    }
+
+    out
+}
+
+fn resolve_openssl_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
+    // Prefer explicit OpenSSL version hints first.
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::OpenSslHint
+            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+        {
+            if (maj, min) >= (3, 5) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+
+    // Prefer final stage in multi-stage Dockerfiles.
+    let os_images: Vec<&RuntimeFact> = runtimes
+        .iter()
+        .filter(|r| r.kind == RuntimeKind::OsBaseImage)
+        .collect();
+
+    let ordered = os_images
+        .iter()
+        .filter(|r| r.is_final_stage)
+        .chain(os_images.iter().filter(|r| !r.is_final_stage));
+
+    for rt in ordered {
+        let lower = rt.name.to_ascii_lowercase();
+        if is_modern_openssl_base_image(&lower) {
+            return RuntimeStatus::Compatible(rt.span.clone());
+        }
+        if is_legacy_openssl_base_image(&lower) {
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+
+    RuntimeStatus::Unknown
+}
+
+fn is_modern_openssl_base_image(image: &str) -> bool {
+    image.contains("trixie")
+        || image.contains("debian:13")
+        || image.contains("debian:sid")
+        || image.contains("ubuntu:25.")
+        || image.contains("ubuntu:26.")
+        || image.contains("alpine:3.22")
+        || image.contains("alpine:3.23")
+        || image.contains("alpine:3.24")
+        || image.contains("alpine3.22")
+        || image.contains("alpine3.23")
+        || image.contains("alpine3.24")
+}
+
+fn is_legacy_openssl_base_image(image: &str) -> bool {
+    image.contains("bookworm")
+        || image.contains("bullseye")
+        || image.contains("buster")
+        || image.contains("debian:12")
+        || image.contains("debian:11")
+        || image.contains("debian:10")
+        || image.contains("ubuntu:20.04")
+        || image.contains("ubuntu:22.04")
+        || image.contains("ubuntu:24.04")
+        || image.contains("alpine:3.18")
+        || image.contains("alpine:3.19")
+        || image.contains("alpine:3.20")
+        || image.contains("alpine:3.21")
+        || image.contains("alpine3.18")
+        || image.contains("alpine3.19")
+        || image.contains("alpine3.20")
+        || image.contains("alpine3.21")
+}
+
+fn resolve_go_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::GoToolchain
+            && rt.confidence == RuntimeConfidence::Exact
+            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+        {
+            if (maj, min) >= (1, 24) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+    RuntimeStatus::Unknown
+}
+
+fn resolve_openssh_status(
+    runtimes: &[RuntimeFact],
+    openssl_status: &RuntimeStatus,
+) -> RuntimeStatus {
+    for rt in runtimes {
+        if rt.kind == RuntimeKind::OpenSshRuntime
+            && let Some((maj, min)) = parse_major_minor(&rt.version_raw)
+        {
+            if (maj, min) >= (9, 9) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+    openssl_status.clone()
+}
+
+fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['v', '=', '>', '<', '~', '^']);
+    let mut parts = cleaned.split('.');
+    let maj_str: String = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let min_str: String = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let maj = maj_str.parse::<u32>().ok()?;
+    let min = min_str.parse::<u32>().ok()?;
+    Some((maj, min))
+}
+
+fn evaluate_nginx_proxy(
+    proxy: &ProxyFact,
+    openssl_status: &RuntimeStatus,
+    out: &mut RuntimePinOutput,
+) {
+    match proxy.directive {
+        ProxyDirective::SslProtocols => {
+            let has_legacy_proto = proxy.values.iter().any(|v| {
+                matches!(
+                    v.as_str(),
+                    "SSLv2" | "SSLv3" | "TLSv1" | "TLSv1.0" | "TLSv1.1"
+                )
+            });
+            if has_legacy_proto {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC002".to_string(),
+                    severity: Severity::Critical,
+                    threat_class: ThreatClass::HygieneObsolete,
+                    readiness: ReadinessStatus::BlockedByPin,
+                    primary: proxy.span.clone(),
+                    related: vec![],
+                    current_alg: proxy.values.join(" "),
+                    target_alg: "TLSv1.3".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: "Remove deprecated SSL/TLS < 1.2 protocols from Nginx ssl_protocols."
+                        .to_string(),
+                });
+            }
+
+            let allows_tls13 = proxy.values.iter().any(|v| v == "TLSv1.3");
+            if !allows_tls13 {
+                emit_tls_pin_or_runtime(
+                    proxy.span.clone(),
+                    proxy.values.join(" "),
+                    "TLSv1.3 (X25519MLKEM768)",
+                    "Enable TLSv1.3 so OpenSSL 3.5+ can negotiate X25519MLKEM768.",
+                    "Upgrade base image to OpenSSL 3.5+ and enable TLSv1.3 in Nginx.",
+                    openssl_status,
+                    out,
+                );
+            } else {
+                match openssl_status {
+                    RuntimeStatus::Compatible(rt_span) => {
+                        let _ = rt_span;
+                        out.assets.push(make_asset(
+                            "nginx-tls-1.3",
+                            "Nginx TLS 1.3",
+                            "protocol",
+                            Some("key-exchange"),
+                            Some("X25519MLKEM768"),
+                            None,
+                            Some(3),
+                            None,
+                            ReadinessStatus::ReadyByDefault,
+                            ThreatClass::HndlConfidentiality,
+                            false,
+                            proxy.span.clone(),
+                        ));
+                    }
+                    RuntimeStatus::Legacy(rt_span) => {
+                        out.findings.push(Finding {
+                            id: String::new(),
+                            rule: "LPQC004".to_string(),
+                            severity: Severity::High,
+                            threat_class: ThreatClass::HndlConfidentiality,
+                            readiness: ReadinessStatus::BlockedByRuntime,
+                            primary: proxy.span.clone(),
+                            related: vec![rt_span.clone()],
+                            current_alg: "TLSv1.3 (classical OpenSSL < 3.5)".to_string(),
+                            target_alg: "X25519MLKEM768".to_string(),
+                            size_budget: None,
+                            safe_to_codemod: false,
+                            mosca_urgent: false,
+                            action: "Upgrade container base image to OpenSSL 3.5+ (e.g., Debian Trixie or Alpine 3.22+) before enabling PQC curves."
+                                .to_string(),
+                        });
+                    }
+                    RuntimeStatus::Unknown => {}
+                }
+            }
+        }
+        ProxyDirective::SslEcdhCurve => {
+            let joined = proxy.values.join(":");
+            if joined.to_ascii_uppercase().contains("MLKEM") {
+                out.assets.push(make_asset(
+                    "nginx-ssl-ecdh-curve",
+                    &joined,
+                    "algorithm",
+                    Some("kem"),
+                    Some(&joined),
+                    None,
+                    Some(3),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    proxy.span.clone(),
+                ));
+                return;
+            }
+
+            emit_tls_pin_or_runtime(
+                proxy.span.clone(),
+                joined,
+                "X25519MLKEM768",
+                "Remove or update classical ssl_ecdh_curve pin so OpenSSL 3.5+ defaults to X25519MLKEM768.",
+                "Upgrade base image to OpenSSL 3.5+ before updating ssl_ecdh_curve; modifying Nginx now would fail nginx -t.",
+                openssl_status,
+                out,
+            );
+        }
+        _ => {}
+    }
+}
+
+fn evaluate_openssh_proxy(
+    proxy: &ProxyFact,
+    openssh_status: &RuntimeStatus,
+    out: &mut RuntimePinOutput,
+) {
+    match proxy.directive {
+        ProxyDirective::KexAlgorithms => {
+            let joined = proxy.values.join(",");
+            let disables_mlkem = proxy
+                .values
+                .iter()
+                .any(|v| v.starts_with('-') && v.to_ascii_lowercase().contains("mlkem"));
+            let has_pqc_kex = !disables_mlkem
+                && proxy.values.iter().any(|v| {
+                    let lower = v.to_ascii_lowercase();
+                    lower.contains("mlkem768x25519") || lower.contains("sntrup761x25519")
+                });
+            let additive_only = !disables_mlkem && proxy.values.iter().all(|v| v.starts_with('+'));
+
+            if has_pqc_kex {
+                out.assets.push(make_asset(
+                    "openssh-kex-pqc",
+                    "mlkem768x25519-sha256",
+                    "algorithm",
+                    Some("kem"),
+                    Some("mlkem768x25519-sha256"),
+                    None,
+                    Some(3),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    proxy.span.clone(),
+                ));
+                return;
+            }
+            if additive_only {
+                out.assets.push(make_asset(
+                    "openssh-kex-additive",
+                    &joined,
+                    "protocol",
+                    Some("kem"),
+                    None,
+                    None,
+                    None,
+                    None,
+                    ReadinessStatus::ReadyByDefault,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    proxy.span.clone(),
+                ));
+                return;
+            }
+
+            let (related, safe_to_codemod, readiness, rule, action) = match openssh_status {
+                RuntimeStatus::Compatible(rt_span) => (
+                    vec![rt_span.clone()],
+                    true,
+                    ReadinessStatus::BlockedByPin,
+                    "LPQC005",
+                    "Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH 9.9+.",
+                ),
+                RuntimeStatus::Legacy(rt_span) => (
+                    vec![rt_span.clone()],
+                    false,
+                    ReadinessStatus::BlockedByRuntime,
+                    "LPQC004",
+                    "Upgrade OpenSSH to 9.9+ before removing or updating KexAlgorithms.",
+                ),
+                RuntimeStatus::Unknown => (
+                    vec![],
+                    false,
+                    ReadinessStatus::BlockedByPin,
+                    "LPQC005",
+                    "Verify OpenSSH >= 9.9 runtime and remove classical KexAlgorithms pin.",
+                ),
+            };
+
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: rule.to_string(),
+                severity: Severity::High,
+                threat_class: ThreatClass::HndlConfidentiality,
+                readiness,
+                primary: proxy.span.clone(),
+                related,
+                current_alg: joined,
+                target_alg: "mlkem768x25519-sha256".to_string(),
+                size_budget: None,
+                safe_to_codemod,
+                mosca_urgent: false,
+                action: action.to_string(),
+            });
+        }
+        ProxyDirective::HostKeyAlgorithms => {
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC008".to_string(),
+                severity: Severity::Medium,
+                threat_class: ThreatClass::ForgeLaterLongLived,
+                readiness: ReadinessStatus::ExternalBlocker,
+                primary: proxy.span.clone(),
+                related: vec![],
+                current_alg: proxy.values.join(","),
+                target_alg: "ML-DSA host authentication (pending OpenSSH standard)".to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: "Track OpenSSH post-quantum host key signature standardization; session KEX remains protected separately."
+                    .to_string(),
+            });
+        }
+        _ => {}
+    }
+}
+
+fn evaluate_crypto_fact(
+    crypto: &CryptoFact,
+    store: &FactStore,
+    openssl_status: &RuntimeStatus,
+    go_status: &RuntimeStatus,
+    target_dsa: TargetDsa,
+    out: &mut RuntimePinOutput,
+) {
+    if crypto.is_obsolete_draft {
+        out.findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC001".to_string(),
+            severity: Severity::Critical,
+            threat_class: ThreatClass::HygieneObsolete,
+            readiness: ReadinessStatus::ObsoleteDraft,
+            primary: crypto.span.clone(),
+            related: vec![],
+            current_alg: crypto.algorithm.clone(),
+            target_alg: "X25519MLKEM768 / ML-DSA-65".to_string(),
+            size_budget: None,
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: format!(
+                "Replace pre-standard draft `{}` with finalized NIST FIPS 203/204/205 identifiers.",
+                crypto.algorithm
+            ),
+        });
+        return;
+    }
+
+    match crypto.purpose {
+        CryptoPurpose::ProtocolConfig => {
+            let lower = crypto.algorithm.to_ascii_lowercase();
+            if lower.contains("10")
+                || lower.contains("11")
+                || lower.contains("tlsv1.0")
+                || lower.contains("tlsv1.1")
+                || lower.ends_with("tlsv1")
+                || lower.contains("tlsv1_1")
+            {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC002".to_string(),
+                    severity: Severity::Critical,
+                    threat_class: ThreatClass::HygieneObsolete,
+                    readiness: ReadinessStatus::BlockedByPin,
+                    primary: crypto.span.clone(),
+                    related: vec![],
+                    current_alg: crypto.algorithm.clone(),
+                    target_alg: "TLS 1.3".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: "Upgrade deprecated TLS < 1.2 protocol bound to TLS 1.3.".to_string(),
+                });
+            } else if (lower.contains("12")
+                || lower.contains("tlsv1.2")
+                || lower.contains("tlsv1_2"))
+                && (crypto.api_symbol.contains("Max") || crypto.api_symbol.contains("max"))
+            {
+                let rt_status = if crypto.library == "crypto/tls" {
+                    go_status
+                } else {
+                    openssl_status
+                };
+                emit_tls_pin_or_runtime(
+                    crypto.span.clone(),
+                    crypto.algorithm.clone(),
+                    "TLS 1.3 (X25519MLKEM768)",
+                    "Raise maximum TLS version to TLS 1.3 so hybrid PQC key exchange can negotiate.",
+                    "Upgrade runtime toolchain and raise maximum TLS version to TLS 1.3.",
+                    rt_status,
+                    out,
+                );
+            }
+        }
+        CryptoPurpose::KeyExchange => {
+            let upper = crypto.algorithm.to_ascii_uppercase();
+            if upper.contains("MLKEM") || upper.contains("ML-KEM") {
+                out.assets.push(make_asset(
+                    &format!("crypto-kex-{}", crypto.span.start_line),
+                    &crypto.algorithm,
+                    "algorithm",
+                    Some("kem"),
+                    Some(&crypto.algorithm),
+                    None,
+                    Some(3),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    crypto.span.clone(),
+                ));
+                return;
+            }
+
+            let rt_status = if crypto.library == "crypto/tls" {
+                go_status
+            } else {
+                openssl_status
+            };
+
+            if !crypto.is_explicit_pin {
+                match rt_status {
+                    RuntimeStatus::Compatible(_) => {
+                        out.assets.push(make_asset(
+                            &format!("crypto-default-kex-{}", crypto.span.start_line),
+                            &format!("{} default", crypto.library),
+                            "protocol",
+                            Some("kem"),
+                            Some("X25519MLKEM768"),
+                            None,
+                            Some(3),
+                            None,
+                            ReadinessStatus::ReadyByDefault,
+                            ThreatClass::HndlConfidentiality,
+                            false,
+                            crypto.span.clone(),
+                        ));
+                    }
+                    RuntimeStatus::Legacy(rt_span) => {
+                        out.findings.push(Finding {
+                            id: String::new(),
+                            rule: "LPQC004".to_string(),
+                            severity: Severity::High,
+                            threat_class: ThreatClass::HndlConfidentiality,
+                            readiness: ReadinessStatus::BlockedByRuntime,
+                            primary: crypto.span.clone(),
+                            related: vec![rt_span.clone()],
+                            current_alg: format!("{} (legacy runtime)", crypto.library),
+                            target_alg: "X25519MLKEM768".to_string(),
+                            size_budget: None,
+                            safe_to_codemod: false,
+                            mosca_urgent: false,
+                            action: "Upgrade Go (>= 1.24) or OpenSSL (>= 3.5) base runtime to enable default X25519MLKEM768."
+                                .to_string(),
+                        });
+                    }
+                    RuntimeStatus::Unknown => {
+                        out.findings.push(Finding {
+                            id: String::new(),
+                            rule: "LPQC006".to_string(),
+                            severity: Severity::Medium,
+                            threat_class: ThreatClass::HndlConfidentiality,
+                            readiness: ReadinessStatus::UnknownRuntime,
+                            primary: crypto.span.clone(),
+                            related: vec![],
+                            current_alg: format!("{} (unverified runtime)", crypto.library),
+                            target_alg: "X25519MLKEM768".to_string(),
+                            size_budget: None,
+                            safe_to_codemod: false,
+                            mosca_urgent: false,
+                            action: "Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX."
+                                .to_string(),
+                        });
+                    }
+                }
+                return;
+            }
+
+            emit_tls_pin_or_runtime(
+                crypto.span.clone(),
+                crypto.algorithm.clone(),
+                "X25519MLKEM768",
+                "Remove classical curve pin so runtime defaults to X25519MLKEM768.",
+                "Upgrade runtime (Go >= 1.24 / OpenSSL >= 3.5) before removing classical curve pin.",
+                rt_status,
+                out,
+            );
+        }
+        CryptoPurpose::SignatureEphemeralToken => {
+            if crypto.algorithm.to_ascii_uppercase().starts_with("ML-DSA") {
+                out.assets.push(make_asset(
+                    &format!("jwt-pqc-{}", crypto.span.start_line),
+                    &crypto.algorithm,
+                    "algorithm",
+                    Some("signature"),
+                    Some(&crypto.algorithm),
+                    None,
+                    Some(target_dsa.nist_quantum_level()),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::ForgeLaterEphemeral,
+                    false,
+                    crypto.span.clone(),
+                ));
+                return;
+            }
+
+            let dep_spans: Vec<SourceSpan> = store
+                .runtimes
+                .iter()
+                .filter(|r| {
+                    r.kind == RuntimeKind::PackageDependency
+                        && r.name.eq_ignore_ascii_case(&crypto.library)
+                })
+                .map(|r| r.span.clone())
+                .collect();
+
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC007".to_string(),
+                severity: Severity::Medium,
+                threat_class: ThreatClass::ForgeLaterEphemeral,
+                readiness: ReadinessStatus::ExternalBlocker,
+                primary: crypto.span.clone(),
+                related: dep_spans,
+                current_alg: crypto.algorithm.clone(),
+                target_alg: target_dsa.as_str().to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: format!(
+                    "Track RFC 9964 ({}) support in `{}`; ephemeral JWT signing is Forge-Later (not HNDL).",
+                    target_dsa.as_str(),
+                    crypto.library
+                ),
+            });
+        }
+        CryptoPurpose::SignatureLongLived | CryptoPurpose::DataEncryption => {
+            let threat = if crypto.purpose == CryptoPurpose::DataEncryption {
+                ThreatClass::HndlConfidentiality
+            } else {
+                ThreatClass::ForgeLaterLongLived
+            };
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC008".to_string(),
+                severity: Severity::Medium,
+                threat_class: threat,
+                readiness: ReadinessStatus::ExternalBlocker,
+                primary: crypto.span.clone(),
+                related: vec![],
+                current_alg: crypto.algorithm.clone(),
+                target_alg: target_dsa.as_str().to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: format!(
+                    "Plan migration of classical `{}` usage in `{}` to {}.",
+                    crypto.algorithm,
+                    crypto.library,
+                    target_dsa.as_str()
+                ),
+            });
+        }
+    }
+}
+
+fn evaluate_cert_fact(cert: &CertFact, target_dsa: TargetDsa, out: &mut RuntimePinOutput) {
+    let upper_alg = cert.public_key_alg.to_ascii_uppercase();
+    if upper_alg.starts_with("ML-DSA") || upper_alg.starts_with("SLH-DSA") {
+        out.assets.push(make_asset(
+            &format!("cert-pqc-{}", cert.span.start_line),
+            &cert.public_key_alg,
+            "certificate",
+            Some("signature"),
+            Some(&cert.public_key_alg),
+            None,
+            Some(target_dsa.nist_quantum_level()),
+            cert.key_bits,
+            ReadinessStatus::QuantumSafe,
+            ThreatClass::ForgeLaterLongLived,
+            false,
+            cert.span.clone(),
+        ));
+        return;
+    }
+
+    let weak_rsa = upper_alg == "RSA" && cert.key_bits.is_some_and(|b| b < 2048);
+    let weak_dsa = upper_alg == "DSA";
+    let weak_sha1 = cert
+        .signature_alg
+        .as_deref()
+        .is_some_and(|s| s.to_ascii_lowercase().contains("sha1"));
+
+    if weak_rsa || weak_dsa || weak_sha1 {
+        out.findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC002".to_string(),
+            severity: Severity::Critical,
+            threat_class: ThreatClass::HygieneObsolete,
+            readiness: ReadinessStatus::BlockedByPin,
+            primary: cert.span.clone(),
+            related: vec![],
+            current_alg: format!(
+                "{}{}",
+                cert.public_key_alg,
+                cert.key_bits.map(|b| format!("-{b}")).unwrap_or_default()
+            ),
+            target_alg: target_dsa.as_str().to_string(),
+            size_budget: None,
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: "Replace weak RSA < 2048, DSA, or SHA-1 signed certificate immediately."
+                .to_string(),
+        });
+        return;
+    }
+
+    let current = match (cert.kind, cert.key_bits) {
+        (CertKind::PrivateKeyHeader, _) => format!("{} private key", cert.public_key_alg),
+        (_, Some(b)) => format!("{}-{b}", cert.public_key_alg),
+        (_, None) => cert.public_key_alg.clone(),
+    };
+
+    out.findings.push(Finding {
+        id: String::new(),
+        rule: "LPQC008".to_string(),
+        severity: Severity::Medium,
+        threat_class: ThreatClass::ForgeLaterLongLived,
+        readiness: ReadinessStatus::ExternalBlocker,
+        primary: cert.span.clone(),
+        related: vec![],
+        current_alg: current,
+        target_alg: target_dsa.as_str().to_string(),
+        size_budget: None,
+        safe_to_codemod: false,
+        mosca_urgent: false,
+        action: format!(
+            "Coordinate PKI/CA rotation of classical key material toward {}.",
+            target_dsa.as_str()
+        ),
+    });
+}
+
+fn emit_tls_pin_or_runtime(
+    primary: SourceSpan,
+    current_alg: String,
+    target_alg: &str,
+    pin_action: &str,
+    runtime_action: &str,
+    rt_status: &RuntimeStatus,
+    out: &mut RuntimePinOutput,
+) {
+    match rt_status {
+        RuntimeStatus::Compatible(rt_span) => {
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC003".to_string(),
+                severity: Severity::High,
+                threat_class: ThreatClass::HndlConfidentiality,
+                readiness: ReadinessStatus::BlockedByPin,
+                primary,
+                related: vec![rt_span.clone()],
+                current_alg,
+                target_alg: target_alg.to_string(),
+                size_budget: None,
+                safe_to_codemod: true,
+                mosca_urgent: false,
+                action: pin_action.to_string(),
+            });
+        }
+        RuntimeStatus::Legacy(rt_span) => {
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC004".to_string(),
+                severity: Severity::High,
+                threat_class: ThreatClass::HndlConfidentiality,
+                readiness: ReadinessStatus::BlockedByRuntime,
+                primary,
+                related: vec![rt_span.clone()],
+                current_alg,
+                target_alg: target_alg.to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: runtime_action.to_string(),
+            });
+        }
+        RuntimeStatus::Unknown => {
+            out.findings.push(Finding {
+                id: String::new(),
+                rule: "LPQC006".to_string(),
+                severity: Severity::Medium,
+                threat_class: ThreatClass::HndlConfidentiality,
+                readiness: ReadinessStatus::UnknownRuntime,
+                primary,
+                related: vec![],
+                current_alg,
+                target_alg: target_alg.to_string(),
+                size_budget: None,
+                safe_to_codemod: false,
+                mosca_urgent: false,
+                action: "Runtime version could not be confirmed; verify OpenSSL >= 3.5 or Go >= 1.24 before modifying pin."
+                    .to_string(),
+            });
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_asset(
+    bom_ref: &str,
+    name: &str,
+    asset_type: &str,
+    primitive: Option<&str>,
+    parameter_set: Option<&str>,
+    oid: Option<&str>,
+    nist_quantum_level: Option<u8>,
+    key_bits: Option<u32>,
+    readiness: ReadinessStatus,
+    threat_class: ThreatClass,
+    safe_to_codemod: bool,
+    span: SourceSpan,
+) -> AssetRecord {
+    AssetRecord {
+        bom_ref: format!("crypto/{asset_type}/{bom_ref}"),
+        name: name.to_string(),
+        asset_type: asset_type.to_string(),
+        primitive: primitive.map(str::to_string),
+        parameter_set: parameter_set.map(str::to_string),
+        oid: oid.map(str::to_string),
+        nist_quantum_level,
+        key_bits,
+        readiness,
+        threat_class,
+        safe_to_codemod,
+        policy_status: if readiness == ReadinessStatus::QuantumSafe
+            || readiness == ReadinessStatus::ReadyByDefault
+        {
+            "compliant".to_string()
+        } else {
+            "action_required".to_string()
+        },
+        span,
+    }
+}

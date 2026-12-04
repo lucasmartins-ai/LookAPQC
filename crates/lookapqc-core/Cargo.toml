@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+repository.workspace = true
 description = "Deterministic local-first Pre-flight & Blast-Radius Guardrail engine for PQC readiness"
 
 [dependencies]
