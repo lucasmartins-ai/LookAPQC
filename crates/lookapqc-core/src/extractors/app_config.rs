@@ -1,8 +1,10 @@
+use crate::extractors::manifests::dotnet::strip_jsonc;
 use crate::model::{
     DiagnosticKind, FactStore, ProxyDirective, ProxyFact, ProxySystem, ScanDiagnostic, SourceSpan,
 };
 
 const MAX_INLINE_MAP_DEPTH: usize = 8;
+const MAX_JSON_DEPTH: usize = 32;
 
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let Ok(text) = std::str::from_utf8(bytes) else {
@@ -20,8 +22,111 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         extract_spring_properties(rel_path, text, store);
     } else if lower.ends_with(".yml") || lower.ends_with(".yaml") {
         extract_spring_yaml(rel_path, text, store);
+    } else if lower.ends_with(".json") {
+        extract_kestrel_appsettings_json(rel_path, text, store);
     }
-    // `appsettings*.json` (Kestrel) lands in Phase C5.
+}
+
+fn extract_kestrel_appsettings_json(rel_path: &str, text: &str, store: &mut FactStore) {
+    let cleaned = match strip_jsonc(text) {
+        Ok(s) => s,
+        Err(reason) => {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "app_config".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: format!("malformed appsettings JSON configuration ({reason})"),
+            });
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&cleaned) {
+        Ok(v) => v,
+        Err(err) => {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "app_config".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: format!("malformed appsettings JSON configuration: {err}"),
+            });
+            return;
+        }
+    };
+
+    let mut path_segments = Vec::new();
+    let mut found_limits = Vec::new();
+    collect_kestrel_header_limits(&val, &mut path_segments, 0, &mut found_limits);
+
+    for bytes in found_limits {
+        let (line_no, end_col) = find_json_key_line(&cleaned, "maxrequestheaderstotalsize");
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Kestrel,
+            scope_path: vec!["Kestrel".to_string(), "Limits".to_string()],
+            directive: ProxyDirective::MaxRequestHeaderBytes,
+            values: vec![bytes.to_string()],
+            effective_header_limit_bytes: Some(bytes),
+            span: SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
+        });
+    }
+}
+
+fn collect_kestrel_header_limits(
+    val: &serde_json::Value,
+    path: &mut Vec<String>,
+    depth: usize,
+    out: &mut Vec<usize>,
+) {
+    if depth >= MAX_JSON_DEPTH {
+        return;
+    }
+    let Some(obj) = val.as_object() else {
+        return;
+    };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for key in keys {
+        let Some(child) = obj.get(key) else {
+            continue;
+        };
+        let pushed_len = path.len();
+        for seg in key.split(':') {
+            let trimmed = seg.trim();
+            if !trimmed.is_empty() {
+                path.push(trimmed.to_ascii_lowercase());
+            }
+        }
+        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+        if refs.as_slice() == ["kestrel", "limits", "maxrequestheaderstotalsize"] {
+            if let Some(bytes) = parse_kestrel_header_limit_json_value(child) {
+                out.push(bytes);
+            }
+        } else if child.is_object() {
+            collect_kestrel_header_limits(child, path, depth + 1, out);
+        }
+        path.truncate(pushed_len);
+    }
+}
+
+fn parse_kestrel_header_limit_json_value(val: &serde_json::Value) -> Option<usize> {
+    let raw_u64 = match val {
+        serde_json::Value::Number(n) => n.as_u64()?,
+        serde_json::Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    if raw_u64 == 0 || raw_u64 > i32::MAX as u64 {
+        return None;
+    }
+    usize::try_from(raw_u64).ok()
+}
+
+fn find_json_key_line(cleaned_json: &str, needle_lower: &str) -> (u32, u32) {
+    for (idx, line) in cleaned_json.lines().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains(needle_lower) && lower.contains(':') {
+            return ((idx + 1) as u32, line.len().max(1) as u32);
+        }
+    }
+    (1, 1)
 }
 
 fn extract_spring_properties(rel_path: &str, text: &str, store: &mut FactStore) {
@@ -946,5 +1051,110 @@ server:
             .map(|p| p.effective_header_limit_bytes)
             .collect();
         assert_eq!(bytes, vec![Some(8_192), Some(16_384)]);
+    }
+
+    #[test]
+    fn extracts_kestrel_limits_from_appsettings_json_and_reports_malformed_json() {
+        let nested = r#"{
+  "Kestrel": {
+    "Limits": {
+      "MaxRequestHeadersTotalSize": 65536
+    }
+  }
+}"#;
+        let mut store = FactStore::default();
+        extract("appsettings.json", nested.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert_eq!(store.proxies.len(), 1);
+        assert_eq!(store.proxies[0].system, ProxySystem::Kestrel);
+        assert_eq!(
+            store.proxies[0].directive,
+            ProxyDirective::MaxRequestHeaderBytes
+        );
+        assert_eq!(store.proxies[0].effective_header_limit_bytes, Some(65_536));
+        assert_eq!(store.proxies[0].span.start_line, 4);
+
+        // Profile file with UTF-8 BOM, JSONC comments, trailing comma, case-insensitive string value.
+        let profile = "\u{feff}{\n  // MaxRequestHeadersTotalSize comment must not hijack line number\n  \"kestrel\": {\n    \"limits\": {\n      \"maxrequestheaderstotalsize\": \"16384\",\n    },\n  },\n}\n";
+        let mut prof_store = FactStore::default();
+        extract(
+            "appsettings.Production.json",
+            profile.as_bytes(),
+            &mut prof_store,
+        );
+        assert!(
+            prof_store.diagnostics.is_empty(),
+            "{:?}",
+            prof_store.diagnostics
+        );
+        assert_eq!(prof_store.proxies.len(), 1);
+        assert_eq!(
+            prof_store.proxies[0].effective_header_limit_bytes,
+            Some(16_384)
+        );
+        assert_eq!(prof_store.proxies[0].span.start_line, 5);
+
+        // Flattened ASP.NET Core colon key + invalid/out-of-range values ignored.
+        let flattened = r#"{
+  "Kestrel:Limits:MaxRequestHeadersTotalSize": 8192
+}"#;
+        let mut flat_store = FactStore::default();
+        extract(
+            "appsettings.Staging.json",
+            flattened.as_bytes(),
+            &mut flat_store,
+        );
+        assert_eq!(flat_store.proxies.len(), 1);
+        assert_eq!(
+            flat_store.proxies[0].effective_header_limit_bytes,
+            Some(8_192)
+        );
+
+        let invalid_vals = r#"{
+  "Kestrel": { "Limits": { "MaxRequestHeadersTotalSize": 0 } }
+}"#;
+        let mut inv_store = FactStore::default();
+        extract("appsettings.json", invalid_vals.as_bytes(), &mut inv_store);
+        assert!(inv_store.proxies.is_empty());
+        assert!(inv_store.diagnostics.is_empty());
+
+        // Malformed JSON emits ParseError diagnostic without panicking.
+        let mut bad_store = FactStore::default();
+        extract(
+            "appsettings.json",
+            b"{ \"Kestrel\": { \"Limits\": ",
+            &mut bad_store,
+        );
+        assert!(
+            bad_store
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::ParseError),
+            "{:?}",
+            bad_store.diagnostics
+        );
+
+        let mut bad_comment_store = FactStore::default();
+        extract(
+            "appsettings.json",
+            b"/* unterminated comment { \"Kestrel\": {} }",
+            &mut bad_comment_store,
+        );
+        assert!(
+            bad_comment_store
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::ParseError)
+        );
+
+        // Plain appsettings without Kestrel emits nothing.
+        let mut plain_store = FactStore::default();
+        extract(
+            "appsettings.json",
+            b"{ \"Logging\": { \"LogLevel\": { \"Default\": \"Information\" } } }",
+            &mut plain_store,
+        );
+        assert!(plain_store.proxies.is_empty());
+        assert!(plain_store.diagnostics.is_empty());
     }
 }

@@ -10,7 +10,7 @@ use crate::extractors::manifests::gradle::strip_c_style_comments;
 use crate::extractors::schema::classify_crypto_column;
 use crate::model::{
     ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
-    ScanDiagnostic, SchemaFact, SchemaSource, SourceSpan,
+    ProxyDirective, ProxyFact, ProxySystem, ScanDiagnostic, SchemaFact, SchemaSource, SourceSpan,
 };
 
 const CRYPTO_NS: &[&str] = &["System.Security.Cryptography"];
@@ -722,7 +722,15 @@ fn walk_csharp_node(
             );
         }
         "assignment_expression" => {
-            inspect_csharp_assignment(node, rel_path, src, imports, enclosing.as_deref(), store);
+            inspect_csharp_assignment(
+                node,
+                rel_path,
+                src,
+                imports,
+                consts,
+                enclosing.as_deref(),
+                store,
+            );
         }
         _ => {}
     }
@@ -1288,6 +1296,7 @@ fn inspect_csharp_assignment(
     rel_path: &str,
     src: &str,
     imports: &CSharpImports,
+    consts: &CSharpConsts,
     enclosing: Option<&str>,
     store: &mut FactStore,
 ) {
@@ -1355,6 +1364,27 @@ fn inspect_csharp_assignment(
             is_explicit_pin: true,
             is_obsolete_draft: false,
             enclosing_symbol: enclosing.map(str::to_string),
+            span: span_for_node(rel_path, assign_node),
+        });
+        return;
+    }
+
+    // 3. Kestrel code header limit (`options.Limits.MaxRequestHeadersTotalSize = 65536`).
+    let is_plain_assign = assign_node
+        .child_by_field_name("operator")
+        .is_none_or(|op| node_text(op, src).trim() == "=");
+    if lhs_member == "MaxRequestHeadersTotalSize"
+        && is_plain_assign
+        && let Some(bytes) = eval_csharp_usize_expr(rhs, src, consts)
+        && bytes > 0
+        && bytes <= i32::MAX as usize
+    {
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::Kestrel,
+            scope_path: vec!["Kestrel".to_string(), "Limits".to_string()],
+            directive: ProxyDirective::MaxRequestHeaderBytes,
+            values: vec![bytes.to_string()],
+            effective_header_limit_bytes: Some(bytes),
             span: span_for_node(rel_path, assign_node),
         });
     }
@@ -3480,5 +3510,56 @@ public class AppDbContext : DbContext
             .count();
         assert_eq!(overflow_count, 4);
         assert_eq!(advisory_count, 1);
+    }
+
+    #[test]
+    fn extracts_kestrel_max_request_headers_total_size_from_csharp_code() {
+        let cs = r#"
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Server.Kestrel.Core;
+
+namespace Acme.Web;
+
+public class KestrelSetup
+{
+    private const int CustomHeaderLimit = 16_384;
+
+    public void Configure(IWebHostBuilder webBuilder, int dynamicLimit)
+    {
+        webBuilder.ConfigureKestrel(options =>
+        {
+            options.Limits.MaxRequestHeadersTotalSize = 65536;
+            options.Limits.MaxRequestHeadersTotalSize = 64 * 1024;
+            options.Limits.MaxRequestHeadersTotalSize = CustomHeaderLimit;
+            // Non-constant, zero, compound assignment, and > i32::MAX must not emit facts.
+            options.Limits.MaxRequestHeadersTotalSize = dynamicLimit;
+            options.Limits.MaxRequestHeadersTotalSize = 0;
+            options.Limits.MaxRequestHeadersTotalSize += 1024;
+            options.Limits.MaxRequestHeadersTotalSize = 3_000_000_000;
+        });
+
+        var limits = new KestrelServerLimits
+        {
+            MaxRequestHeadersTotalSize = 8192
+        };
+    }
+}
+"#;
+        let store = extract_cs(cs);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        let limits: Vec<Option<usize>> = store
+            .proxies
+            .iter()
+            .filter(|p| {
+                p.system == ProxySystem::Kestrel
+                    && p.directive == ProxyDirective::MaxRequestHeaderBytes
+            })
+            .map(|p| p.effective_header_limit_bytes)
+            .collect();
+        assert_eq!(
+            limits,
+            vec![Some(65_536), Some(65_536), Some(16_384), Some(8_192)]
+        );
     }
 }
