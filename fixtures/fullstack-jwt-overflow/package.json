@@ -1,0 +1,10 @@
+{
+  "name": "fullstack-jwt-overflow",
+  "version": "1.0.0",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "jsonwebtoken": "^9.0.2"
+  }
+}

@@ -2,7 +2,7 @@
 
 **Local-first, deterministic Rust Pre-flight & Blast-Radius Guardrail for Post-Quantum Cryptography (PQC) migrations.**
 
-> **Project Status:** Phase 1 design specification finalized (`docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md`). Implementation follows the approved roadmap in [`ROADMAP.md`](./ROADMAP.md).
+> **Project Status:** Phase 1 implemented (`lookapqc-core` + `lookapqc-cli`). See [`ROADMAP.md`](./ROADMAP.md) for Phase 2–3 milestones.
 
 ---
 
@@ -37,11 +37,14 @@ LookAPQC correlates your codebase, `Dockerfile`/lockfiles, reverse-proxy configs
   - **Agent Compact JSON `1.0`** (`--format agent-json` / `--out-json`)
   - **SARIF 2.1.0** (`--format sarif` / `--out-sarif`) for GitHub Code Scanning
 
-## Planned CLI Usage (Phase 1)
+## CLI Quickstart (Phase 1)
 
 ```bash
+# Build from source (MSRV 1.89+)
+cargo build --release --bin lookapqc
+
 # Terminal summary against NCSC 2028 policy (default)
-lookapqc scan .
+cargo run --bin lookapqc -- scan .
 
 # CI multi-output pass with fail gate
 lookapqc scan . \
@@ -68,4 +71,4 @@ Exit codes: `0` (clean / below threshold), `1` (`--fail-on` threshold triggered)
 
 ## License
 
-Core open-source components are planned under **Apache-2.0**.
+Core open-source components are licensed under **Apache-2.0**.

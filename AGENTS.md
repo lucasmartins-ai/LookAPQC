@@ -5,7 +5,7 @@ This file defines the working contract for AI coding agents and human contributo
 ## 1. Project Overview & Lifecycle Status
 
 - **Product:** LookAPQC — a local-first, deterministic Rust **Pre-flight & Blast-Radius Guardrail** for Post-Quantum Cryptography (PQC) readiness (Open-Core, Apache-2.0 core).
-- **Current Status:** Phase 1 implementation in progress (Cargo workspace scaffolded per `docs/superpowers/plans/2026-12-04-lookapqc-phase1-implementation.md`).
+- **Current Status:** Phase 1 implemented (`lookapqc-core` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, 5 synthetic fixture repositories, verified with `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`). Ready for Phase 2 planning per `ROADMAP.md`.
 - **Language Policy:** All source code, documentation, comments, identifiers, fixtures, and commit messages MUST be in **English**. Never add `Co-Authored-By` or AI/agent attribution trailers.
 
 ## 2. Workspace Layout
