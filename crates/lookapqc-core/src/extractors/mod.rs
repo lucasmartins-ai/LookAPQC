@@ -1,3 +1,4 @@
+pub mod ast;
 pub mod nginx;
 pub mod openssh;
 pub mod pem;
@@ -30,7 +31,15 @@ pub fn extract_file(repo_root: &Path, file: &WalkedFile) -> FactStore {
         FileKind::SqlSchema | FileKind::PrismaSchema => {
             schema::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
         }
-        _ => {}
+        FileKind::TypeScript | FileKind::JavaScript => {
+            ast::ts_js::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+        }
+        FileKind::Go => {
+            ast::go::extract(&file.rel_path, &file.bytes, &mut store);
+        }
+        FileKind::Python => {
+            ast::python::extract(&file.rel_path, &file.bytes, &mut store);
+        }
     }
     store
 }
