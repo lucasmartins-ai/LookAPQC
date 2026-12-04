@@ -59,7 +59,7 @@ LookAPQC differentiates by correlating codebase, runtime base images, proxy conf
 
 ```text
 LookAPQC/
-├── Cargo.toml                  # workspace (edition = "2024", license = "Apache-2.0", rust-version = "1.87")
+├── Cargo.toml                  # workspace (edition = "2024", license = "Apache-2.0", rust-version = "1.89")
 ├── Cargo.lock                  # committed for reproducible binary builds
 ├── crates/
 │   ├── lookapqc-core/
@@ -74,7 +74,7 @@ LookAPQC/
 │   │       │   ├── runtime.rs  # Dockerfile + package/lockfile parsers
 │   │       │   ├── nginx.rs    # recursive include + http/server/location inheritance
 │   │       │   ├── openssh.rs  # sshd_config first-match parser
-│   │       │   ├── pem.rs      # x509-parser + pem header-only private key inspection
+│   │       │   ├── pem.rs      # x509-parser + header-only private key inspection
 │   │       │   ├── schema.rs   # SQL (sqlparser + fallback), Prisma, Drizzle
 │   │       │   └── ast/
 │   │       │       ├── mod.rs
@@ -103,7 +103,7 @@ LookAPQC/
 
 Phase 1 avoids C/C++ cryptographic toolchains (`aws-lc-rs`, CMake, system OpenSSL) so the static binary builds cleanly across targets:
 
-- **Core & Parsing:** `ignore`, `rayon`, `x509-parser`, `pem`, `sqlparser`, `serde`, `serde_json`, `toml`, `thiserror`, `sha2` / `uuid` (for deterministic UUIDv5 CBOM serial numbers).
+- **Core & Parsing:** `ignore`, `rayon`, `x509-parser`, `sqlparser`, `serde`, `serde_json`, `toml`, `thiserror`, `sha2` / `uuid` (for deterministic UUIDv5 CBOM serial numbers).
 - **AST Grammars:** `tree-sitter`, `tree-sitter-typescript`, `tree-sitter-javascript`, `tree-sitter-go`, `tree-sitter-python`.
 - **CLI:** `clap` (derive).
 
