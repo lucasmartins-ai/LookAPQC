@@ -493,7 +493,20 @@ fn parse_jdk_version(raw: &str) -> Option<(u32, u32)> {
 fn is_prerelease_jdk_segment(seg: &str) -> bool {
     if matches!(
         seg,
-        "ea" | "internal" | "alpha" | "beta" | "rc" | "snapshot" | "nightly" | "dev"
+        "ea" | "internal"
+            | "alpha"
+            | "beta"
+            | "rc"
+            | "snapshot"
+            | "nightly"
+            | "dev"
+            | "preview"
+            | "pre"
+            | "milestone"
+            | "canary"
+            | "experimental"
+            | "early"
+            | "unconfirmed"
     ) {
         return true;
     }
@@ -502,6 +515,8 @@ fn is_prerelease_jdk_segment(seg: &str) -> bool {
         || seg.strip_prefix("rc").is_some_and(all_digits)
         || seg.strip_prefix("alpha").is_some_and(all_digits)
         || seg.strip_prefix("beta").is_some_and(all_digits)
+        || seg.strip_prefix("preview").is_some_and(all_digits)
+        || seg.strip_prefix('m').is_some_and(all_digits)
 }
 
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
@@ -1058,13 +1073,31 @@ fn evaluate_crypto_fact(
     match crypto.purpose {
         CryptoPurpose::ProtocolConfig => {
             let lower = crypto.algorithm.to_ascii_lowercase();
-            if lower.contains("10")
-                || lower.contains("11")
-                || lower.contains("tlsv1.0")
-                || lower.contains("tlsv1.1")
-                || lower.ends_with("tlsv1")
-                || lower.contains("tlsv1_1")
-            {
+            let has_deprecated = lower.split([',', ' ', ';']).any(|raw_tok| {
+                let tok = raw_tok.trim();
+                matches!(
+                    tok,
+                    "ssl" | "sslv2" | "sslv2hello" | "sslv3" | "tlsv1" | "tlsv1.0" | "tlsv1.1"
+                ) || tok.contains("10")
+                    || tok.contains("11")
+                    || tok.contains("tlsv1.0")
+                    || tok.contains("tlsv1.1")
+                    || tok.ends_with("tlsv1")
+                    || tok.contains("tlsv1_1")
+                    || tok.contains("sslv2")
+                    || tok.contains("sslv3")
+            });
+            let allows_tls13 = lower.contains("tlsv1.3") || lower.contains("tlsv1_3");
+            let is_tls12_cap_api = crypto.api_symbol.contains("Max")
+                || crypto.api_symbol.contains("max")
+                || matches!(
+                    crypto.api_symbol.as_str(),
+                    "SSLContext.getInstance"
+                        | "SSLParameters.setProtocols"
+                        | "SSLParameters.setEnabledProtocols"
+                        | "System.setProperty(jdk.tls.client.protocols)"
+                );
+            if has_deprecated {
                 out.findings.push(Finding {
                     id: String::new(),
                     rule: "LPQC002".to_string(),
@@ -1080,10 +1113,9 @@ fn evaluate_crypto_fact(
                     mosca_urgent: false,
                     action: "Upgrade deprecated TLS < 1.2 protocol bound to TLS 1.3.".to_string(),
                 });
-            } else if (lower.contains("12")
-                || lower.contains("tlsv1.2")
-                || lower.contains("tlsv1_2"))
-                && (crypto.api_symbol.contains("Max") || crypto.api_symbol.contains("max"))
+            } else if !allows_tls13
+                && (lower.contains("12") || lower.contains("tlsv1.2") || lower.contains("tlsv1_2"))
+                && is_tls12_cap_api
             {
                 emit_tls_pin_or_runtime_with_owner(
                     crypto.span.clone(),
@@ -2992,5 +3024,92 @@ last_verified = "2026-12-04"
         assert_eq!(out.findings[0].rule, "LPQC003");
         assert!(out.findings[0].safe_to_codemod);
         assert_eq!(out.findings[0].related[0].path, "services/api/Dockerfile");
+    }
+
+    #[test]
+    fn evaluates_jvm_protocol_config_tls12_cap_deprecated_lists_and_preview_tags() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::load_embedded().unwrap();
+
+        let proto_fact = |api: &str, alg: &str| CryptoFact {
+            language: Language::Java,
+            library: "javax.net.ssl".into(),
+            api_symbol: api.into(),
+            algorithm: alg.into(),
+            purpose: CryptoPurpose::ProtocolConfig,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            enclosing_symbol: None,
+            span: SourceSpan::new("src/Tls.java", 10, 10, 1, 40),
+        };
+
+        // 1. SSLContext.getInstance("TLSv1.2") on JDK 27 -> LPQC003 (BlockedByPin).
+        let mut s_compat = FactStore::default();
+        s_compat.runtimes.push(jdk_rt(
+            "Dockerfile",
+            "27",
+            RuntimeConfidence::InferredFromBaseImage,
+            true,
+        ));
+        s_compat
+            .cryptos
+            .push(proto_fact("SSLContext.getInstance", "TLSv1.2"));
+        let out_compat = evaluate(&s_compat, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out_compat.findings.len(), 1);
+        assert_eq!(out_compat.findings[0].rule, "LPQC003");
+        assert_eq!(
+            out_compat.findings[0].readiness,
+            ReadinessStatus::BlockedByPin
+        );
+
+        // 2. SSLParameters.setProtocols("TLSv1.2") on JDK 21 -> LPQC004 (BlockedByRuntime).
+        let mut s_legacy = FactStore::default();
+        s_legacy.runtimes.push(jdk_rt(
+            "Dockerfile",
+            "21",
+            RuntimeConfidence::InferredFromBaseImage,
+            true,
+        ));
+        s_legacy
+            .cryptos
+            .push(proto_fact("SSLParameters.setProtocols", "TLSv1.2"));
+        let out_legacy = evaluate(&s_legacy, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out_legacy.findings.len(), 1);
+        assert_eq!(out_legacy.findings[0].rule, "LPQC004");
+        assert_eq!(
+            out_legacy.findings[0].readiness,
+            ReadinessStatus::BlockedByRuntime
+        );
+
+        // 3. System.setProperty(jdk.tls.client.protocols) with "TLSv1,TLSv1.2" or "SSLv3" -> LPQC002.
+        for bad in ["TLSv1,TLSv1.2", "SSLv3", "SSLv2"] {
+            let mut s_dep = FactStore::default();
+            s_dep.cryptos.push(proto_fact(
+                "System.setProperty(jdk.tls.client.protocols)",
+                bad,
+            ));
+            let out_dep = evaluate(&s_dep, TargetDsa::MlDsa65, &scope, &db);
+            assert_eq!(out_dep.findings.len(), 1, "expected LPQC002 for {bad}");
+            assert_eq!(out_dep.findings[0].rule, "LPQC002");
+            assert_eq!(out_dep.findings[0].severity, Severity::Critical);
+        }
+
+        // 4. Expanded prerelease & unconfirmed digest JDK tags stay Unknown (LPQC006).
+        for bad_tag in ["27-preview", "27-m1", "27-canary", "unconfirmed-digest"] {
+            let mut s_unconf = FactStore::default();
+            s_unconf.runtimes.push(jdk_rt(
+                "Dockerfile",
+                bad_tag,
+                RuntimeConfidence::InferredFromBaseImage,
+                true,
+            ));
+            s_unconf
+                .cryptos
+                .push(proto_fact("SSLContext.getInstance", "TLSv1.2"));
+            let out_u = evaluate(&s_unconf, TargetDsa::MlDsa65, &scope, &db);
+            assert_eq!(out_u.findings.len(), 1, "expected LPQC006 for {bad_tag}");
+            assert_eq!(out_u.findings[0].rule, "LPQC006");
+        }
     }
 }

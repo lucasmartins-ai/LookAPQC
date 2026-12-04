@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 
-use crate::extractors::manifests::gradle::{extract_quoted_strings, strip_c_style_comments};
+use crate::extractors::manifests::gradle::extract_quoted_strings;
 use crate::extractors::manifests::{is_tracked_jvm_dependency, jvm_dep_version_confidence};
 use crate::model::{FactStore, RuntimeConfidence, RuntimeFact, RuntimeKind, SourceSpan};
 
 pub(crate) fn parse_build_sbt(rel_path: &str, text: &str, store: &mut FactStore) {
-    let cleaned = strip_c_style_comments(text);
+    let cleaned = strip_scala_comments(text);
     let vars = collect_sbt_vals(&cleaned);
 
     // 1. JDK target from `javacOptions` / `scalacOptions` (`--release`, `-release`, `-target`).
@@ -137,14 +137,13 @@ fn parse_sbt_dep_line(
         return None;
     }
 
-    // Check optional 4th segment (scope) to skip `% Test`, `% "test"`, `% IntegrationTest`.
+    // Check optional 4th segment (scope) to skip `% Test`, `% Test exclude(...)`, `% "test,it"`, `% IntegrationTest`.
     if let Some(scope_part) = parts.get(3) {
-        let scope_tok = scope_part
-            .trim_end_matches([',', ')'])
-            .trim()
-            .trim_matches('"')
-            .to_ascii_lowercase();
-        if matches!(scope_tok.as_str(), "test" | "integrationtest" | "it") {
+        let scope_lower = scope_part.to_ascii_lowercase();
+        if scope_lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|tok| matches!(tok, "test" | "integrationtest" | "it"))
+        {
             return None;
         }
     }
@@ -165,6 +164,86 @@ fn parse_sbt_dep_line(
             .unwrap_or_else(|| ver_part.to_string())
     };
     Some((group, artifact, version))
+}
+
+/// Strips `//` and `/* ... */` comments in Scala/sbt files while ignoring Scala 2 symbol
+/// literals (`'test`, `'compile`) so a lone `'` never disables comment stripping.
+fn strip_scala_comments(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_triple = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_triple {
+            if text[i..].starts_with("\"\"\"") {
+                out.push_str("\"\"\"");
+                i += 3;
+                in_triple = false;
+                continue;
+            }
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_double {
+            let ch = text[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_ch = text[i + 1..].chars().next().unwrap_or('\0');
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if text[i..].starts_with("\"\"\"") {
+            out.push_str("\"\"\"");
+            i += 3;
+            in_triple = true;
+            continue;
+        }
+        if b == b'"' {
+            in_double = true;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i < bytes.len() {
+                if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    i += 2;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 #[cfg(test)]
@@ -226,5 +305,20 @@ libraryDependencies += "org.scalatest" %% "scalatest" % "3.2.19" % Test
         let mut store = FactStore::default();
         extract("build.sbt", sbt.as_bytes(), &mut store);
         assert!(store.runtimes.is_empty());
+    }
+
+    #[test]
+    fn handles_scala2_symbols_and_chained_test_scope_modifiers() {
+        let sbt = r#"
+val scopeSym = 'test
+// "org.bouncycastle" % "bctls-jdk18on" % "1.78"
+libraryDependencies ++= Seq(
+  "org.bouncycastle" % "bctls-jdk18on" % "1.78" % Test exclude("org.bouncycastle", "bcprov-jdk18on"),
+  "io.jsonwebtoken" % "jjwt-api" % "0.12.6" % "test,it"
+)
+"#;
+        let mut store = FactStore::default();
+        extract("build.sbt", sbt.as_bytes(), &mut store);
+        assert!(store.runtimes.is_empty(), "{:?}", store.runtimes);
     }
 }

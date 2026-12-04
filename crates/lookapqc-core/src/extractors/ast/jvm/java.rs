@@ -3,13 +3,15 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::jvm::{
-    JPA_PACKAGES, JpaColumnAnnotation, JvmImports, JwtLibraryKind, classify_jca, classify_jwt_alg,
-    classify_protocol_pin, emit_jpa_column_fact, is_auth0_algorithm_call, resolve_jca_receiver,
+    JPA_PACKAGES, JpaColumnAnnotation, JvmImports, JwtLibraryKind, MAX_AST_DEPTH, classify_jca,
+    classify_jwt_alg, classify_protocol_pin, emit_jpa_column_fact, resolve_auth0_algorithm_method,
+    resolve_jca_receiver,
 };
 use crate::extractors::ast::{
     classify_cookie_token_signal, detect_obsolete_draft, node_text, parse_tree, span_for_node,
     unquote_string,
 };
+use crate::extractors::manifests::gradle::strip_c_style_comments;
 use crate::model::{
     ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
     ScanDiagnostic,
@@ -19,6 +21,7 @@ use crate::model::{
 struct JavaConsts {
     strings: HashMap<String, String>,
     string_arrays: HashMap<String, Vec<String>>,
+    ints: HashMap<String, usize>,
 }
 
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
@@ -46,7 +49,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let mut imports = JvmImports::default();
     let mut consts = JavaConsts::default();
     let mut class_stack = Vec::new();
-    collect_java_context(root, text, &mut class_stack, &mut imports, &mut consts);
+    collect_java_context(root, text, 0, &mut class_stack, &mut imports, &mut consts);
 
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     let mut walk_classes = Vec::new();
@@ -56,6 +59,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         root,
         rel_path,
         text,
+        0,
         &imports,
         &consts,
         &mut walk_classes,
@@ -69,20 +73,26 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
 fn collect_java_context(
     node: Node<'_>,
     src: &str,
+    depth: usize,
     class_stack: &mut Vec<String>,
     imports: &mut JvmImports,
     consts: &mut JavaConsts,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
     match node.kind() {
         "package_declaration" => {
-            let raw = node_text(node, src).trim();
-            let pkg = raw
+            let cleaned = strip_c_style_comments(node_text(node, src));
+            let raw = cleaned.trim();
+            let pkg: String = raw
                 .strip_prefix("package")
                 .unwrap_or(raw)
                 .trim_end_matches(';')
-                .trim();
+                .split_whitespace()
+                .collect();
             if !pkg.is_empty() {
-                imports.package_name = Some(pkg.to_string());
+                imports.package_name = Some(pkg);
             }
         }
         "import_declaration" => {
@@ -100,37 +110,43 @@ fn collect_java_context(
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                collect_java_context(child, src, class_stack, imports, consts);
+                collect_java_context(child, src, depth + 1, class_stack, imports, consts);
             }
             if name.is_some() {
                 class_stack.pop();
             }
             return;
         }
-        "field_declaration" | "local_variable_declaration" => {
-            collect_java_var_consts(node, src, class_stack, consts);
+        "field_declaration" => {
+            collect_java_field_consts(node, src, class_stack, consts);
+        }
+        "method_declaration" | "constructor_declaration" => {
+            // Do not hoist method-local variables into file-wide constant maps.
+            return;
         }
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_java_context(child, src, class_stack, imports, consts);
+        collect_java_context(child, src, depth + 1, class_stack, imports, consts);
     }
 }
 
 fn parse_java_import(raw: &str, imports: &mut JvmImports) {
-    let trimmed = raw
+    let cleaned = strip_c_style_comments(raw);
+    let trimmed = cleaned
         .trim()
         .strip_prefix("import")
-        .unwrap_or(raw.trim())
+        .unwrap_or(cleaned.trim())
         .trim_end_matches(';')
         .trim();
-    let (is_static, path) = if let Some(rest) = trimmed.strip_prefix("static") {
+    let (is_static, path_raw) = if let Some(rest) = trimmed.strip_prefix("static") {
         (true, rest.trim())
     } else {
         (false, trimmed)
     };
+    let path: String = path_raw.split_whitespace().collect();
     if path.is_empty() {
         return;
     }
@@ -146,11 +162,11 @@ fn parse_java_import(raw: &str, imports: &mut JvmImports) {
             imports.add_static_member(owner, member, None);
         }
     } else {
-        imports.add_single(path, None);
+        imports.add_single(&path, None);
     }
 }
 
-fn collect_java_var_consts(
+fn collect_java_field_consts(
     node: Node<'_>,
     src: &str,
     class_stack: &[String],
@@ -162,20 +178,19 @@ fn collect_java_var_consts(
     let type_txt = node_text(type_node, src).trim();
     let is_string = type_txt == "String" || type_txt == "java.lang.String";
     let is_string_array = type_txt == "String[]" || type_txt == "java.lang.String[]";
-    if !is_string && !is_string_array {
+    let is_int = matches!(type_txt, "int" | "Integer" | "java.lang.Integer");
+    if !is_string && !is_string_array && !is_int {
         return;
     }
 
-    // For fields, require `final` so mutable non-constant fields are not treated as constants.
-    if node.kind() == "field_declaration" {
-        let has_final = {
-            let mut cursor = node.walk();
-            node.children(&mut cursor)
-                .any(|c| c.kind() == "modifiers" && node_text(c, src).contains("final"))
-        };
-        if !has_final {
-            return;
-        }
+    // Require `final` so mutable non-constant fields are not treated as constants.
+    let has_final = {
+        let mut cursor = node.walk();
+        node.children(&mut cursor)
+            .any(|c| c.kind() == "modifiers" && node_text(c, src).contains("final"))
+    };
+    if !has_final {
+        return;
     }
 
     let mut cursor = node.walk();
@@ -201,12 +216,22 @@ fn collect_java_var_consts(
                     consts.strings.insert(format!("{cls}.{name}"), lit);
                 }
             }
-        } else if is_string_array
-            && let Some(items) = extract_java_string_array(val_node, src, consts)
+        } else if is_string_array {
+            if let Some(items) = extract_java_string_array(val_node, src, consts) {
+                consts.string_arrays.insert(name.clone(), items.clone());
+                if let Some(cls) = class_stack.last() {
+                    consts.string_arrays.insert(format!("{cls}.{name}"), items);
+                }
+            }
+        } else if is_int
+            && let Ok(n) = node_text(val_node, src)
+                .trim()
+                .replace('_', "")
+                .parse::<usize>()
         {
-            consts.string_arrays.insert(name.clone(), items.clone());
+            consts.ints.insert(name.clone(), n);
             if let Some(cls) = class_stack.last() {
-                consts.string_arrays.insert(format!("{cls}.{name}"), items);
+                consts.ints.insert(format!("{cls}.{name}"), n);
             }
         }
     }
@@ -217,6 +242,7 @@ fn walk_java_node(
     node: Node<'_>,
     rel_path: &str,
     src: &str,
+    depth: usize,
     imports: &JvmImports,
     consts: &JavaConsts,
     class_stack: &mut Vec<String>,
@@ -225,6 +251,9 @@ fn walk_java_node(
     seen_drafts: &mut HashSet<(u32, &'static str)>,
     store: &mut FactStore,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
     match node.kind() {
         "class_declaration"
         | "interface_declaration"
@@ -246,6 +275,7 @@ fn walk_java_node(
                     child,
                     rel_path,
                     src,
+                    depth + 1,
                     imports,
                     consts,
                     class_stack,
@@ -273,6 +303,7 @@ fn walk_java_node(
                     child,
                     rel_path,
                     src,
+                    depth + 1,
                     imports,
                     consts,
                     class_stack,
@@ -346,6 +377,7 @@ fn walk_java_node(
             child,
             rel_path,
             src,
+            depth + 1,
             imports,
             consts,
             class_stack,
@@ -381,11 +413,14 @@ fn extract_java_jpa_table_name(
             };
             let ann_name = node_text(ann_name_node, src).trim();
             if imports.matches_class(ann_name, JPA_PACKAGES, "Table") {
-                if let Some(n) = extract_java_annotation_string_arg(ann, "name", src, consts) {
+                if let Some(n) = extract_java_annotation_string_arg(ann, "name", src, consts)
+                    .filter(|s| !s.trim().is_empty())
+                {
                     table_name = Some(n);
                 }
             } else if imports.matches_class(ann_name, JPA_PACKAGES, "Entity")
                 && let Some(n) = extract_java_annotation_string_arg(ann, "name", src, consts)
+                    .filter(|s| !s.trim().is_empty())
             {
                 entity_name = Some(n);
             }
@@ -436,7 +471,8 @@ fn inspect_java_jpa_field(
             } else if imports.matches_class(ann_name, JPA_PACKAGES, "Column") {
                 has_column = true;
                 col_ann.name = extract_java_annotation_string_arg(ann, "name", src, consts);
-                col_ann.length = extract_java_annotation_usize_arg(ann, "length", src);
+                col_ann.length_specified = find_java_annotation_arg(ann, "length", src).is_some();
+                col_ann.length = extract_java_annotation_usize_arg(ann, "length", src, consts);
                 col_ann.column_definition =
                     extract_java_annotation_string_arg(ann, "columnDefinition", src, consts);
             }
@@ -498,10 +534,18 @@ fn extract_java_annotation_string_arg(
     resolve_java_string(val, src, consts)
 }
 
-fn extract_java_annotation_usize_arg(ann: Node<'_>, key: &str, src: &str) -> Option<usize> {
+fn extract_java_annotation_usize_arg(
+    ann: Node<'_>,
+    key: &str,
+    src: &str,
+    consts: &JavaConsts,
+) -> Option<usize> {
     let val = find_java_annotation_arg(ann, key, src)?;
-    let raw = node_text(val, src).trim().replace('_', "");
-    raw.parse::<usize>().ok()
+    let raw = node_text(val, src).trim();
+    if let Ok(n) = raw.replace('_', "").parse::<usize>() {
+        return Some(n);
+    }
+    consts.ints.get(raw).copied()
 }
 
 fn inspect_java_call(
@@ -525,10 +569,9 @@ fn inspect_java_call(
         .map(|n| node_text(n, src).trim());
     let args = collect_named_children(args_node);
 
-    // 1. JCA / JSSE `getInstance(...)`
-    if method == "getInstance" {
-        if let Some((jca_class, default_lib)) = resolve_jca_receiver(obj_text, method, imports)
-            && let Some(first_arg) = args.first()
+    // 1. JCA / JSSE `getInstance(...)` (including static/aliased imports)
+    if let Some((jca_class, default_lib)) = resolve_jca_receiver(obj_text, method, imports) {
+        if let Some(first_arg) = args.first()
             && let Some(alg) = resolve_java_string(*first_arg, src, consts)
             && let Some(classif) = classify_jca(jca_class, &alg)
         {
@@ -592,15 +635,19 @@ fn inspect_java_call(
         return;
     }
 
-    // 3. JSSE KEX pin: `SSLParameters.setNamedGroups(...)`
+    // 3. JSSE KEX pin: `SSLParameters.setNamedGroups(...)` (`null` resets to JVM default)
     if method == "setNamedGroups"
         && imports.has_package_prefix("javax.net.ssl")
         && let Some(arg0) = args.first()
     {
+        let raw_arg = node_text(*arg0, src).trim();
+        if arg0.kind() == "null_literal" || raw_arg == "null" {
+            return;
+        }
         let alg = extract_java_string_array(*arg0, src, consts)
             .filter(|items| !items.is_empty())
             .map(|items| items.join(","))
-            .unwrap_or_else(|| node_text(*arg0, src).trim().to_string());
+            .unwrap_or_else(|| raw_arg.to_string());
         if !alg.is_empty() {
             store.cryptos.push(CryptoFact {
                 language: Language::Java,
@@ -705,13 +752,13 @@ fn inspect_java_call(
     }
 
     // 7. Auth0 `Algorithm.RSA256(...)` / `Algorithm.ECDSA256(...)`
-    if is_auth0_algorithm_call(obj_text, method, imports)
-        && let Some(alg) = classify_jwt_alg(JwtLibraryKind::Auth0, method)
+    if let Some(orig_method) = resolve_auth0_algorithm_method(obj_text, method, imports)
+        && let Some(alg) = classify_jwt_alg(JwtLibraryKind::Auth0, orig_method)
     {
         store.cryptos.push(CryptoFact {
             language: Language::Java,
             library: JwtLibraryKind::Auth0.canonical_library().to_string(),
-            api_symbol: format!("Algorithm.{method}"),
+            api_symbol: format!("Algorithm.{orig_method}"),
             algorithm: alg,
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
@@ -1322,5 +1369,73 @@ class GenericDocument {
         assert_eq!(doc_sig.storage, ColumnStorage::Binary);
         assert_eq!(doc_sig.max_length, Some(128));
         assert_eq!(doc_sig.confidence, ArtifactConfidence::Ambiguous);
+    }
+
+    #[test]
+    fn hardens_java_null_named_groups_const_jpa_length_unscoped_locals_and_comments() {
+        let java = r#"
+package /* header */ com.acme.hardened;
+
+import javax.net.ssl.SSLParameters;
+import java.security.KeyPairGenerator;
+import jakarta.persistence.Column;
+import jakarta.persistence.Entity;
+import jakarta.persistence.Table;
+
+@Entity
+@Table(name = "")
+public class HardenedEntity {
+    public static final int KEY_LEN = 4096;
+    private static final String ALG = "RSA";
+
+    @Column(length = KEY_LEN)
+    private String publicKey;
+
+    @Column(length = EXTERNAL_LEN)
+    private String accessToken;
+
+    @Column(name = "csrf_token", length = 64)
+    private String refreshToken;
+
+    public void reset(SSLParameters params) {
+        // Resetting named groups to JVM default must NOT emit a pin finding.
+        params.setNamedGroups(null);
+    }
+
+    public void otherMethod() throws Exception {
+        // Method-local variable must NOT clobber class constant `ALG`.
+        String ALG = "NotAnAlg";
+        KeyPairGenerator.getInstance(HardenedEntity.ALG);
+    }
+}
+"#;
+        let mut store = FactStore::default();
+        extract("HardenedEntity.java", java.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        assert!(
+            !store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "SSLParameters.setNamedGroups"),
+            "setNamedGroups(null) must not emit pin: {:?}",
+            store.cryptos
+        );
+
+        let rsa = store
+            .cryptos
+            .iter()
+            .find(|c| c.algorithm == "RSA")
+            .expect("expected HardenedEntity.ALG to stay RSA");
+        assert_eq!(
+            rsa.enclosing_symbol.as_deref(),
+            Some("com.acme.hardened.HardenedEntity#otherMethod")
+        );
+
+        // KEY_LEN resolved to 4096; EXTERNAL_LEN did NOT fall back to 255; csrf_token excluded.
+        assert_eq!(store.schemas.len(), 1, "{:?}", store.schemas);
+        assert_eq!(store.schemas[0].table_name, "HardenedEntity");
+        assert_eq!(store.schemas[0].column_name, "publicKey");
+        assert_eq!(store.schemas[0].max_length, Some(4096));
     }
 }

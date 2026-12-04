@@ -537,6 +537,9 @@ pub fn jpa_default_column_length() -> usize {
 
 pub(crate) const JPA_PACKAGES: &[&str] = &["jakarta.persistence", "javax.persistence"];
 
+/// Maximum tree-sitter AST recursion depth to prevent stack overflow on pathological inputs.
+pub(crate) const MAX_AST_DEPTH: usize = 256;
+
 pub(crate) fn resolve_jca_receiver(
     obj_text: Option<&str>,
     method: &str,
@@ -552,6 +555,9 @@ pub(crate) fn resolve_jca_receiver(
     ];
 
     if let Some(obj) = obj_text {
+        if method != "getInstance" {
+            return None;
+        }
         for &(cls, pkg) in JCA_CLASSES {
             if imports.matches_class(obj, &[pkg], cls) {
                 return Some((cls, pkg));
@@ -569,36 +575,44 @@ pub(crate) fn resolve_jca_receiver(
             }
         }
     }
-    for &(cls, pkg) in JCA_CLASSES {
-        if imports.static_wildcards.contains(&format!("{pkg}.{cls}")) {
-            return Some((cls, pkg));
+    if method == "getInstance" {
+        for &(cls, pkg) in JCA_CLASSES {
+            if imports.static_wildcards.contains(&format!("{pkg}.{cls}")) {
+                return Some((cls, pkg));
+            }
         }
     }
     None
 }
 
-pub(crate) fn is_auth0_algorithm_call(
+pub(crate) fn resolve_auth0_algorithm_method<'a>(
     obj_text: Option<&str>,
-    method: &str,
-    imports: &JvmImports,
-) -> bool {
+    method: &'a str,
+    imports: &'a JvmImports,
+) -> Option<&'a str> {
     if let Some(obj) = obj_text {
-        return imports.matches_class(obj, &["com.auth0.jwt.algorithms"], "Algorithm");
+        return imports
+            .matches_class(obj, &["com.auth0.jwt.algorithms"], "Algorithm")
+            .then_some(method);
     }
-    if let Some((owner, _)) = imports.static_members.get(method)
+    if let Some((owner, orig)) = imports.static_members.get(method)
         && owner == "com.auth0.jwt.algorithms.Algorithm"
     {
-        return true;
+        return Some(orig.as_str());
     }
     imports
         .static_wildcards
         .contains("com.auth0.jwt.algorithms.Algorithm")
+        .then_some(method)
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct JpaColumnAnnotation {
     pub name: Option<String>,
     pub length: Option<usize>,
+    /// True when `@Column(length = ...)` was explicitly present, even if its value could not be
+    /// statically resolved (e.g., external constant). Prevents false fallback to JPA's default 255.
+    pub length_specified: bool,
     pub column_definition: Option<String>,
 }
 
@@ -633,8 +647,9 @@ pub(crate) fn emit_jpa_column_fact(
         }
     }
 
-    // Per `compat/orm-defaults.toml`, `@Column.length` defaults to 255 for string-valued columns.
-    if effective_length.is_none() && storage == ColumnStorage::Text {
+    // Per `compat/orm-defaults.toml`, `@Column.length` defaults to 255 for string-valued columns
+    // when `length` is omitted. If `length = <unresolved>` was explicitly provided, do not assume 255.
+    if effective_length.is_none() && !col_ann.length_specified && storage == ColumnStorage::Text {
         effective_length = Some(jpa_default_column_length());
     }
 
@@ -642,20 +657,19 @@ pub(crate) fn emit_jpa_column_fact(
         return;
     };
 
-    let (column_name, hint, confidence) = if let Some(ref explicit_name) = col_ann.name {
-        if let Some((h, c)) = classify_crypto_column(explicit_name, table_name) {
-            (explicit_name.clone(), h, c)
-        } else if let Some((h, c)) = classify_crypto_column(field_name, table_name) {
-            (explicit_name.clone(), h, c)
-        } else {
-            return;
-        }
-    } else {
-        let Some((h, c)) = classify_crypto_column(field_name, table_name) else {
-            return;
-        };
-        (field_name.to_string(), h, c)
+    // Per JPA spec, empty `@Column(name = "")` falls back to the property name.
+    // When a non-empty explicit column name is supplied, classify strictly against that DB column
+    // name so negative exclusions (e.g., `@Column(name = "csrf_token")`) are honored.
+    let explicit_name = col_ann
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let target_col = explicit_name.unwrap_or(field_name);
+    let Some((hint, confidence)) = classify_crypto_column(target_col, table_name) else {
+        return;
     };
+    let column_name = target_col.to_string();
 
     let declared_type = declared_type_override.unwrap_or_else(|| match (storage, col_ann.length) {
         (ColumnStorage::Text, Some(n)) => format!("@Column(length = {n})"),
@@ -690,32 +704,46 @@ fn is_unbounded_jpa_column_def(upper: &str) -> bool {
         "TEXT"
             | "MEDIUMTEXT"
             | "LONGTEXT"
+            | "LONGVARCHAR"
             | "CLOB"
             | "NCLOB"
             | "BYTEA"
             | "BLOB"
             | "MEDIUMBLOB"
             | "LONGBLOB"
+            | "JSON"
+            | "JSONB"
+            | "CITEXT"
+            | "XML"
     )
 }
 
 fn parse_jpa_column_def_length(upper: &str) -> Option<usize> {
     for kw in [
         "CHARACTER VARYING",
+        "NVARCHAR2",
         "NVARCHAR",
+        "VARCHAR2",
         "VARCHAR",
+        "CHARACTER",
         "CHAR",
         "VARBINARY",
         "BINARY",
     ] {
-        if let Some(pos) = upper.find(kw) {
+        let mut search_from = 0;
+        while let Some(rel) = upper[search_from..].find(kw) {
+            let pos = search_from + rel;
+            let left_ok = pos == 0 || !upper.as_bytes()[pos - 1].is_ascii_alphanumeric();
             let after = upper[pos + kw.len()..].trim_start();
-            if let Some(inner) = after.strip_prefix('(')
+            if left_ok
+                && let Some(inner) = after.strip_prefix('(')
                 && let Some(end) = inner.find(')')
-                && let Ok(n) = inner[..end].trim().parse::<usize>()
+                && let Some(num_tok) = inner[..end].split_whitespace().next()
+                && let Ok(n) = num_tok.parse::<usize>()
             {
                 return Some(n);
             }
+            search_from = pos + kw.len();
         }
     }
     None
@@ -1025,5 +1053,77 @@ mod tests {
             Some("TLSv1.1,TLSv1.3".to_string())
         );
         assert_eq!(jpa_default_column_length(), 255);
+    }
+
+    #[test]
+    fn parses_jpa_column_definitions_unbounded_types_and_explicit_column_names() {
+        assert_eq!(
+            parse_jpa_column_def_length("VARCHAR2(4000 BYTE)"),
+            Some(4000)
+        );
+        assert_eq!(parse_jpa_column_def_length("NVARCHAR2(2048)"), Some(2048));
+        assert_eq!(parse_jpa_column_def_length("CHARACTER(128)"), Some(128));
+        assert_eq!(
+            parse_jpa_column_def_length("CHARACTER VARYING(512)"),
+            Some(512)
+        );
+        assert!(is_unbounded_jpa_column_def("JSONB"));
+        assert!(is_unbounded_jpa_column_def("JSON"));
+        assert!(is_unbounded_jpa_column_def("CITEXT"));
+        assert!(is_unbounded_jpa_column_def("XML"));
+        assert!(is_unbounded_jpa_column_def("LONGVARCHAR"));
+
+        // Explicit unresolved `length_specified` does NOT fall back to 255.
+        let mut store = FactStore::default();
+        emit_jpa_column_fact(
+            "auth_sessions",
+            "publicKey",
+            ColumnStorage::Text,
+            &JpaColumnAnnotation {
+                name: None,
+                length: None,
+                length_specified: true,
+                column_definition: None,
+            },
+            false,
+            SourceSpan::new("A.java", 1, 1, 1, 10),
+            &mut store,
+        );
+        assert!(store.schemas.is_empty());
+
+        // Explicit negative `@Column(name = "csrf_token")` is NOT bypassed by field name.
+        emit_jpa_column_fact(
+            "auth_sessions",
+            "accessToken",
+            ColumnStorage::Text,
+            &JpaColumnAnnotation {
+                name: Some("csrf_token".to_string()),
+                length: Some(64),
+                length_specified: true,
+                column_definition: None,
+            },
+            false,
+            SourceSpan::new("A.java", 2, 2, 1, 10),
+            &mut store,
+        );
+        assert!(store.schemas.is_empty());
+
+        // Empty `@Column(name = "")` falls back to field name cleanly.
+        emit_jpa_column_fact(
+            "auth_sessions",
+            "accessToken",
+            ColumnStorage::Text,
+            &JpaColumnAnnotation {
+                name: Some(String::new()),
+                length: None,
+                length_specified: false,
+                column_definition: None,
+            },
+            false,
+            SourceSpan::new("A.java", 3, 3, 1, 10),
+            &mut store,
+        );
+        assert_eq!(store.schemas.len(), 1);
+        assert_eq!(store.schemas[0].column_name, "accessToken");
     }
 }

@@ -94,19 +94,32 @@ pub(crate) fn parse_tool_versions(rel_path: &str, text: &str, store: &mut FactSt
     }
 }
 
+const KNOWN_JDK_VARIANT_PREFIXES: &[&str] = &[
+    "jdk-", "jre-", "hotspot-", "openj9-", "ce-", "ee-", "fx-", "crac-", "full-", "lite-",
+];
+
 fn normalize_version_file_token(raw: &str) -> Option<String> {
     let token = raw
         .trim()
         .trim_matches(['"', '\''])
         .split_whitespace()
         .next()?;
-    let lower = token.to_ascii_lowercase();
-    let stripped = KNOWN_JDK_VENDOR_PREFIXES
-        .iter()
-        .find_map(|prefix| lower.strip_prefix(prefix).map(|_| &token[prefix.len()..]))
-        .unwrap_or(token);
-    if stripped.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
-        Some(stripped.to_string())
+    let mut cur = token;
+    // Strip optional vendor prefix followed by optional variant prefix (e.g.
+    // `graalvm-jdk-21.0.4+8.1`, `adoptopenjdk-hotspot-21.0.1`, `temurin-jre-21`).
+    for _ in 0..3 {
+        let lower = cur.to_ascii_lowercase();
+        let next = KNOWN_JDK_VENDOR_PREFIXES
+            .iter()
+            .chain(KNOWN_JDK_VARIANT_PREFIXES.iter())
+            .find_map(|prefix| lower.strip_prefix(prefix).map(|_| &cur[prefix.len()..]));
+        match next {
+            Some(stripped) => cur = stripped,
+            None => break,
+        }
+    }
+    if cur.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+        Some(cur.to_string())
     } else {
         None
     }
@@ -156,6 +169,11 @@ mod tests {
             s3.runtimes[0].confidence,
             RuntimeConfidence::InferredFromBuildTarget
         );
+
+        let mut s4 = FactStore::default();
+        extract(".java-version", b"graalvm-jdk-21.0.4+8.1\n", &mut s4);
+        assert_eq!(s4.runtimes.len(), 1);
+        assert_eq!(s4.runtimes[0].version_raw, "21.0.4+8.1");
     }
 
     #[test]

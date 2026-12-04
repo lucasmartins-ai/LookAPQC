@@ -2,6 +2,8 @@ use crate::model::{
     DiagnosticKind, FactStore, ProxyDirective, ProxyFact, ProxySystem, ScanDiagnostic, SourceSpan,
 };
 
+const MAX_INLINE_MAP_DEPTH: usize = 8;
+
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         store.diagnostics.push(ScanDiagnostic {
@@ -51,6 +53,13 @@ fn extract_spring_properties(rel_path: &str, text: &str, store: &mut FactStore) 
     }
 }
 
+struct PendingBlockScalar {
+    parent_indent: usize,
+    /// When `Some`, this block scalar belongs to a tracked Spring header-limit key.
+    tracked_key: Option<(String, u32, u32)>,
+    captured_value: Option<String>,
+}
+
 fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
     if let Some(reason) = find_yaml_syntax_break(text) {
         store.diagnostics.push(ScanDiagnostic {
@@ -63,10 +72,28 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
     }
 
     let mut stack: Vec<(usize, String)> = Vec::new();
-    let mut block_scalar_indent: Option<usize> = None;
+    let mut pending_block: Option<PendingBlockScalar> = None;
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = (idx + 1) as u32;
+
+        if let Some(ref mut blk) = pending_block {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let indent = raw_line.len() - raw_line.trim_start().len();
+            if indent > blk.parent_indent {
+                if blk.tracked_key.is_some() && blk.captured_value.is_none() {
+                    blk.captured_value = Some(trimmed.to_string());
+                }
+                continue;
+            }
+            if let Some(finished) = pending_block.take() {
+                flush_block_scalar(rel_path, finished, store);
+            }
+        }
+
         let uncommented = strip_yaml_comment(raw_line);
         let trimmed_end = uncommented.trim_end();
         let trimmed = trimmed_end.trim_start();
@@ -76,13 +103,6 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
         }
 
         let indent = raw_line.len() - raw_line.trim_start().len();
-
-        if let Some(bs_indent) = block_scalar_indent {
-            if indent > bs_indent {
-                continue;
-            }
-            block_scalar_indent = None;
-        }
 
         if indent == 0 && (trimmed == "---" || trimmed == "...") {
             stack.clear();
@@ -113,18 +133,39 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
             continue;
         }
 
+        let mut parts: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
+        parts.push(&key);
+        let full_key = parts.join(".");
+
         if val.is_empty() {
             stack.push((indent, key));
             continue;
         }
-        if matches!(val, "|" | ">" | "|-" | ">-" | "|+" | ">+") {
-            block_scalar_indent = Some(indent);
+        if is_yaml_block_scalar_header(val) {
+            let tracked = if is_spring_header_limit_key(&full_key) {
+                Some((full_key, line_no, raw_line.len().max(1) as u32))
+            } else {
+                None
+            };
+            pending_block = Some(PendingBlockScalar {
+                parent_indent: indent,
+                tracked_key: tracked,
+                captured_value: None,
+            });
             continue;
         }
-
-        let mut parts: Vec<&str> = stack.iter().map(|(_, k)| k.as_str()).collect();
-        parts.push(&key);
-        let full_key = parts.join(".");
+        if val.starts_with('{') && val.ends_with('}') {
+            extract_inline_yaml_map(
+                rel_path,
+                &full_key,
+                val,
+                line_no,
+                raw_line.len().max(1) as u32,
+                0,
+                store,
+            );
+            continue;
+        }
 
         if is_spring_header_limit_key(&full_key)
             && let Some(bytes) = parse_spring_data_size(val)
@@ -140,32 +181,239 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
             });
         }
     }
+
+    if let Some(finished) = pending_block {
+        flush_block_scalar(rel_path, finished, store);
+    }
 }
 
+fn flush_block_scalar(rel_path: &str, blk: PendingBlockScalar, store: &mut FactStore) {
+    if let (Some((full_key, line_no, end_col)), Some(val)) = (blk.tracked_key, blk.captured_value)
+        && let Some(bytes) = parse_spring_data_size(&val)
+    {
+        store.proxies.push(ProxyFact {
+            system: ProxySystem::SpringBoot,
+            scope_path: scope_path_from_key(&full_key),
+            directive: ProxyDirective::MaxRequestHeaderBytes,
+            values: vec![clean_scalar(&val)],
+            effective_header_limit_bytes: Some(bytes),
+            span: SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
+        });
+    }
+}
+
+fn extract_inline_yaml_map(
+    rel_path: &str,
+    prefix: &str,
+    flow_map: &str,
+    line_no: u32,
+    end_col: u32,
+    depth: usize,
+    store: &mut FactStore,
+) {
+    if depth >= MAX_INLINE_MAP_DEPTH {
+        return;
+    }
+    let Some(inner) = flow_map
+        .trim()
+        .strip_prefix('{')
+        .and_then(|s| s.strip_suffix('}'))
+    else {
+        return;
+    };
+
+    for entry in split_yaml_flow_entries(inner) {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = split_yaml_kv(entry) else {
+            continue;
+        };
+        let k = clean_scalar(raw_k);
+        let v = raw_v.trim();
+        if k.is_empty() || v.is_empty() {
+            continue;
+        }
+        let full_key = if prefix.is_empty() {
+            k
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if v.starts_with('{') && v.ends_with('}') {
+            extract_inline_yaml_map(rel_path, &full_key, v, line_no, end_col, depth + 1, store);
+        } else if is_spring_header_limit_key(&full_key)
+            && let Some(bytes) = parse_spring_data_size(v)
+        {
+            store.proxies.push(ProxyFact {
+                system: ProxySystem::SpringBoot,
+                scope_path: scope_path_from_key(&full_key),
+                directive: ProxyDirective::MaxRequestHeaderBytes,
+                values: vec![clean_scalar(v)],
+                effective_header_limit_bytes: Some(bytes),
+                span: SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
+            });
+        }
+    }
+}
+
+fn split_yaml_flow_entries(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        match b {
+            b'"' if is_yaml_quote_open_pos(bytes, i) => in_double = true,
+            b'\'' if is_yaml_quote_open_pos(bytes, i) => in_single = true,
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if brace_depth == 0 && bracket_depth == 0 => {
+                out.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&inner[start..]);
+    out
+}
+
+/// Splits a Java `.properties` line on `=`, `:`, or whitespace per `java.util.Properties`.
 fn split_property_kv(line: &str) -> Option<(&str, &str)> {
-    let idx = line.find(['=', ':'])?;
-    Some((&line[..idx], &line[idx + 1..]))
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if b == b'=' || b == b':' {
+            return Some((&line[..i], &line[i + 1..]));
+        }
+        if b == b' ' || b == b'\t' {
+            let key = &line[..i];
+            let mut rest = line[i..].trim_start();
+            if let Some(after_sep) = rest.strip_prefix('=').or_else(|| rest.strip_prefix(':')) {
+                rest = after_sep;
+            }
+            return Some((key, rest));
+        }
+        i += 1;
+    }
+    None
 }
 
 fn split_yaml_kv(content: &str) -> Option<(&str, &str)> {
     let bytes = content.as_bytes();
     let mut in_single = false;
     let mut in_double = false;
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut escaped = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
         match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b':' if !in_single && !in_double => {
-                let next_is_boundary =
-                    idx + 1 == bytes.len() || bytes[idx + 1].is_ascii_whitespace();
+            b'\'' if is_yaml_quote_open_pos(bytes, i) => in_single = true,
+            b'"' if is_yaml_quote_open_pos(bytes, i) => in_double = true,
+            b':' => {
+                let next_is_boundary = i + 1 == bytes.len() || bytes[i + 1].is_ascii_whitespace();
                 if next_is_boundary {
-                    return Some((&content[..idx], &content[idx + 1..]));
+                    return Some((&content[..i], &content[i + 1..]));
                 }
             }
             _ => {}
         }
+        i += 1;
     }
     None
+}
+
+fn is_yaml_block_scalar_header(val: &str) -> bool {
+    let t = val.trim();
+    let Some(rest) = t.strip_prefix('|').or_else(|| t.strip_prefix('>')) else {
+        return false;
+    };
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for ch in rest.chars() {
+        match ch {
+            '+' | '-' if !saw_chomp => saw_chomp = true,
+            '1'..='9' if !saw_indent => saw_indent = true,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn is_yaml_quote_open_pos(bytes: &[u8], idx: usize) -> bool {
+    idx == 0
+        || matches!(
+            bytes[idx - 1],
+            b' ' | b'\t' | b':' | b',' | b'[' | b'{' | b'-'
+        )
 }
 
 fn is_spring_header_limit_key(dotted_key: &str) -> bool {
@@ -201,8 +449,9 @@ fn scope_path_from_key(dotted_key: &str) -> Vec<String> {
     parts
 }
 
-/// Parses Spring Boot `DataSize` values (`8KB`, `16384`, `1MB`, `32KB`, `8192B`).
-/// Uses binary kilobytes (1 KB = 1024 B) matching `org.springframework.util.unit.DataSize`.
+/// Parses Spring Boot `DataSize` values (`8KB`, `16384`, `1MB`, `32KB`, `8192B`, `1GB`, `1TB`).
+/// Matches `org.springframework.util.unit.DataSize` units (`B`, `KB`, `MB`, `GB`, `TB`, binary
+/// 1024 multiples) and enforces Java signed 64-bit `long` bounds (`<= i64::MAX`).
 pub(crate) fn parse_spring_data_size(raw: &str) -> Option<usize> {
     let cleaned = clean_scalar(raw);
     if cleaned.is_empty() {
@@ -214,19 +463,24 @@ pub(crate) fn parse_spring_data_size(raw: &str) -> Option<usize> {
         return None;
     }
 
-    let num = cleaned[..digit_len].parse::<usize>().ok()?;
+    let num = cleaned[..digit_len].parse::<u128>().ok()?;
     if num == 0 {
         return None;
     }
     let unit = cleaned[digit_len..].trim().to_ascii_lowercase();
-    let mult: usize = match unit.as_str() {
+    let mult: u128 = match unit.as_str() {
         "" | "b" => 1,
-        "k" | "kb" | "kib" => 1_024,
-        "m" | "mb" | "mib" => 1_024 * 1_024,
-        "g" | "gb" | "gib" => 1_024 * 1_024 * 1_024,
+        "kb" => 1_024,
+        "mb" => 1_024 * 1_024,
+        "gb" => 1_024 * 1_024 * 1_024,
+        "tb" => 1_024 * 1_024 * 1_024 * 1_024,
         _ => return None,
     };
-    num.checked_mul(mult)
+    let total = num.checked_mul(mult)?;
+    if total > i64::MAX as u128 {
+        return None;
+    }
+    usize::try_from(total).ok()
 }
 
 fn clean_scalar(val: &str) -> String {
@@ -243,19 +497,46 @@ fn clean_scalar(val: &str) -> String {
 fn strip_yaml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    let mut escaped = false;
     let bytes = line.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
         match b {
-            b'\'' if !in_double => in_single = !in_single,
-            b'"' if !in_single => in_double = !in_double,
-            b'#' if !in_single
-                && !in_double
-                && (idx == 0 || bytes[idx - 1].is_ascii_whitespace()) =>
-            {
-                return &line[..idx];
+            b'\'' if is_yaml_quote_open_pos(bytes, i) => in_single = true,
+            b'"' if is_yaml_quote_open_pos(bytes, i) => in_double = true,
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => {
+                return &line[..i];
             }
             _ => {}
         }
+        i += 1;
     }
     line
 }
@@ -282,27 +563,51 @@ fn find_yaml_syntax_break(text: &str) -> Option<&'static str> {
         }
 
         let clean = strip_yaml_comment(raw_line);
+        let bytes = clean.as_bytes();
         let mut in_single = false;
         let mut in_double = false;
         let mut escaped = false;
-        for b in clean.bytes() {
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
             if escaped {
                 escaped = false;
+                i += 1;
                 continue;
             }
+            if in_double {
+                if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_double = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_single {
+                if b == b'\'' {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                        i += 2;
+                        continue;
+                    }
+                    in_single = false;
+                }
+                i += 1;
+                continue;
+            }
+
             match b {
-                b'\\' if in_double => escaped = true,
-                b'\'' if !in_double => in_single = !in_single,
-                b'"' if !in_single => in_double = !in_double,
-                b'[' if !in_single && !in_double => bracket_depth += 1,
-                b']' if !in_single && !in_double => {
+                b'\'' if is_yaml_quote_open_pos(bytes, i) => in_single = true,
+                b'"' if is_yaml_quote_open_pos(bytes, i) => in_double = true,
+                b'[' => bracket_depth += 1,
+                b']' => {
                     bracket_depth -= 1;
                     if bracket_depth < 0 {
                         return Some("unbalanced brackets");
                     }
                 }
-                b'{' if !in_single && !in_double => brace_depth += 1,
-                b'}' if !in_single && !in_double => {
+                b'{' => brace_depth += 1,
+                b'}' => {
                     brace_depth -= 1;
                     if brace_depth < 0 {
                         return Some("unbalanced braces");
@@ -310,13 +615,14 @@ fn find_yaml_syntax_break(text: &str) -> Option<&'static str> {
                 }
                 _ => {}
             }
+            i += 1;
         }
         if in_single || in_double {
             return Some("unterminated quoted string");
         }
 
         if let Some((_, val)) = split_yaml_kv(clean.trim())
-            && matches!(val.trim(), "|" | ">" | "|-" | ">-" | "|+" | ">+")
+            && is_yaml_block_scalar_header(val)
         {
             block_scalar_indent = Some(indent);
         }
@@ -443,5 +749,43 @@ server:
         extract("application.yml", unrelated.as_bytes(), &mut ok_store);
         assert!(ok_store.proxies.is_empty());
         assert!(ok_store.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn handles_spring_yaml_edge_cases_properties_whitespace_and_datasize_bounds() {
+        // Whitespace-separated Java properties + strict Spring DataUnit + Java long bound.
+        let props = r#"
+server.max-http-request-header-size 8KB
+server.tomcat.max-http-request-header-size=8KiB
+server.max-http-header-size=8589934592GB
+"#;
+        let mut pstore = FactStore::default();
+        extract("application.properties", props.as_bytes(), &mut pstore);
+        assert_eq!(pstore.proxies.len(), 1, "{:?}", pstore.proxies);
+        assert_eq!(pstore.proxies[0].effective_header_limit_bytes, Some(8_192));
+
+        // Escaped quotes, apostrophes in plain scalars, `|2-` block scalar with `[`,
+        // block-scalar header limit, and inline flow mapping.
+        let yml = r#"
+app:
+  description: Don't panic
+  note: "a \" # b"
+  raw: |2-
+    [unbalanced inside literal block
+server:
+  max-http-request-header-size: |-
+    8KB
+---
+server: {max-http-request-header-size: 16KB}
+"#;
+        let mut ystore = FactStore::default();
+        extract("application.yml", yml.as_bytes(), &mut ystore);
+        assert!(ystore.diagnostics.is_empty(), "{:?}", ystore.diagnostics);
+        let bytes: Vec<Option<usize>> = ystore
+            .proxies
+            .iter()
+            .map(|p| p.effective_header_limit_bytes)
+            .collect();
+        assert_eq!(bytes, vec![Some(8_192), Some(16_384)]);
     }
 }

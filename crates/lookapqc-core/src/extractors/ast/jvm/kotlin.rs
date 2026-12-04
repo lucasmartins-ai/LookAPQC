@@ -3,13 +3,15 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 use crate::extractors::ast::jvm::{
-    JPA_PACKAGES, JpaColumnAnnotation, JvmImports, JwtLibraryKind, classify_jca, classify_jwt_alg,
-    classify_protocol_pin, emit_jpa_column_fact, is_auth0_algorithm_call, resolve_jca_receiver,
+    JPA_PACKAGES, JpaColumnAnnotation, JvmImports, JwtLibraryKind, MAX_AST_DEPTH, classify_jca,
+    classify_jwt_alg, classify_protocol_pin, emit_jpa_column_fact, resolve_auth0_algorithm_method,
+    resolve_jca_receiver,
 };
 use crate::extractors::ast::{
     classify_cookie_token_signal, detect_obsolete_draft, node_text, parse_tree, span_for_node,
     unquote_string,
 };
+use crate::extractors::manifests::gradle::strip_c_style_comments;
 use crate::model::{
     ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
     ScanDiagnostic,
@@ -19,6 +21,7 @@ use crate::model::{
 struct KotlinConsts {
     strings: HashMap<String, String>,
     string_arrays: HashMap<String, Vec<String>>,
+    ints: HashMap<String, usize>,
 }
 
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
@@ -46,7 +49,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let mut imports = JvmImports::default();
     let mut consts = KotlinConsts::default();
     let mut class_stack = Vec::new();
-    collect_kotlin_context(root, text, &mut class_stack, &mut imports, &mut consts);
+    collect_kotlin_context(root, text, 0, &mut class_stack, &mut imports, &mut consts);
 
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     let mut walk_classes = Vec::new();
@@ -56,6 +59,7 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         root,
         rel_path,
         text,
+        0,
         &imports,
         &consts,
         &mut walk_classes,
@@ -69,20 +73,26 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
 fn collect_kotlin_context(
     node: Node<'_>,
     src: &str,
+    depth: usize,
     class_stack: &mut Vec<String>,
     imports: &mut JvmImports,
     consts: &mut KotlinConsts,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
     match node.kind() {
         "package_header" => {
-            let raw = node_text(node, src).trim();
-            let pkg = raw
+            let cleaned = strip_c_style_comments(node_text(node, src));
+            let raw = cleaned.trim();
+            let pkg: String = raw
                 .strip_prefix("package")
                 .unwrap_or(raw)
                 .trim_end_matches(';')
-                .trim();
+                .split_whitespace()
+                .collect();
             if !pkg.is_empty() {
-                imports.package_name = Some(pkg.to_string());
+                imports.package_name = Some(pkg);
             }
         }
         "import" => {
@@ -97,7 +107,7 @@ fn collect_kotlin_context(
             }
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
-                collect_kotlin_context(child, src, class_stack, imports, consts);
+                collect_kotlin_context(child, src, depth + 1, class_stack, imports, consts);
             }
             if name.is_some() {
                 class_stack.pop();
@@ -107,20 +117,25 @@ fn collect_kotlin_context(
         "property_declaration" => {
             collect_kotlin_val_const(node, src, class_stack, consts);
         }
+        "function_declaration" | "lambda_literal" | "anonymous_initializer" => {
+            // Do not hoist function-local `val` declarations into file-wide constant maps.
+            return;
+        }
         _ => {}
     }
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        collect_kotlin_context(child, src, class_stack, imports, consts);
+        collect_kotlin_context(child, src, depth + 1, class_stack, imports, consts);
     }
 }
 
 fn parse_kotlin_import(raw: &str, imports: &mut JvmImports) {
-    let trimmed = raw
+    let cleaned = strip_c_style_comments(raw);
+    let trimmed = cleaned
         .trim()
         .strip_prefix("import")
-        .unwrap_or(raw.trim())
+        .unwrap_or(cleaned.trim())
         .trim_end_matches(';')
         .trim();
     if trimmed.is_empty() {
@@ -128,10 +143,10 @@ fn parse_kotlin_import(raw: &str, imports: &mut JvmImports) {
     }
 
     if let Some((path, alias)) = trimmed.split_once(" as ") {
-        let path_clean = path.trim();
+        let path_clean: String = path.split_whitespace().collect();
         let alias_clean = alias.trim();
         if !path_clean.is_empty() && !alias_clean.is_empty() {
-            imports.add_single(path_clean, Some(alias_clean));
+            imports.add_single(&path_clean, Some(alias_clean));
             if let Some((owner, member)) = path_clean.rsplit_once('.') {
                 imports.add_static_member(owner, member, Some(alias_clean));
             }
@@ -139,12 +154,13 @@ fn parse_kotlin_import(raw: &str, imports: &mut JvmImports) {
         return;
     }
 
-    if let Some(prefix) = trimmed.strip_suffix(".*") {
+    let compact: String = trimmed.split_whitespace().collect();
+    if let Some(prefix) = compact.strip_suffix(".*") {
         imports.add_wildcard(prefix);
         imports.add_static_wildcard(prefix);
     } else {
-        imports.add_single(trimmed, None);
-        if let Some((owner, member)) = trimmed.rsplit_once('.') {
+        imports.add_single(&compact, None);
+        if let Some((owner, member)) = compact.rsplit_once('.') {
             imports.add_static_member(owner, member, None);
         }
     }
@@ -206,6 +222,15 @@ fn collect_kotlin_val_const(
         if let Some(cls) = class_stack.last() {
             consts.string_arrays.insert(format!("{cls}.{name}"), items);
         }
+    } else if let Ok(n) = node_text(expr, src)
+        .trim()
+        .replace('_', "")
+        .parse::<usize>()
+    {
+        consts.ints.insert(name.clone(), n);
+        if let Some(cls) = class_stack.last() {
+            consts.ints.insert(format!("{cls}.{name}"), n);
+        }
     }
 }
 
@@ -214,6 +239,7 @@ fn walk_kotlin_node(
     node: Node<'_>,
     rel_path: &str,
     src: &str,
+    depth: usize,
     imports: &JvmImports,
     consts: &KotlinConsts,
     class_stack: &mut Vec<String>,
@@ -222,6 +248,9 @@ fn walk_kotlin_node(
     seen_drafts: &mut HashSet<(u32, &'static str)>,
     store: &mut FactStore,
 ) {
+    if depth >= MAX_AST_DEPTH {
+        return;
+    }
     match node.kind() {
         "class_declaration" | "object_declaration" => {
             let name = node
@@ -240,6 +269,7 @@ fn walk_kotlin_node(
                     child,
                     rel_path,
                     src,
+                    depth + 1,
                     imports,
                     consts,
                     class_stack,
@@ -267,6 +297,7 @@ fn walk_kotlin_node(
                     child,
                     rel_path,
                     src,
+                    depth + 1,
                     imports,
                     consts,
                     class_stack,
@@ -353,6 +384,7 @@ fn walk_kotlin_node(
             child,
             rel_path,
             src,
+            depth + 1,
             imports,
             consts,
             class_stack,
@@ -459,10 +491,9 @@ fn inspect_kotlin_call(
         return;
     }
 
-    // 1. JCA / JSSE `getInstance(...)`
-    if method == "getInstance" {
-        if let Some((jca_class, default_lib)) = resolve_jca_receiver(obj_text, method, imports)
-            && let Some(first_arg) = args.first()
+    // 1. JCA / JSSE `getInstance(...)` (including static/aliased imports)
+    if let Some((jca_class, default_lib)) = resolve_jca_receiver(obj_text, method, imports) {
+        if let Some(first_arg) = args.first()
             && let Some(alg) = resolve_kotlin_string(*first_arg, src, consts)
             && let Some(classif) = classify_jca(jca_class, &alg)
         {
@@ -526,15 +557,19 @@ fn inspect_kotlin_call(
         return;
     }
 
-    // 3. JSSE KEX pin `setNamedGroups(...)`
+    // 3. JSSE KEX pin `setNamedGroups(...)` (`null` resets to JVM default)
     if method == "setNamedGroups"
         && imports.has_package_prefix("javax.net.ssl")
         && let Some(arg0) = args.first()
     {
+        let raw_arg = node_text(*arg0, src).trim();
+        if arg0.kind() == "null_literal" || raw_arg == "null" {
+            return;
+        }
         let alg = extract_kotlin_string_array(*arg0, src, consts)
             .filter(|items| !items.is_empty())
             .map(|items| items.join(","))
-            .unwrap_or_else(|| node_text(*arg0, src).trim().to_string());
+            .unwrap_or_else(|| raw_arg.to_string());
         if !alg.is_empty() {
             store.cryptos.push(CryptoFact {
                 language: Language::Kotlin,
@@ -638,13 +673,13 @@ fn inspect_kotlin_call(
     }
 
     // 7. Auth0 `Algorithm.RSA256(...)` / `ECDSA256(...)`
-    if is_auth0_algorithm_call(obj_text, method, imports)
-        && let Some(alg) = classify_jwt_alg(JwtLibraryKind::Auth0, method)
+    if let Some(orig_method) = resolve_auth0_algorithm_method(obj_text, method, imports)
+        && let Some(alg) = classify_jwt_alg(JwtLibraryKind::Auth0, orig_method)
     {
         store.cryptos.push(CryptoFact {
             language: Language::Kotlin,
             library: JwtLibraryKind::Auth0.canonical_library().to_string(),
-            api_symbol: format!("Algorithm.{method}"),
+            api_symbol: format!("Algorithm.{orig_method}"),
             algorithm: alg,
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
@@ -745,10 +780,14 @@ fn inspect_kotlin_assignment(
     let rhs = children[1];
 
     if lhs.ends_with(".namedGroups") {
+        let raw_rhs = node_text(rhs, src).trim();
+        if rhs.kind() == "null_literal" || raw_rhs == "null" {
+            return;
+        }
         let alg = extract_kotlin_string_array(rhs, src, consts)
             .filter(|items| !items.is_empty())
             .map(|items| items.join(","))
-            .unwrap_or_else(|| node_text(rhs, src).trim().to_string());
+            .unwrap_or_else(|| raw_rhs.to_string());
         if !alg.is_empty() {
             store.cryptos.push(CryptoFact {
                 language: Language::Kotlin,
@@ -796,12 +835,14 @@ fn extract_kotlin_jpa_table_name(
         if imports.matches_class(&ann_name, JPA_PACKAGES, "Table") {
             if let Some(args) = args_opt
                 && let Some(n) = extract_kotlin_named_string_arg(args, "name", src, consts)
+                    .filter(|s| !s.trim().is_empty())
             {
                 table_name = Some(n);
             }
         } else if imports.matches_class(&ann_name, JPA_PACKAGES, "Entity")
             && let Some(args) = args_opt
             && let Some(n) = extract_kotlin_named_string_arg(args, "name", src, consts)
+                .filter(|s| !s.trim().is_empty())
         {
             entity_name = Some(n);
         }
@@ -902,7 +943,8 @@ fn inspect_kotlin_jpa_annotations_and_emit(
             has_column = true;
             if let Some(args) = args_opt {
                 col_ann.name = extract_kotlin_named_string_arg(args, "name", src, consts);
-                col_ann.length = extract_kotlin_named_usize_arg(args, "length", src);
+                col_ann.length_specified = find_kotlin_named_arg(args, "length", src).is_some();
+                col_ann.length = extract_kotlin_named_usize_arg(args, "length", src, consts);
                 col_ann.column_definition =
                     extract_kotlin_named_string_arg(args, "columnDefinition", src, consts);
             }
@@ -980,17 +1022,20 @@ fn parse_kotlin_annotation_head<'a>(
     if name.is_empty() {
         return None;
     }
-    let args = find_descendant_by_kind(ann, "value_arguments");
+    let args = find_descendant_by_kind(ann, "value_arguments", 0);
     Some((name, args))
 }
 
-fn find_descendant_by_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+fn find_descendant_by_kind<'a>(node: Node<'a>, kind: &str, depth: usize) -> Option<Node<'a>> {
+    if depth >= MAX_AST_DEPTH {
+        return None;
+    }
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
         if child.kind() == kind {
             return Some(child);
         }
-        if let Some(found) = find_descendant_by_kind(child, kind) {
+        if let Some(found) = find_descendant_by_kind(child, kind, depth + 1) {
             return Some(found);
         }
     }
@@ -1025,10 +1070,18 @@ fn extract_kotlin_named_string_arg(
     resolve_kotlin_string(val, src, consts)
 }
 
-fn extract_kotlin_named_usize_arg(args_node: Node<'_>, key: &str, src: &str) -> Option<usize> {
+fn extract_kotlin_named_usize_arg(
+    args_node: Node<'_>,
+    key: &str,
+    src: &str,
+    consts: &KotlinConsts,
+) -> Option<usize> {
     let val = find_kotlin_named_arg(args_node, key, src)?;
-    let raw = node_text(val, src).trim().replace('_', "");
-    raw.parse::<usize>().ok()
+    let raw = node_text(val, src).trim();
+    if let Ok(n) = raw.replace('_', "").parse::<usize>() {
+        return Some(n);
+    }
+    consts.ints.get(raw).copied()
 }
 
 fn split_kotlin_callee<'a>(callee: Node<'_>, src: &'a str) -> (Option<&'a str>, &'a str) {
@@ -1069,7 +1122,7 @@ fn unquote_kotlin_string_node(node: Node<'_>, src: &str) -> Option<String> {
         return None;
     }
     // Reject interpolated strings (`"prefix $var"`).
-    if find_descendant_by_kind(node, "interpolation").is_some() {
+    if find_descendant_by_kind(node, "interpolation", 0).is_some() {
         return None;
     }
     let raw = node_text(node, src).trim();
@@ -1393,5 +1446,70 @@ class HealthController {
                 .iter()
                 .any(|d| d.kind == DiagnosticKind::ParseError)
         );
+    }
+
+    #[test]
+    fn hardens_kotlin_aliased_static_null_named_groups_const_jpa_and_local_scoping() {
+        let kt = r#"
+package /* header */ com.acme.kthardened
+
+import java.security.KeyPairGenerator.getInstance as kpgGet
+import javax.net.ssl.SSLParameters
+import jakarta.persistence.Column
+import jakarta.persistence.Entity
+import jakarta.persistence.Table
+
+const val KEY_LEN = 4096
+const val SIGN_ALG = "RSA"
+
+@Entity
+@Table(name = "")
+data class HardenedKt(
+    @Column(length = KEY_LEN)
+    val publicKey: String,
+    @Column(length = EXTERNAL_LEN)
+    val accessToken: String,
+    @Column(name = "csrf_token", length = 64)
+    val refreshToken: String
+) {
+    fun reset(params: SSLParameters) {
+        params.setNamedGroups(null)
+        params.namedGroups = null
+    }
+
+    fun callAliased() {
+        val SIGN_ALG = "IgnoredLocal"
+        kpgGet(SIGN_ALG)
+    }
+}
+"#;
+        let mut store = FactStore::default();
+        extract("HardenedKt.kt", kt.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        assert!(
+            !store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "SSLParameters.setNamedGroups"),
+            "null namedGroups must not emit pin: {:?}",
+            store.cryptos
+        );
+
+        let rsa = store
+            .cryptos
+            .iter()
+            .find(|c| c.algorithm == "RSA")
+            .expect("expected aliased static kpgGet(SIGN_ALG) -> RSA");
+        assert_eq!(rsa.api_symbol, "KeyPairGenerator.getInstance");
+        assert_eq!(
+            rsa.enclosing_symbol.as_deref(),
+            Some("com.acme.kthardened.HardenedKt#callAliased")
+        );
+
+        assert_eq!(store.schemas.len(), 1, "{:?}", store.schemas);
+        assert_eq!(store.schemas[0].table_name, "HardenedKt");
+        assert_eq!(store.schemas[0].column_name, "publicKey");
+        assert_eq!(store.schemas[0].max_length, Some(4096));
     }
 }

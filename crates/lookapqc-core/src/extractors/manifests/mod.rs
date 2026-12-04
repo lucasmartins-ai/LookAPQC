@@ -86,6 +86,10 @@ pub(crate) fn is_tracked_jvm_dependency(group_id: &str, artifact_id: &str) -> bo
     if g == "org.springframework.boot" && (a == "spring-boot" || a.starts_with("spring-boot-")) {
         return true;
     }
+    // Spring Security OAuth2 JOSE (`NimbusJwtEncoder` / `JwsHeader`)
+    if g == "org.springframework.security" && a == "spring-security-oauth2-jose" {
+        return true;
+    }
 
     false
 }

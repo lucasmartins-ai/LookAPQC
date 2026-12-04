@@ -27,13 +27,18 @@ pub fn extract(rel_path: &str, bytes: &[u8], kind: FileKind, store: &mut FactSto
 }
 
 fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
-    let mut args: HashMap<String, String> = HashMap::new();
+    // Global ARGs (declared before the first `FROM`) govern `FROM` lines; stage-local ARGs
+    // reset on each `FROM` and govern in-stage `ENV` / shell-form `ENTRYPOINT` / `CMD`.
+    let mut global_args: HashMap<String, String> = HashMap::new();
+    let mut stage_args: HashMap<String, String> = HashMap::new();
+    let mut stage_aliases: HashMap<String, u32> = HashMap::new();
     let mut stage_facts: Vec<RuntimeFact> = Vec::new();
     let mut openssl_hints: Vec<RuntimeFact> = Vec::new();
     let mut godebug_disabled_by_stage: HashMap<u32, SourceSpan> = HashMap::new();
     let mut jvm_env_pins: BTreeMap<(u32, String), (String, SourceSpan)> = BTreeMap::new();
     let mut jvm_entrypoint_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
     let mut jvm_cmd_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
+    let mut entrypoint_blocks_cmd: HashMap<u32, bool> = HashMap::new();
     let mut current_stage: u32 = 0;
 
     for (line_num, joined) in logical_lines_with_continuation(text) {
@@ -50,23 +55,93 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
         if instr.eq_ignore_ascii_case("ARG") {
             let rest = trimmed[instr.len()..].trim();
             if let Some((k, v)) = rest.split_once('=') {
-                args.insert(
-                    k.trim().to_string(),
-                    v.trim().trim_matches('"').trim_matches('\'').to_string(),
-                );
+                let key = k.trim().to_string();
+                let val = v.trim().trim_matches('"').trim_matches('\'').to_string();
+                if current_stage == 0 {
+                    global_args.insert(key, val);
+                } else {
+                    stage_args.insert(key, val);
+                }
+            } else if current_stage > 0 {
+                let key = rest.trim();
+                if let Some(global_val) = global_args.get(key) {
+                    stage_args.insert(key.to_string(), global_val.clone());
+                }
             }
         } else if instr.eq_ignore_ascii_case("FROM") {
             current_stage = current_stage.saturating_add(1);
+            stage_args.clear();
             let mut image_token: Option<&str> = None;
+            let mut stage_alias: Option<String> = None;
+            let mut saw_as = false;
             for tok in parts {
-                if tok.starts_with("--") {
-                    continue;
+                if image_token.is_none() {
+                    if tok.starts_with("--") {
+                        continue;
+                    }
+                    image_token = Some(tok);
+                } else if saw_as {
+                    stage_alias = Some(tok.to_ascii_lowercase());
+                    break;
+                } else if tok.eq_ignore_ascii_case("AS") {
+                    saw_as = true;
                 }
-                image_token = Some(tok);
-                break;
+            }
+            if let Some(alias) = stage_alias {
+                stage_aliases.insert(alias, current_stage);
             }
             if let Some(raw_img) = image_token {
-                let resolved = substitute_args(raw_img, &args);
+                let resolved = substitute_args(raw_img, &global_args);
+                let resolved_lower = resolved.to_ascii_lowercase();
+                if let Some(&parent_stage) = stage_aliases.get(&resolved_lower)
+                    && parent_stage < current_stage
+                {
+                    let inherited_facts: Vec<RuntimeFact> = stage_facts
+                        .iter()
+                        .filter(|f| f.stage_index == parent_stage)
+                        .cloned()
+                        .map(|mut f| {
+                            f.stage_index = current_stage;
+                            f
+                        })
+                        .collect();
+                    stage_facts.extend(inherited_facts);
+
+                    let inherited_hints: Vec<RuntimeFact> = openssl_hints
+                        .iter()
+                        .filter(|f| f.stage_index == parent_stage)
+                        .cloned()
+                        .map(|mut f| {
+                            f.stage_index = current_stage;
+                            f
+                        })
+                        .collect();
+                    openssl_hints.extend(inherited_hints);
+
+                    if let Some(gd_span) = godebug_disabled_by_stage.get(&parent_stage).cloned() {
+                        godebug_disabled_by_stage.insert(current_stage, gd_span);
+                    }
+                    let inherited_env_pins: Vec<(String, (String, SourceSpan))> = jvm_env_pins
+                        .iter()
+                        .filter(|((st, _), _)| *st == parent_stage)
+                        .map(|((_, var), val)| (var.clone(), val.clone()))
+                        .collect();
+                    for (var, val) in inherited_env_pins {
+                        jvm_env_pins.insert((current_stage, var), val);
+                    }
+                    if let Some(ep) = jvm_entrypoint_pins.get(&parent_stage).cloned() {
+                        jvm_entrypoint_pins.insert(current_stage, ep);
+                    }
+                    if let Some(blocks) = entrypoint_blocks_cmd.get(&parent_stage).copied() {
+                        entrypoint_blocks_cmd.insert(current_stage, blocks);
+                    }
+                    if let Some(cmd) = jvm_cmd_pins.get(&parent_stage).cloned() {
+                        jvm_cmd_pins.insert(current_stage, cmd);
+                    }
+                    continue;
+                }
+
+                let has_digest = resolved.contains('@');
                 let normalized = strip_registry_and_digest(&resolved);
                 let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
                 if let Some((rt_kind, rt_name)) = detect_proxy_image_runtime(&normalized) {
@@ -91,7 +166,9 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                         span: span.clone(),
                     });
                 }
-                if let Some((jdk_ver, confidence)) = detect_jdk_image_runtime(&normalized) {
+                if let Some((jdk_ver, confidence)) =
+                    detect_jdk_image_runtime(&normalized, has_digest)
+                {
                     stage_facts.push(RuntimeFact {
                         kind: RuntimeKind::JdkRuntime,
                         name: normalized.clone(),
@@ -128,7 +205,7 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             let env_rest = trimmed[instr.len()..].trim();
             let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
             if let Some(raw_godebug) = extract_env_godebug(env_rest) {
-                let resolved_godebug = substitute_args(&raw_godebug, &args);
+                let resolved_godebug = substitute_args(&raw_godebug, &stage_args);
                 let mut disabled = false;
                 for setting in resolved_godebug.split(',').map(str::trim) {
                     if setting.eq_ignore_ascii_case("tlsmlkem=0") {
@@ -145,17 +222,18 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                 }
             }
             for (k, raw_v) in extract_env_pairs(env_rest) {
-                let k_upper = k.to_ascii_uppercase();
+                // Linux environment variable names are case-sensitive (`java_tool_options`
+                // does not affect `JAVA_TOOL_OPTIONS`).
                 if matches!(
-                    k_upper.as_str(),
+                    k.as_str(),
                     "JAVA_TOOL_OPTIONS" | "JAVA_OPTS" | "JDK_JAVA_OPTIONS"
                 ) {
-                    let resolved = substitute_args(&raw_v, &args);
+                    let resolved = substitute_args(&raw_v, &stage_args);
                     let tokens = split_docker_env_tokens(&resolved);
                     if let Some(groups) = extract_jdk_named_groups(&tokens) {
-                        jvm_env_pins.insert((current_stage, k_upper), (groups, span.clone()));
+                        jvm_env_pins.insert((current_stage, k), (groups, span.clone()));
                     } else {
-                        jvm_env_pins.remove(&(current_stage, k_upper));
+                        jvm_env_pins.remove(&(current_stage, k));
                     }
                 }
             }
@@ -163,18 +241,22 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             && current_stage > 0
         {
             let rest = trimmed[instr.len()..].trim();
-            let resolved = substitute_args(rest, &args);
-            let tokens = parse_docker_exec_or_shell_tokens(&resolved);
+            let (tokens, is_exec) = parse_docker_exec_or_shell_tokens(rest, &stage_args);
             let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
-            let target_map = if instr.eq_ignore_ascii_case("ENTRYPOINT") {
-                &mut jvm_entrypoint_pins
+            let (groups, reached_app_args) = extract_jvm_cmd_named_groups(&tokens);
+            if instr.eq_ignore_ascii_case("ENTRYPOINT") {
+                entrypoint_blocks_cmd.insert(current_stage, !is_exec || reached_app_args);
+                // Per Dockerfile semantics, setting `ENTRYPOINT` clears any inherited `CMD`.
+                jvm_cmd_pins.remove(&current_stage);
+                if let Some(g) = groups {
+                    jvm_entrypoint_pins.insert(current_stage, (g, span));
+                } else {
+                    jvm_entrypoint_pins.remove(&current_stage);
+                }
+            } else if let Some(g) = groups {
+                jvm_cmd_pins.insert(current_stage, (g, span));
             } else {
-                &mut jvm_cmd_pins
-            };
-            if let Some(groups) = extract_jdk_named_groups(&tokens) {
-                target_map.insert(current_stage, (groups, span));
-            } else {
-                target_map.remove(&current_stage);
+                jvm_cmd_pins.remove(&current_stage);
             }
         }
     }
@@ -213,9 +295,15 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             push_dockerfile_jsse_kex_pin("ENTRYPOINT (-Djdk.tls.namedGroups)", groups, span, store);
         }
     }
-    for (stage_index, (groups, span)) in jvm_cmd_pins {
-        if current_stage > 0 && stage_index == current_stage {
-            push_dockerfile_jsse_kex_pin("CMD (-Djdk.tls.namedGroups)", groups, span, store);
+    let cmd_blocked = entrypoint_blocks_cmd
+        .get(&current_stage)
+        .copied()
+        .unwrap_or(false);
+    if !cmd_blocked {
+        for (stage_index, (groups, span)) in jvm_cmd_pins {
+            if current_stage > 0 && stage_index == current_stage {
+                push_dockerfile_jsse_kex_pin("CMD (-Djdk.tls.namedGroups)", groups, span, store);
+            }
         }
     }
 
@@ -294,13 +382,25 @@ fn extract_golang_image_version(normalized_image: &str) -> Option<&str> {
     }
 }
 
-fn detect_jdk_image_runtime(normalized_image: &str) -> Option<(String, RuntimeConfidence)> {
+fn detect_jdk_image_runtime(
+    normalized_image: &str,
+    has_digest: bool,
+) -> Option<(String, RuntimeConfidence)> {
     let (base, tag_opt) = match normalized_image.split_once(':') {
         Some((b, t)) => (b, Some(t)),
         None => (normalized_image, None),
     };
 
     if matches!(base, "eclipse-temurin" | "openjdk" | "amazoncorretto") {
+        if has_digest {
+            // Docker pulls by `@sha256:...` digest regardless of tag, so the tag cannot
+            // positively confirm a JDK release. Emit an unconfirmed marker so `runtime_pin`
+            // resolves Unknown and blocks build-target fallback.
+            return Some((
+                "unconfirmed-digest".to_string(),
+                RuntimeConfidence::InferredFromBaseImage,
+            ));
+        }
         let Some(tag) = tag_opt.filter(|t| !t.is_empty()) else {
             return Some((
                 "latest".to_string(),
@@ -311,12 +411,24 @@ fn detect_jdk_image_runtime(normalized_image: &str) -> Option<(String, RuntimeCo
             return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
         }
         if let Some(ver) = extract_leading_jdk_version(tag) {
-            return Some((ver, RuntimeConfidence::Exact));
+            if is_recognized_ga_jdk_tag(tag) {
+                return Some((ver, RuntimeConfidence::Exact));
+            }
+            return Some((
+                format!("unconfirmed-{tag}"),
+                RuntimeConfidence::InferredFromBaseImage,
+            ));
         }
         return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
     }
 
     if matches!(base, "maven" | "gradle") {
+        if has_digest {
+            return Some((
+                "unconfirmed-digest".to_string(),
+                RuntimeConfidence::InferredFromBaseImage,
+            ));
+        }
         let tag = tag_opt.filter(|t| !t.is_empty())?;
         if has_prerelease_jdk_tag(tag) {
             return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
@@ -334,7 +446,24 @@ fn has_prerelease_jdk_tag(tag: &str) -> bool {
     lower.split(['-', '_', '+', '.']).any(|seg| {
         if matches!(
             seg,
-            "ea" | "internal" | "alpha" | "beta" | "rc" | "snapshot" | "nightly" | "dev"
+            "ea" | "internal"
+                | "alpha"
+                | "beta"
+                | "rc"
+                | "snapshot"
+                | "nightly"
+                | "dev"
+                | "preview"
+                | "pre"
+                | "milestone"
+                | "canary"
+                | "experimental"
+                | "early"
+                | "loom"
+                | "valhalla"
+                | "panama"
+                | "amber"
+                | "leyden"
         ) {
             return true;
         }
@@ -343,7 +472,75 @@ fn has_prerelease_jdk_tag(tag: &str) -> bool {
             || seg.strip_prefix("rc").is_some_and(digits)
             || seg.strip_prefix("alpha").is_some_and(digits)
             || seg.strip_prefix("beta").is_some_and(digits)
+            || seg.strip_prefix("preview").is_some_and(digits)
+            || seg.strip_prefix('m').is_some_and(digits)
     })
+}
+
+/// Requires every non-version suffix segment of a direct JDK image tag to be a known GA
+/// runtime/OS qualifier so custom/preview tags like `27-preview-jdk` or `27-experimental`
+/// never receive `RuntimeConfidence::Exact`.
+fn is_recognized_ga_jdk_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    let mut parts = lower.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let head_ok = first
+        .split(['_', '+'])
+        .next()
+        .is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
+    if !head_ok {
+        return false;
+    }
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        let known = matches!(
+            seg,
+            "jre"
+                | "jdk"
+                | "headless"
+                | "slim"
+                | "minimal"
+                | "full"
+                | "alpine"
+                | "jammy"
+                | "noble"
+                | "focal"
+                | "resolute"
+                | "bookworm"
+                | "bullseye"
+                | "trixie"
+                | "buster"
+                | "al2023"
+                | "al2"
+                | "ubi8"
+                | "ubi9"
+                | "ubi10"
+                | "centos7"
+                | "oracle"
+                | "oraclelinux7"
+                | "oraclelinux8"
+                | "oraclelinux9"
+                | "windowsservercore"
+                | "nanoserver"
+                | "hotspot"
+                | "openj9"
+                | "temurin"
+                | "corretto"
+                | "openjdk"
+        ) || seg.starts_with("alpine3.")
+            || seg.starts_with("ltsc")
+            || seg.starts_with("debian")
+            || seg.starts_with("ubuntu")
+            || seg.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !known {
+            return false;
+        }
+    }
+    true
 }
 
 fn extract_leading_jdk_version(tag: &str) -> Option<String> {
@@ -439,31 +636,107 @@ fn extract_env_pairs(rest: &str) -> Vec<(String, String)> {
     }
 }
 
-fn parse_docker_exec_or_shell_tokens(rest: &str) -> Vec<String> {
+fn parse_docker_exec_or_shell_tokens(
+    rest: &str,
+    stage_args: &HashMap<String, String>,
+) -> (Vec<String>, bool) {
     let trimmed = rest.trim();
+    // Exec-form JSON arrays do NOT invoke a shell and therefore do NOT expand `$ARG` variables.
     if trimmed.starts_with('[')
         && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
     {
-        return arr;
+        return (arr, true);
     }
-    split_docker_env_tokens(trimmed)
+    let resolved = substitute_args(trimmed, stage_args);
+    let tokens = split_docker_env_tokens(&resolved)
         .into_iter()
         .map(|t| unquote_env_value(&t))
-        .collect()
+        .collect();
+    (tokens, false)
 }
 
+/// Extracts `-Djdk.tls.namedGroups=...` from `JAVA_TOOL_OPTIONS` / `JAVA_OPTS` / `JDK_JAVA_OPTIONS`.
+/// An explicit empty assignment (`-Djdk.tls.namedGroups=`) clears any earlier pin in the same list.
 fn extract_jdk_named_groups(tokens: &[String]) -> Option<String> {
     let mut last_groups: Option<String> = None;
     for tok in tokens {
         let cleaned = unquote_env_value(tok);
         if let Some(raw_val) = cleaned.strip_prefix("-Djdk.tls.namedGroups=") {
             let val = unquote_env_value(raw_val);
-            if !val.is_empty() {
+            if val.is_empty() {
+                last_groups = None;
+            } else {
                 last_groups = Some(val);
             }
         }
     }
     last_groups
+}
+
+/// Extracts `-Djdk.tls.namedGroups=...` from `ENTRYPOINT`/`CMD` tokens while separating JVM
+/// options from application arguments passed after `-jar <jar>`, `-m <mod>`, or the main class.
+/// Returns `(groups, reached_app_args)`.
+fn extract_jvm_cmd_named_groups(tokens: &[String]) -> (Option<String>, bool) {
+    let mut last_groups: Option<String> = None;
+    let mut i = 0usize;
+
+    // Skip optional `exec` wrapper and recognize the `java` launcher token.
+    if tokens.get(i).is_some_and(|t| t == "exec") {
+        i += 1;
+    }
+    let is_java_launcher = tokens.get(i).is_some_and(|t| {
+        let base = t.rsplit('/').next().unwrap_or(t);
+        base == "java" || base.eq_ignore_ascii_case("java.exe")
+    });
+    if is_java_launcher {
+        i += 1;
+    }
+
+    let mut reached_app_args = false;
+    while i < tokens.len() {
+        let cleaned = unquote_env_value(&tokens[i]);
+        if matches!(cleaned.as_str(), "-jar" | "-m" | "--module") {
+            reached_app_args = true;
+            break;
+        }
+        if matches!(
+            cleaned.as_str(),
+            "-cp"
+                | "-classpath"
+                | "--class-path"
+                | "-p"
+                | "--module-path"
+                | "--upgrade-module-path"
+                | "--add-modules"
+                | "--add-exports"
+                | "--add-opens"
+                | "--add-reads"
+                | "--limit-modules"
+                | "--patch-module"
+                | "-splash"
+        ) {
+            i += 2;
+            continue;
+        }
+        if let Some(raw_val) = cleaned.strip_prefix("-Djdk.tls.namedGroups=") {
+            let val = unquote_env_value(raw_val);
+            if val.is_empty() {
+                last_groups = None;
+            } else {
+                last_groups = Some(val);
+            }
+            i += 1;
+            continue;
+        }
+        if is_java_launcher && !cleaned.starts_with('-') && !cleaned.is_empty() {
+            // Main class reached; remaining tokens are application arguments, not JVM options.
+            reached_app_args = true;
+            break;
+        }
+        i += 1;
+    }
+
+    (last_groups, reached_app_args)
 }
 
 fn extract_env_godebug(rest: &str) -> Option<String> {
@@ -495,14 +768,26 @@ fn split_docker_env_tokens(input: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
 
-    for ch in input.chars() {
+    while let Some(ch) = chars.next() {
         match quote {
             Some(q) if ch == q => {
                 quote = None;
                 current.push(ch);
             }
+            Some('"') if ch == '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
             Some(_) => current.push(ch),
+            None if ch == '\\' => {
+                // Respect backslash-escaped spaces/chars in `ENV KEY=val\ val2`.
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
             None if ch == '"' || ch == '\'' => {
                 quote = Some(ch);
                 current.push(ch);
@@ -803,5 +1088,104 @@ CMD java -Djdk.tls.namedGroups=x25519 -jar app.jar
             .find(|r| r.kind == RuntimeKind::JdkRuntime)
             .unwrap();
         assert_eq!(jdk_latest.version_raw, "latest");
+    }
+
+    #[test]
+    fn hardens_dockerfile_arg_scoping_digests_ga_tags_stage_inheritance_and_cmd_semantics() {
+        // 1. Stage-local ARG must NOT override global ARG for later FROM instructions.
+        let df_arg_scope = r#"
+ARG JDK_TAG=21-jre
+FROM maven:3-eclipse-temurin-27 AS builder
+ARG JDK_TAG=27-jre
+FROM eclipse-temurin:${JDK_TAG} AS runtime
+"#;
+        let mut s = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_arg_scope.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s,
+        );
+        let final_jdk = s
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::JdkRuntime && r.is_final_stage)
+            .unwrap();
+        assert_eq!(final_jdk.version_raw, "21");
+
+        // 2. Digest-pinned and preview/unrecognized tags must never confirm Exact JDK 27.
+        for img in [
+            "eclipse-temurin:27-jre@sha256:0123456789abcdef",
+            "eclipse-temurin:27-preview-jdk",
+            "eclipse-temurin:27-custombuild",
+        ] {
+            let df = format!("FROM {img}\n");
+            let mut st = FactStore::default();
+            extract("Dockerfile", df.as_bytes(), FileKind::Dockerfile, &mut st);
+            let jdk = st
+                .runtimes
+                .iter()
+                .find(|r| r.kind == RuntimeKind::JdkRuntime)
+                .expect(img);
+            assert_ne!(jdk.confidence, RuntimeConfidence::Exact, "{img}");
+            assert_ne!(jdk.version_raw, "27", "{img}");
+        }
+
+        // 3. Stage inheritance (`FROM base AS runtime`) preserves JDK and ENV pins.
+        let df_inherit = r#"
+FROM eclipse-temurin:21-jre AS base
+ENV JAVA_TOOL_OPTIONS=-Xmx256m\ -Djdk.tls.namedGroups=secp256r1
+ENV java_tool_options=-Xmx128m
+FROM base AS runtime
+"#;
+        let mut s_inh = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_inherit.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_inh,
+        );
+        assert!(
+            s_inh
+                .runtimes
+                .iter()
+                .any(|r| r.kind == RuntimeKind::JdkRuntime
+                    && r.is_final_stage
+                    && r.version_raw == "21")
+        );
+        assert_eq!(s_inh.cryptos.len(), 1, "{:?}", s_inh.cryptos);
+        assert_eq!(s_inh.cryptos[0].algorithm, "secp256r1");
+
+        // 4. Exec-form ENTRYPOINT does not expand ARGs; args after -jar are app args;
+        //    empty `-Djdk.tls.namedGroups=` clears earlier pin; shell ENTRYPOINT drops CMD.
+        let df_exec = r#"
+FROM eclipse-temurin:27-jre
+ARG GROUPS=x25519
+ENTRYPOINT ["java", "-Djdk.tls.namedGroups=$GROUPS", "-jar", "app.jar", "-Djdk.tls.namedGroups=secp256r1"]
+"#;
+        let mut s_exec = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_exec.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_exec,
+        );
+        assert_eq!(s_exec.cryptos.len(), 1);
+        assert_eq!(s_exec.cryptos[0].algorithm, "$GROUPS");
+
+        let df_clear = r#"
+FROM eclipse-temurin:27-jre
+ENV JAVA_TOOL_OPTIONS="-Djdk.tls.namedGroups=x25519 -Djdk.tls.namedGroups="
+ENTRYPOINT java -jar /app.jar
+CMD ["-Djdk.tls.namedGroups=secp256r1"]
+"#;
+        let mut s_clear = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_clear.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_clear,
+        );
+        assert!(s_clear.cryptos.is_empty(), "{:?}", s_clear.cryptos);
     }
 }

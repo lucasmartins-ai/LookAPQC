@@ -14,6 +14,9 @@ use crate::model::{DiagnosticKind, ScanDiagnostic};
 
 pub const MAX_XML_DEPTH: usize = 64;
 pub const MAX_XML_TOKENS: usize = 50_000;
+const MAX_XML_DIAGNOSTICS: usize = 64;
+/// Longest valid XML predefined/numeric entity name (`#1114111` / `#x10FFFF` = 8 bytes).
+const MAX_ENTITY_SCAN_BYTES: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XmlToken {
@@ -286,13 +289,17 @@ impl<'a> XmlCursor<'a> {
         }
     }
 
-    fn push_diag(&self, out: &mut XmlTokenizeResult, message: impl Into<String>) {
+    fn push_diag(&self, out: &mut XmlTokenizeResult, message: impl Into<String>) -> bool {
+        if out.diagnostics.len() >= MAX_XML_DIAGNOSTICS {
+            return false;
+        }
         out.diagnostics.push(ScanDiagnostic {
             path: self.rel_path.to_string(),
             extractor: "xml".to_string(),
             kind: DiagnosticKind::ParseError,
             message: message.into(),
         });
+        out.diagnostics.len() < MAX_XML_DIAGNOSTICS
     }
 
     fn push_token(&self, out: &mut XmlTokenizeResult, token: XmlToken) -> bool {
@@ -423,6 +430,12 @@ impl<'a> XmlCursor<'a> {
                 }
                 continue;
             }
+            if quote.is_none() && self.rest().starts_with("<?") {
+                if !self.skip_pi(out) {
+                    return false;
+                }
+                continue;
+            }
             let Some(ch) = self.bump_char() else {
                 break;
             };
@@ -524,9 +537,9 @@ impl<'a> XmlCursor<'a> {
         let start_line = self.line;
         self.advance_bytes(1); // `<`
         let Some(name) = self.read_name() else {
-            self.push_diag(out, format!("malformed XML start tag at line {start_line}"));
-            return true;
+            return self.push_diag(out, format!("malformed XML start tag at line {start_line}"));
         };
+        let short_name = truncate_label(&name, 64);
 
         let mut attrs: Vec<(String, String)> = Vec::new();
         let mut self_closing = false;
@@ -537,7 +550,7 @@ impl<'a> XmlCursor<'a> {
             if rest.is_empty() {
                 self.push_diag(
                     out,
-                    format!("unterminated XML start tag `<{name}>` at line {start_line}"),
+                    format!("unterminated XML start tag `<{short_name}>` at line {start_line}"),
                 );
                 return false;
             }
@@ -552,10 +565,14 @@ impl<'a> XmlCursor<'a> {
             }
             if rest.starts_with('/') {
                 // Malformed `<a / >` or stray slash inside start tag.
-                self.push_diag(
+                if !self.push_diag(
                     out,
-                    format!("malformed self-closing slash in `<{name}>` at line {start_line}"),
-                );
+                    format!(
+                        "malformed self-closing slash in `<{short_name}>` at line {start_line}"
+                    ),
+                ) {
+                    return false;
+                }
                 self.advance_bytes(1);
                 self.skip_whitespace();
                 if self.rest().starts_with('>') {
@@ -567,10 +584,15 @@ impl<'a> XmlCursor<'a> {
             }
 
             let Some(attr_name) = self.read_name() else {
-                self.push_diag(
+                if !self.push_diag(
                     out,
-                    format!("malformed attribute in `<{name}>` at line {}", self.line),
-                );
+                    format!(
+                        "malformed attribute in `<{short_name}>` at line {}",
+                        self.line
+                    ),
+                ) {
+                    return false;
+                }
                 if self.rest().starts_with('<') {
                     // Abandon malformed start tag before the next tag starts.
                     break;
@@ -578,16 +600,19 @@ impl<'a> XmlCursor<'a> {
                 self.bump_char();
                 continue;
             };
+            let short_attr = truncate_label(&attr_name, 64);
 
             self.skip_whitespace();
             if !self.rest().starts_with('=') {
-                self.push_diag(
+                if !self.push_diag(
                     out,
                     format!(
-                        "missing `=` after attribute `{attr_name}` in `<{name}>` at line {}",
+                        "missing `=` after attribute `{short_attr}` in `<{short_name}>` at line {}",
                         self.line
                     ),
-                );
+                ) {
+                    return false;
+                }
                 continue;
             }
             self.advance_bytes(1); // `=`
@@ -609,7 +634,7 @@ impl<'a> XmlCursor<'a> {
                     self.push_diag(
                         out,
                         format!(
-                            "unterminated attribute value for `{attr_name}` in `<{name}>` at line {start_line}"
+                            "unterminated attribute value for `{short_attr}` in `<{short_name}>` at line {start_line}"
                         ),
                     );
                     return false;
@@ -618,13 +643,15 @@ impl<'a> XmlCursor<'a> {
                 let raw_val = self.src.get(val_start..val_end).unwrap_or("");
                 attrs.push((attr_name, decode_predefined_entities(raw_val)));
             } else {
-                self.push_diag(
+                if !self.push_diag(
                     out,
                     format!(
-                        "unquoted attribute value for `{attr_name}` in `<{name}>` at line {}",
+                        "unquoted attribute value for `{short_attr}` in `<{short_name}>` at line {}",
                         self.line
                     ),
-                );
+                ) {
+                    return false;
+                }
                 let val_start = self.pos;
                 while let Some(ch) = self.rest().chars().next() {
                     if ch.is_ascii_whitespace() || ch == '>' || ch == '/' || ch == '<' {
@@ -637,14 +664,16 @@ impl<'a> XmlCursor<'a> {
             }
         }
 
+        // Enforce depth limit on BOTH container and self-closing tags so a self-closing
+        // element inside `max_depth` ancestors cannot land at depth `max_depth + 1`.
+        if self.open_tags.len() >= self.max_depth {
+            self.push_diag(
+                out,
+                format!("XML nesting depth exceeds limit ({})", self.max_depth),
+            );
+            return false;
+        }
         if !self_closing {
-            if self.open_tags.len() >= self.max_depth {
-                self.push_diag(
-                    out,
-                    format!("XML nesting depth exceeds limit ({})", self.max_depth),
-                );
-                return false;
-            }
             self.open_tags.push(name.clone());
         }
 
@@ -697,9 +726,24 @@ fn is_xml_name_char(ch: char) -> bool {
     is_xml_name_start(ch) || ch.is_ascii_digit() || ch == '-' || ch == '.'
 }
 
+fn truncate_label(s: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in s.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Decodes ONLY the 5 XML predefined entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`) and
 /// safe numeric character references (`&#NNN;`, `&#xHHH;`). Unknown or DTD-defined entity
 /// references (such as `&xxe;`) are preserved verbatim and NEVER expanded.
+///
+/// Bounded lookahead (`MAX_ENTITY_SCAN_BYTES`) guarantees strict O(N) time even on adversarial
+/// inputs filled with unterminated `&` characters.
 fn decode_predefined_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
@@ -710,13 +754,17 @@ fn decode_predefined_entities(input: &str) -> String {
     while let Some(amp_idx) = rest.find('&') {
         out.push_str(rest.get(..amp_idx).unwrap_or(""));
         let after_amp = rest.get(amp_idx + 1..).unwrap_or("");
-        if let Some(semi_idx) = after_amp.find(';') {
-            let entity = after_amp.get(..semi_idx).unwrap_or("");
-            if let Some(decoded) = decode_single_entity(entity) {
-                out.push(decoded);
-                rest = after_amp.get(semi_idx + 1..).unwrap_or("");
-                continue;
-            }
+        if let Some(semi_idx) = after_amp
+            .as_bytes()
+            .iter()
+            .take(MAX_ENTITY_SCAN_BYTES)
+            .position(|&b| b == b';')
+            && let Some(entity) = after_amp.get(..semi_idx)
+            && let Some(decoded) = decode_single_entity(entity)
+        {
+            out.push(decoded);
+            rest = after_amp.get(semi_idx + 1..).unwrap_or("");
+            continue;
         }
         out.push('&');
         rest = after_amp;
@@ -965,5 +1013,46 @@ mod tests {
                 .iter()
                 .any(|d| d.kind == DiagnosticKind::ParseError)
         );
+    }
+
+    #[test]
+    fn enforces_self_closing_depth_pi_in_doctype_bounded_diags_and_linear_entities() {
+        // 1. Self-closing tag inside MAX_XML_DEPTH ancestors is rejected at depth MAX_XML_DEPTH + 1.
+        let mut at_limit = String::new();
+        for _ in 0..MAX_XML_DEPTH {
+            at_limit.push_str("<a>");
+        }
+        at_limit.push_str("<leaf/>");
+        for _ in 0..MAX_XML_DEPTH {
+            at_limit.push_str("</a>");
+        }
+        let depth_res = parse_xml("self_close_deep.xml", at_limit.as_bytes());
+        assert!(
+            depth_res
+                .diagnostics
+                .iter()
+                .any(|d| d.message.contains("depth")),
+            "{:?}",
+            depth_res.diagnostics
+        );
+
+        // 2. Processing instruction containing `[` inside DOCTYPE does not break DOCTYPE skip.
+        let pi_doctype = b"<!DOCTYPE root [ <?target [not-a-subset] ?> ]><root><v>ok</v></root>";
+        let pi_res = parse_xml("pi_doctype.xml", pi_doctype);
+        assert!(pi_res.diagnostics.is_empty(), "{:?}", pi_res.diagnostics);
+        assert_eq!(pi_res.roots.len(), 1);
+        assert_eq!(pi_res.roots[0].child_text("v"), Some("ok"));
+
+        // 3. Pathological malformed tag with huge name caps diagnostics cleanly.
+        let huge = format!("<{} {}>", "x".repeat(4096), "= ".repeat(500));
+        let huge_res = parse_xml("huge_bad.xml", huge.as_bytes());
+        assert!(huge_res.diagnostics.len() <= MAX_XML_DIAGNOSTICS);
+        assert!(huge_res.diagnostics.iter().all(|d| d.message.len() < 256));
+
+        // 4. Thousands of unterminated `&` decode linearly without hanging.
+        let amps = format!("<root>{}</root>", "&".repeat(20_000));
+        let amp_res = parse_xml("amps.xml", amps.as_bytes());
+        assert!(amp_res.diagnostics.is_empty());
+        assert_eq!(amp_res.roots[0].text.len(), 20_000);
     }
 }

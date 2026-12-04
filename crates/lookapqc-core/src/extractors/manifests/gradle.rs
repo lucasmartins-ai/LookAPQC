@@ -10,11 +10,22 @@ pub(crate) fn parse_build_gradle(rel_path: &str, text: &str, store: &mut FactSto
     let mut jdk_toolchain: Option<(String, u32)> = None;
     let mut jdk_target: Option<(String, u32)> = None;
     let mut jdk_source: Option<(String, u32)> = None;
+    let mut skip_paren_depth: usize = 0;
+    let mut skip_brace_depth: usize = 0;
 
     for (idx, raw_line) in cleaned.lines().enumerate() {
         let line_no = (idx + 1) as u32;
         let line = raw_line.trim();
         if line.is_empty() {
+            continue;
+        }
+
+        // If inside a multiline test configuration or `exclude(...)` call/block, track
+        // unquoted delimiters and skip dependency extraction until it closes.
+        if skip_paren_depth > 0 || skip_brace_depth > 0 {
+            let (dp, db) = unquoted_delim_delta(line);
+            skip_paren_depth = skip_paren_depth.saturating_add_signed(dp);
+            skip_brace_depth = skip_brace_depth.saturating_add_signed(db);
             continue;
         }
 
@@ -51,14 +62,24 @@ pub(crate) fn parse_build_gradle(rel_path: &str, text: &str, store: &mut FactSto
             continue;
         }
 
-        // 3. Skip test dependency configurations.
-        if is_test_gradle_configuration(line) {
+        // 3. Skip test dependency configurations and `exclude(...)` directives (including multiline).
+        if is_test_gradle_configuration(line) || is_exclude_gradle_line(line) {
+            let (dp, db) = unquoted_delim_delta(line);
+            if dp > 0 {
+                skip_paren_depth = dp as usize;
+            }
+            if db > 0 {
+                skip_brace_depth = db as usize;
+            }
             continue;
         }
 
+        // Ignore trailing inline `exclude(...)` clauses on dependency lines.
+        let dep_line = truncate_before_unquoted_exclude(line);
+
         // 4. Dependency string coordinates (`"group:artifact[:version]"` or `'group:artifact[:version]'`).
         let mut found_coord = false;
-        for lit in extract_quoted_strings(line) {
+        for lit in extract_quoted_strings(dep_line) {
             let resolved = interpolate_gradle_vars(&lit, &vars);
             let parts: Vec<&str> = resolved.split(':').collect();
             if parts.len() >= 2 && is_tracked_jvm_dependency(parts[0], parts[1]) {
@@ -91,7 +112,7 @@ pub(crate) fn parse_build_gradle(rel_path: &str, text: &str, store: &mut FactSto
 
         // 5. Groovy map notation (`group: '...', name: '...', version: '...'`).
         if !found_coord
-            && let Some((group, artifact, version)) = extract_groovy_map_dep(line, &vars)
+            && let Some((group, artifact, version)) = extract_groovy_map_dep(dep_line, &vars)
             && is_tracked_jvm_dependency(&group, &artifact)
         {
             store.runtimes.push(RuntimeFact {
@@ -250,15 +271,121 @@ fn interpolate_gradle_vars(raw: &str, vars: &HashMap<String, String>) -> String 
     out
 }
 
+fn find_unquoted_substring(line: &str, needle: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() || needle_bytes.len() > bytes.len() {
+        return None;
+    }
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle_bytes) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_unquoted_ident(line: &str, ident: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return None;
+    }
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let left_ok = i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let end = i + needle.len();
+            let right_ok =
+                end == bytes.len() || (!bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_');
+            if left_ok && right_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquoted_delim_delta(line: &str) -> (isize, isize) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut dp: isize = 0;
+    let mut db: isize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' => dp += 1,
+            b')' => dp -= 1,
+            b'{' => db += 1,
+            b'}' => db -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    (dp, db)
+}
+
 fn extract_java_language_version(line: &str, vars: &HashMap<String, String>) -> Option<String> {
-    let pos = line.find("JavaLanguageVersion.of(")?;
+    let pos = find_unquoted_substring(line, "JavaLanguageVersion.of(")?;
     let after = &line[pos + "JavaLanguageVersion.of(".len()..];
     let end = after.find(')')?;
     normalize_gradle_jdk_expr(after[..end].trim(), vars)
 }
 
 fn extract_jvm_toolchain(line: &str, vars: &HashMap<String, String>) -> Option<String> {
-    let pos = line.find("jvmToolchain(")?;
+    let pos = find_unquoted_substring(line, "jvmToolchain(")?;
     let after = &line[pos + "jvmToolchain(".len()..];
     let end = after.find(')')?;
     normalize_gradle_jdk_expr(after[..end].trim(), vars)
@@ -269,10 +396,7 @@ fn extract_compat_assignment(
     key: &str,
     vars: &HashMap<String, String>,
 ) -> Option<String> {
-    let pos = line.find(key)?;
-    if pos > 0 && line.as_bytes()[pos - 1].is_ascii_alphanumeric() {
-        return None;
-    }
+    let pos = find_unquoted_ident(line, key)?;
     let after = line[pos + key.len()..].trim();
     let rhs = after.strip_prefix('=').map(str::trim).unwrap_or(after);
     if rhs.is_empty() {
@@ -282,7 +406,7 @@ fn extract_compat_assignment(
 }
 
 fn normalize_gradle_jdk_expr(expr: &str, vars: &HashMap<String, String>) -> Option<String> {
-    let trimmed = expr.trim().trim_end_matches(';').trim();
+    let trimmed = expr.trim().trim_end_matches([';', '}']).trim();
     let unquoted = unquote_single_literal(trimmed).unwrap_or_else(|| trimmed.to_string());
     let resolved = if is_ident(&unquoted) {
         vars.get(&unquoted).cloned().unwrap_or(unquoted)
@@ -294,11 +418,16 @@ fn normalize_gradle_jdk_expr(expr: &str, vars: &HashMap<String, String>) -> Opti
         .strip_prefix("JavaVersion.VERSION_")
         .or_else(|| resolved.strip_prefix("VERSION_"))
     {
-        let normalized = after.replace('_', ".");
+        let token = after
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        let normalized = token.replace('_', ".");
         if normalized
             .bytes()
             .next()
             .is_some_and(|b| b.is_ascii_digit())
+            && normalized.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         {
             return Some(normalized);
         }
@@ -306,7 +435,7 @@ fn normalize_gradle_jdk_expr(expr: &str, vars: &HashMap<String, String>) -> Opti
     }
 
     let first_tok = resolved
-        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ')')
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ')' || c == ';' || c == '}')
         .next()
         .unwrap_or("");
     if first_tok.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -345,11 +474,38 @@ fn is_test_gradle_configuration(line: &str) -> bool {
         .split(|c: char| c.is_ascii_whitespace() || c == '(')
         .next()
         .unwrap_or("");
-    let lower = first.to_ascii_lowercase();
+    let cleaned = if !first.contains(':') {
+        first.trim_matches('"').trim_matches('\'')
+    } else {
+        first
+    };
+    let lower = cleaned.to_ascii_lowercase();
     lower.starts_with("test")
         || lower.starts_with("androidtest")
         || lower.starts_with("functionaltest")
         || lower.starts_with("integrationtest")
+        || lower.starts_with("unittest")
+        || lower.ends_with("testimplementation")
+        || lower.ends_with("testruntimeonly")
+        || lower.ends_with("testcompileonly")
+        || lower.ends_with("testapi")
+        || lower.ends_with("testcompile")
+        || lower.ends_with("testruntime")
+}
+
+fn is_exclude_gradle_line(line: &str) -> bool {
+    let first = line
+        .split(|c: char| c.is_ascii_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    first == "exclude"
+}
+
+fn truncate_before_unquoted_exclude(line: &str) -> &str {
+    match find_unquoted_ident(line, "exclude") {
+        Some(pos) => &line[..pos],
+        None => line,
+    }
 }
 
 fn extract_groovy_map_dep(
@@ -569,5 +725,49 @@ dependencies {
         let mut store = FactStore::default();
         extract("build.gradle.kts", gradle.as_bytes(), &mut store);
         assert!(store.runtimes.is_empty());
+    }
+
+    #[test]
+    fn skips_multiline_test_kmp_and_exclude_blocks_and_ignores_quoted_compat() {
+        let gradle = r#"
+println("targetCompatibility = 17")
+java { sourceCompatibility = JavaVersion.VERSION_21; }
+
+dependencies {
+    testImplementation(
+        "org.bouncycastle:bctls-jdk18on:1.78"
+    )
+    jvmTestImplementation("com.auth0:java-jwt:4.4.0")
+    commonTestRuntimeOnly("com.nimbusds:nimbus-jose-jwt:10.0.1")
+    implementation("org.springframework.boot:spring-boot-starter-web:3.4.0") {
+        exclude(group = "org.bouncycastle", module = "bcprov-jdk18on")
+        exclude("io.jsonwebtoken:jjwt-api")
+    }
+    implementation("org.springframework.security:spring-security-oauth2-jose:6.4.0") { exclude("com.auth0:java-jwt") }
+}
+"#;
+        let mut store = FactStore::default();
+        extract("build.gradle.kts", gradle.as_bytes(), &mut store);
+
+        let jdk = store
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::JdkRuntime)
+            .expect("expected JdkRuntime from JavaVersion.VERSION_21");
+        assert_eq!(jdk.version_raw, "21");
+
+        let dep_names: Vec<&str> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::PackageDependency)
+            .map(|r| r.name.as_str())
+            .collect();
+        assert_eq!(
+            dep_names,
+            vec![
+                "org.springframework.boot:spring-boot-starter-web",
+                "org.springframework.security:spring-security-oauth2-jose",
+            ]
+        );
     }
 }
