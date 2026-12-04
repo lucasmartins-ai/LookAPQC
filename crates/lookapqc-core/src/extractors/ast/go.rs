@@ -154,6 +154,7 @@ fn walk_go_node(
                     purpose: CryptoPurpose::KeyExchange,
                     is_explicit_pin: true,
                     is_obsolete_draft: true,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, node),
                 });
             }
@@ -234,6 +235,7 @@ fn inspect_go_composite_literal(
                     purpose: CryptoPurpose::KeyExchange,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, child),
                 });
             }
@@ -246,6 +248,7 @@ fn inspect_go_composite_literal(
                     purpose: CryptoPurpose::ProtocolConfig,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, child),
                 });
             }
@@ -262,6 +265,7 @@ fn inspect_go_composite_literal(
             purpose: CryptoPurpose::KeyExchange,
             is_explicit_pin: false,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     }
@@ -316,6 +320,7 @@ fn inspect_go_call(
                 purpose: CryptoPurpose::SignatureEphemeralToken,
                 is_explicit_pin: true,
                 is_obsolete_draft: false,
+                enclosing_symbol: None,
                 span: span_for_node(rel_path, node),
             });
         }
@@ -331,6 +336,7 @@ fn inspect_go_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if imports.ecdsa_aliases.contains(pkg) && method == "GenerateKey" {
@@ -342,6 +348,7 @@ fn inspect_go_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if imports.ed25519_aliases.contains(pkg) && method == "GenerateKey" {
@@ -353,6 +360,7 @@ fn inspect_go_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if method == "SetCookie"

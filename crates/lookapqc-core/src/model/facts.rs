@@ -15,6 +15,9 @@ pub enum RuntimeKind {
     CaddyRuntime,
     GoDebugDisableMlKem,
     PackageDependency,
+    JdkRuntime,
+    #[serde(rename = "dotnet_runtime")]
+    DotNetRuntime,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -23,6 +26,9 @@ pub enum RuntimeConfidence {
     Exact,
     InferredFromBaseImage,
     Unknown,
+    /// Declared compile target (`maven.compiler.release`, `<TargetFramework>`, ...): code may
+    /// run on a newer runtime, so it may report Compatible but never enables a codemod.
+    InferredFromBuildTarget,
 }
 
 /// Versioned runtime, base OS image, or package dependency discovered in the repository.
@@ -48,6 +54,8 @@ pub enum ProxySystem {
     Envoy,
     Caddy,
     CloudTlsPolicy,
+    SpringBoot,
+    Kestrel,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -67,6 +75,7 @@ pub enum ProxyDirective {
     TlsMaxVersion,
     CloudSecurityPolicy,
     MaxRequestHeadersKb,
+    MaxRequestHeaderBytes,
 }
 
 /// Effective reverse-proxy or SSH daemon directive with inherited scope path.
@@ -111,6 +120,8 @@ pub enum SchemaSource {
     SqlDdl,
     Prisma,
     DrizzleTs,
+    Jpa,
+    EfCore,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -162,6 +173,11 @@ pub enum Language {
     JavaScript,
     Go,
     Python,
+    Java,
+    Kotlin,
+    Scala,
+    #[serde(rename = "csharp")]
+    CSharp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -185,6 +201,10 @@ pub struct CryptoFact {
     pub is_explicit_pin: bool,
     pub is_obsolete_draft: bool,
     pub span: SourceSpan,
+    /// Enclosing method or function (`com.acme.AuthService#sign`, `Acme.Auth.TokenService.Sign`)
+    /// when the extractor can name it; reserved for semantic fingerprints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing_symbol: Option<String>,
 }
 
 /// HTTP response cookie setter detected in application code for RFC 6265 4 KB budget checks.
@@ -287,6 +307,7 @@ mod tests {
             purpose: CryptoPurpose::KeyExchange,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("z/server.go", 20, 20, 1, 10),
         });
         store.cryptos.push(CryptoFact {
@@ -297,11 +318,94 @@ mod tests {
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("a/auth.ts", 5, 5, 1, 10),
         });
 
         store.sort_canonical();
         assert_eq!(store.cryptos[0].span.path, "a/auth.ts");
         assert_eq!(store.cryptos[1].span.path, "z/server.go");
+    }
+
+    fn sample_crypto(language: Language, enclosing_symbol: Option<&str>) -> CryptoFact {
+        CryptoFact {
+            language,
+            library: "java.security".into(),
+            api_symbol: "KeyPairGenerator.getInstance".into(),
+            algorithm: "RSA".into(),
+            purpose: CryptoPurpose::SignatureLongLived,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("src/A.java", 3, 3, 5, 40),
+            enclosing_symbol: enclosing_symbol.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn wave1_variants_round_trip_through_serde() {
+        fn round_trip<T>(value: T, expected: &str)
+        where
+            T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug,
+        {
+            let json = serde_json::to_string(&value).unwrap();
+            assert_eq!(json, expected);
+            assert_eq!(serde_json::from_str::<T>(&json).unwrap(), value);
+        }
+        round_trip(Language::Java, "\"java\"");
+        round_trip(Language::Kotlin, "\"kotlin\"");
+        round_trip(Language::Scala, "\"scala\"");
+        round_trip(Language::CSharp, "\"csharp\"");
+        round_trip(SchemaSource::Jpa, "\"jpa\"");
+        round_trip(SchemaSource::EfCore, "\"ef_core\"");
+        round_trip(ProxySystem::SpringBoot, "\"spring_boot\"");
+        round_trip(ProxySystem::Kestrel, "\"kestrel\"");
+        round_trip(
+            ProxyDirective::MaxRequestHeaderBytes,
+            "\"max_request_header_bytes\"",
+        );
+        round_trip(RuntimeKind::JdkRuntime, "\"jdk_runtime\"");
+        round_trip(RuntimeKind::DotNetRuntime, "\"dotnet_runtime\"");
+        round_trip(
+            RuntimeConfidence::InferredFromBuildTarget,
+            "\"inferred_from_build_target\"",
+        );
+        round_trip(
+            sample_crypto(Language::Kotlin, Some("com.acme.AuthService#sign")),
+            &serde_json::to_string(&sample_crypto(
+                Language::Kotlin,
+                Some("com.acme.AuthService#sign"),
+            ))
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn crypto_fact_without_enclosing_symbol_serializes_as_before() {
+        let json = serde_json::to_value(sample_crypto(Language::Go, None)).unwrap();
+        let keys: Vec<&str> = json
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "algorithm",
+                "api_symbol",
+                "is_explicit_pin",
+                "is_obsolete_draft",
+                "language",
+                "library",
+                "purpose",
+                "span"
+            ]
+        );
+        // Facts written before the field existed still deserialize.
+        let legacy = r#"{"language":"go","library":"crypto/tls","api_symbol":"tls.Config","algorithm":"P-256","purpose":"key_exchange","is_explicit_pin":true,"is_obsolete_draft":false,"span":{"path":"a.go","start_line":1,"end_line":1,"start_col":1,"end_col":2}}"#;
+        let parsed: CryptoFact = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.enclosing_symbol, None);
+        let with = serde_json::to_value(sample_crypto(Language::Java, Some("a.B#c"))).unwrap();
+        assert_eq!(with["enclosing_symbol"], "a.B#c");
     }
 }

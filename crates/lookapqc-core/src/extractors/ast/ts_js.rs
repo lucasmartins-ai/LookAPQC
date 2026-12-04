@@ -284,6 +284,7 @@ fn walk_ts_node(
                     purpose: CryptoPurpose::KeyExchange,
                     is_explicit_pin: true,
                     is_obsolete_draft: true,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, node),
                 });
             }
@@ -361,6 +362,7 @@ fn inspect_ts_call(
                     purpose: CryptoPurpose::SignatureEphemeralToken,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, call_node),
                 });
             }
@@ -376,6 +378,7 @@ fn inspect_ts_call(
                     purpose: CryptoPurpose::SignatureEphemeralToken,
                     is_explicit_pin: false,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, call_node),
                 });
             }
@@ -403,6 +406,7 @@ fn inspect_ts_call(
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, call_node),
         });
         return;
@@ -429,6 +433,7 @@ fn inspect_ts_call(
                     purpose: CryptoPurpose::KeyExchange,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, *opts),
                 });
                 emitted_pin = true;
@@ -442,6 +447,7 @@ fn inspect_ts_call(
                     purpose: CryptoPurpose::ProtocolConfig,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, *opts),
                 });
             }
@@ -454,6 +460,7 @@ fn inspect_ts_call(
                     purpose: CryptoPurpose::ProtocolConfig,
                     is_explicit_pin: true,
                     is_obsolete_draft: false,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, *opts),
                 });
             }
@@ -467,6 +474,7 @@ fn inspect_ts_call(
                 purpose: CryptoPurpose::KeyExchange,
                 is_explicit_pin: false,
                 is_obsolete_draft: false,
+                enclosing_symbol: None,
                 span: span_for_node(rel_path, call_node),
             });
         }
@@ -496,6 +504,7 @@ fn inspect_ts_call(
             purpose,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, call_node),
         });
         return;

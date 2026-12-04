@@ -638,6 +638,7 @@ mod tests {
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("legacy/jwt.go", 10, 10, 1, 20),
         });
         let f_ambig = evaluate(&store, &cfg65, &scope);
@@ -689,6 +690,7 @@ mod tests {
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("services/auth/app.py", 10, 10, 1, 20),
         });
 

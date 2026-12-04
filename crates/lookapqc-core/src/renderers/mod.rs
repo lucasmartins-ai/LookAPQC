@@ -81,6 +81,58 @@ mod tests {
     }
 
     #[test]
+    fn renderers_accept_wave1_languages() {
+        use crate::model::{CryptoFact, CryptoPurpose, FactStore, Language, SourceSpan};
+        let mut store = FactStore::default();
+        for (i, language) in [
+            Language::Java,
+            Language::Kotlin,
+            Language::Scala,
+            Language::CSharp,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            store.cryptos.push(CryptoFact {
+                language,
+                library: "jca".into(),
+                api_symbol: "Signature.getInstance".into(),
+                algorithm: "SHA256withRSA".into(),
+                purpose: CryptoPurpose::SignatureLongLived,
+                is_explicit_pin: true,
+                is_obsolete_draft: false,
+                span: SourceSpan::new("src/Signer.x", i as u32 + 1, i as u32 + 1, 1, 30),
+                enclosing_symbol: Some(format!("acme.Signer#sign{i}")),
+            });
+        }
+        store.sort_canonical();
+        let report = crate::engines::correlate(
+            &store,
+            &crate::config::LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "LPQC008")
+                .count(),
+            4
+        );
+        for format in [
+            OutputFormat::Terminal,
+            OutputFormat::AgentJson,
+            OutputFormat::Cyclonedx,
+            OutputFormat::Sarif,
+        ] {
+            let out = render(&report, format, true).unwrap();
+            assert!(out.contains("src/Signer.x"), "{format:?}");
+        }
+    }
+
+    #[test]
     fn compat_db_metadata_is_present_in_every_machine_format() {
         for overridden in [false, true] {
             let report = report_with_db(overridden);

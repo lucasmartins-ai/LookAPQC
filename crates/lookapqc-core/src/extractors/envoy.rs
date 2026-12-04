@@ -260,6 +260,7 @@ fn emit_envoy_curves(
                 purpose: CryptoPurpose::KeyExchange,
                 is_explicit_pin: true,
                 is_obsolete_draft: true,
+                enclosing_symbol: None,
                 span: span.clone(),
             });
         } else {

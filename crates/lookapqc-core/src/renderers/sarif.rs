@@ -309,6 +309,7 @@ mod tests {
             purpose: CryptoPurpose::SignatureEphemeralToken,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("src/auth.ts", 14, 14, 1, 20),
         });
         store.schemas.push(SchemaFact {

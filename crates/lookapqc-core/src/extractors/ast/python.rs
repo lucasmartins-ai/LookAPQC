@@ -189,6 +189,7 @@ fn walk_py_node(
                     purpose: CryptoPurpose::KeyExchange,
                     is_explicit_pin: true,
                     is_obsolete_draft: true,
+                    enclosing_symbol: None,
                     span: span_for_node(rel_path, node),
                 });
             }
@@ -244,6 +245,7 @@ fn inspect_py_call(
                 purpose: CryptoPurpose::SignatureEphemeralToken,
                 is_explicit_pin: true,
                 is_obsolete_draft: false,
+                enclosing_symbol: None,
                 span: span_for_node(rel_path, node),
             });
         }
@@ -264,6 +266,7 @@ fn inspect_py_call(
                 purpose: CryptoPurpose::KeyExchange,
                 is_explicit_pin: true,
                 is_obsolete_draft: false,
+                enclosing_symbol: None,
                 span: span_for_node(rel_path, node),
             });
         }
@@ -281,6 +284,7 @@ fn inspect_py_call(
             purpose: CryptoPurpose::KeyExchange,
             is_explicit_pin: false,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
         return;
@@ -297,6 +301,7 @@ fn inspect_py_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if obj.is_some_and(|o| imports.cryptography_ec.contains(o))
@@ -310,6 +315,7 @@ fn inspect_py_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if obj.is_some_and(|o| imports.pycryptodome_rsa.contains(o)) && method == "generate" {
@@ -321,6 +327,7 @@ fn inspect_py_call(
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     } else if method == "set_cookie" {
@@ -386,6 +393,7 @@ fn inspect_py_ssl_version_attr(node: Node<'_>, rel_path: &str, src: &str, store:
             purpose: CryptoPurpose::ProtocolConfig,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: span_for_node(rel_path, node),
         });
     }

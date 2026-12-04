@@ -120,6 +120,8 @@ pub fn evaluate(
             ProxySystem::CloudTlsPolicy => {
                 evaluate_cloud_tls_policy(proxy, &mut out);
             }
+            // Application-server header limits only feed blast-radius budgets (`LPQC011`).
+            ProxySystem::SpringBoot | ProxySystem::Kestrel => {}
         }
     }
 
@@ -1684,6 +1686,7 @@ mod tests {
             purpose: CryptoPurpose::DataEncryption,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("src/crypto.ts", 12, 12, 5, 42),
         });
         store
@@ -1772,6 +1775,7 @@ mod tests {
             purpose: CryptoPurpose::SignatureLongLived,
             is_explicit_pin: true,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("signer.go", 8, 8, 2, 20),
         });
         let scope = ServiceScopeResolver::new(&[]).unwrap();
@@ -1910,6 +1914,7 @@ mod tests {
             purpose: CryptoPurpose::KeyExchange,
             is_explicit_pin: false,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("main.go", 10, 10, 1, 20),
         });
 
@@ -1971,6 +1976,7 @@ mod tests {
             purpose: CryptoPurpose::KeyExchange,
             is_explicit_pin: false,
             is_obsolete_draft: false,
+            enclosing_symbol: None,
             span: SourceSpan::new("main.go", 10, 10, 1, 20),
         });
 
