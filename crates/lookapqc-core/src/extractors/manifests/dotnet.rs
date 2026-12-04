@@ -1,0 +1,1209 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use crate::engines::scope::{dir_of, is_ancestor_dir};
+use crate::extractors::manifests::find_line_of_needle;
+use crate::extractors::manifests::xml::{XmlElement, parse_xml};
+use crate::model::{
+    DiagnosticKind, FactStore, RuntimeConfidence, RuntimeFact, RuntimeKind, ScanDiagnostic,
+    SourceSpan,
+};
+
+const MAX_INTERPOLATED_LEN: usize = 256;
+const MANAGED_VERSION_MARKER: &str = "managed";
+
+/// Returns true when `name` is a tracked .NET JWT, crypto, or ASP.NET Core package.
+pub(crate) fn is_tracked_dotnet_package(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    lower == "system.identitymodel.tokens.jwt"
+        || lower == "microsoft.identitymodel"
+        || lower.starts_with("microsoft.identitymodel.")
+        || lower == "bouncycastle.cryptography"
+        || lower == "portable.bouncycastle"
+        || lower == "microsoft.aspnetcore"
+        || lower.starts_with("microsoft.aspnetcore.")
+}
+
+/// Classifies a NuGet package version specifier into `Exact` vs `Unknown`.
+pub(crate) fn dotnet_dep_version_confidence(version: &str) -> RuntimeConfidence {
+    let v = version.trim();
+    if v.is_empty()
+        || v.eq_ignore_ascii_case(MANAGED_VERSION_MARKER)
+        || v.eq_ignore_ascii_case("sdk")
+        || v.contains('$')
+        || v.contains('&')
+        || v.contains('*')
+        || v.contains(',')
+        || v.contains('[')
+        || v.contains(']')
+        || v.contains('(')
+        || v.contains(')')
+        || !v.bytes().next().is_some_and(|b| b.is_ascii_digit())
+    {
+        RuntimeConfidence::Unknown
+    } else {
+        RuntimeConfidence::Exact
+    }
+}
+
+/// Normalizes NuGet exact-pin notation `[8.19.0]` to `8.19.0`; leaves ranges untouched.
+fn normalize_nuget_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let inner = inner.trim();
+        if !inner.is_empty()
+            && !inner.contains(',')
+            && !inner.contains('*')
+            && inner.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        {
+            return inner.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn parse_csproj(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    parse_msbuild_project(rel_path, bytes, MsbuildKind::Csproj, store);
+}
+
+pub(crate) fn parse_directory_build_props(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    parse_msbuild_project(rel_path, bytes, MsbuildKind::DirectoryBuildProps, store);
+}
+
+pub(crate) fn parse_directory_packages_props(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    parse_msbuild_project(rel_path, bytes, MsbuildKind::DirectoryPackagesProps, store);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MsbuildKind {
+    Csproj,
+    DirectoryBuildProps,
+    DirectoryPackagesProps,
+}
+
+fn parse_msbuild_project(rel_path: &str, bytes: &[u8], kind: MsbuildKind, store: &mut FactStore) {
+    let parsed = parse_xml(rel_path, bytes);
+    store.diagnostics.extend(parsed.diagnostics);
+
+    let Some(project) = parsed
+        .roots
+        .iter()
+        .find(|el| el.local_name().eq_ignore_ascii_case("project"))
+        .or_else(|| parsed.roots.first())
+    else {
+        return;
+    };
+
+    let props = collect_msbuild_properties(project);
+
+    // 1. Target frameworks (`<TargetFramework>` / `<TargetFrameworks>`).
+    let mut emitted_tfms: Vec<String> = Vec::new();
+    if matches!(kind, MsbuildKind::Csproj | MsbuildKind::DirectoryBuildProps) {
+        let mut seen_tfms: HashSet<String> = HashSet::new();
+        for pg in project
+            .children
+            .iter()
+            .filter(|c| c.local_name().eq_ignore_ascii_case("propertygroup"))
+        {
+            for child in &pg.children {
+                if !child.local_name().eq_ignore_ascii_case("targetframework")
+                    && !child.local_name().eq_ignore_ascii_case("targetframeworks")
+                {
+                    continue;
+                }
+                let interpolated = interpolate_msbuild_once(child.text.trim(), &props);
+                let line = child.line.max(1);
+                for raw_tfm in interpolated.split(';') {
+                    if let Some(ver) = parse_dotnet_tfm(raw_tfm)
+                        && seen_tfms.insert(ver.clone())
+                    {
+                        emitted_tfms.push(ver.clone());
+                        store.runtimes.push(RuntimeFact {
+                            kind: RuntimeKind::DotNetRuntime,
+                            name: "dotnet".to_string(),
+                            version_raw: ver,
+                            confidence: RuntimeConfidence::InferredFromBuildTarget,
+                            is_final_stage: true,
+                            stage_index: 0,
+                            span: SourceSpan::new(rel_path, line, line, 1, 1),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Web SDK (`<Project Sdk="Microsoft.NET.Sdk.Web">` or `<Sdk Name="Microsoft.NET.Sdk.Web" />`)
+    // drives the Kestrel default HTTP header limit in LPQC011.
+    let mut emitted_aspnetcore_app = false;
+    if kind == MsbuildKind::Csproj
+        && let Some(sdk_line) = find_web_sdk_line(project)
+    {
+        let (ver, conf) = match emitted_tfms.first() {
+            Some(v) => (v.clone(), RuntimeConfidence::InferredFromBuildTarget),
+            None => ("sdk".to_string(), RuntimeConfidence::Unknown),
+        };
+        store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::PackageDependency,
+            name: "Microsoft.AspNetCore.App".to_string(),
+            version_raw: ver,
+            confidence: conf,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new(rel_path, sdk_line, sdk_line, 1, 1),
+        });
+        emitted_aspnetcore_app = true;
+    }
+
+    // 3. Central package management opt-out check for `Directory.Packages.props`.
+    let cpm_disabled = kind == MsbuildKind::DirectoryPackagesProps
+        && props
+            .get("managepackageversionscentrally")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+
+    // 4. `<ItemGroup>` package & framework references.
+    for ig in project
+        .children
+        .iter()
+        .filter(|c| c.local_name().eq_ignore_ascii_case("itemgroup"))
+    {
+        for item in &ig.children {
+            let tag = item.local_name();
+            if tag.eq_ignore_ascii_case("frameworkreference") {
+                let Some(raw_inc) = item
+                    .attr_ignore_ascii_case("include")
+                    .or_else(|| item.attr_ignore_ascii_case("update"))
+                else {
+                    continue;
+                };
+                let interpolated = interpolate_msbuild_once(raw_inc, &props);
+                for pkg_raw in interpolated.split(';') {
+                    let pkg = pkg_raw.trim();
+                    if !is_tracked_dotnet_package(pkg) {
+                        continue;
+                    }
+                    if pkg.eq_ignore_ascii_case("Microsoft.AspNetCore.App")
+                        && emitted_aspnetcore_app
+                    {
+                        continue;
+                    }
+                    let (ver, conf) = match emitted_tfms.first() {
+                        Some(v) => (v.clone(), RuntimeConfidence::InferredFromBuildTarget),
+                        None => ("sdk".to_string(), RuntimeConfidence::Unknown),
+                    };
+                    let line = item.line.max(1);
+                    store.runtimes.push(RuntimeFact {
+                        kind: RuntimeKind::PackageDependency,
+                        name: pkg.to_string(),
+                        version_raw: ver,
+                        confidence: conf,
+                        is_final_stage: true,
+                        stage_index: 0,
+                        span: SourceSpan::new(rel_path, line, line, 1, 1),
+                    });
+                    if pkg.eq_ignore_ascii_case("Microsoft.AspNetCore.App") {
+                        emitted_aspnetcore_app = true;
+                    }
+                }
+                continue;
+            }
+
+            let is_pkg_ref = tag.eq_ignore_ascii_case("packagereference")
+                || tag.eq_ignore_ascii_case("globalpackagereference");
+            let is_pkg_ver = kind == MsbuildKind::DirectoryPackagesProps
+                && tag.eq_ignore_ascii_case("packageversion");
+
+            if !is_pkg_ref && !(is_pkg_ver && !cpm_disabled) {
+                continue;
+            }
+
+            let Some(raw_inc) = item
+                .attr_ignore_ascii_case("include")
+                .or_else(|| item.attr_ignore_ascii_case("update"))
+            else {
+                continue;
+            };
+            let inc_resolved = interpolate_msbuild_once(raw_inc, &props);
+
+            let raw_ver = item
+                .attr_ignore_ascii_case("versionoverride")
+                .or_else(|| child_text_ignore_ascii_case(item, "versionoverride"))
+                .or_else(|| item.attr_ignore_ascii_case("version"))
+                .or_else(|| child_text_ignore_ascii_case(item, "version"));
+
+            let version = match raw_ver {
+                Some(v) => {
+                    let interp = interpolate_msbuild_once(v, &props);
+                    let norm = normalize_nuget_version(&interp);
+                    if norm.is_empty() {
+                        MANAGED_VERSION_MARKER.to_string()
+                    } else {
+                        norm
+                    }
+                }
+                None => MANAGED_VERSION_MARKER.to_string(),
+            };
+
+            let conf = dotnet_dep_version_confidence(&version);
+            let line = item.line.max(1);
+
+            for pkg_raw in inc_resolved.split(';') {
+                let pkg = pkg_raw.trim();
+                if !is_tracked_dotnet_package(pkg) {
+                    continue;
+                }
+                store.runtimes.push(RuntimeFact {
+                    kind: RuntimeKind::PackageDependency,
+                    name: pkg.to_string(),
+                    version_raw: version.clone(),
+                    confidence: conf,
+                    is_final_stage: true,
+                    stage_index: 0,
+                    span: SourceSpan::new(rel_path, line, line, 1, 1),
+                });
+            }
+        }
+    }
+}
+
+pub(crate) fn parse_packages_lock_json(rel_path: &str, text: &str, store: &mut FactStore) {
+    let cleaned = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let val: serde_json::Value = match serde_json::from_str(cleaned) {
+        Ok(v) => v,
+        Err(err) => {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "runtime".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: format!("invalid packages.lock.json: {err}"),
+            });
+            return;
+        }
+    };
+
+    let Some(deps_by_tfm) = val.get("dependencies").and_then(|v| v.as_object()) else {
+        return;
+    };
+
+    // Sort TFMs and package names deterministically and deduplicate identical `(pkg, version)`
+    // pairs across multi-targeted frameworks.
+    let mut tfms: Vec<&String> = deps_by_tfm.keys().collect();
+    tfms.sort();
+
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for tfm in tfms {
+        let Some(pkg_map) = deps_by_tfm.get(tfm).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mut pkg_names: Vec<&String> = pkg_map.keys().collect();
+        pkg_names.sort();
+
+        for pkg_name in pkg_names {
+            if !is_tracked_dotnet_package(pkg_name) {
+                continue;
+            }
+            let Some(info) = pkg_map.get(pkg_name).and_then(|v| v.as_object()) else {
+                continue;
+            };
+            if info
+                .get("type")
+                .and_then(|v| v.as_str())
+                .is_some_and(|t| t.eq_ignore_ascii_case("project"))
+            {
+                continue;
+            }
+            let Some(resolved) = info
+                .get("resolved")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if !seen.insert((pkg_name.to_ascii_lowercase(), resolved.to_string())) {
+                continue;
+            }
+            let needle = format!("\"{pkg_name}\"");
+            let line = find_line_of_needle(cleaned, &needle);
+            store.runtimes.push(RuntimeFact {
+                kind: RuntimeKind::PackageDependency,
+                name: pkg_name.clone(),
+                version_raw: resolved.to_string(),
+                confidence: dotnet_dep_version_confidence(resolved),
+                is_final_stage: true,
+                stage_index: 0,
+                span: SourceSpan::new(rel_path, line, line, 1, 1),
+            });
+        }
+    }
+}
+
+pub(crate) fn parse_global_json(rel_path: &str, text: &str, store: &mut FactStore) {
+    let cleaned = match strip_jsonc(text) {
+        Ok(s) => s,
+        Err(reason) => {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "runtime".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: format!("invalid global.json: {reason}"),
+            });
+            return;
+        }
+    };
+    let val: serde_json::Value = match serde_json::from_str(&cleaned) {
+        Ok(v) => v,
+        Err(err) => {
+            store.diagnostics.push(ScanDiagnostic {
+                path: rel_path.to_string(),
+                extractor: "runtime".to_string(),
+                kind: DiagnosticKind::ParseError,
+                message: format!("invalid global.json: {err}"),
+            });
+            return;
+        }
+    };
+
+    let Some(sdk_ver) = val
+        .get("sdk")
+        .and_then(|s| s.get("version"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.bytes().next().is_some_and(|b| b.is_ascii_digit()))
+    else {
+        return;
+    };
+
+    let line = find_line_of_needle(text, sdk_ver);
+    store.runtimes.push(RuntimeFact {
+        kind: RuntimeKind::DotNetRuntime,
+        name: "dotnet".to_string(),
+        version_raw: sdk_ver.to_string(),
+        confidence: RuntimeConfidence::InferredFromBuildTarget,
+        is_final_stage: true,
+        stage_index: 0,
+        span: SourceSpan::new(rel_path, line, line, 1, 1),
+    });
+}
+
+/// Reconciles cross-file .NET manifest facts after parallel extraction:
+/// 1. Resolves versionless (`"managed"`) `<PackageReference>` items from the nearest ancestor
+///    `Directory.Packages.props` (Central Package Management) and prunes catalog-only
+///    `Directory.Packages.props` entries once a `*.csproj` sits underneath it.
+/// 2. Applies `packages.lock.json` exact-version precedence over same-directory `*.csproj`,
+///    `Directory.Build.props`, and `Directory.Packages.props` entries.
+/// 3. Lets a same-directory `*.csproj` `<TargetFramework(s)>` override `Directory.Build.props`.
+pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
+    let has_dotnet_manifest = store
+        .runtimes
+        .iter()
+        .any(|r| is_dotnet_manifest_path(&r.span.path));
+    if !has_dotnet_manifest {
+        return;
+    }
+
+    // Collect `Directory.Packages.props` version catalogs grouped by directory.
+    let mut cpm_by_dir: BTreeMap<String, HashMap<String, (String, RuntimeConfidence)>> =
+        BTreeMap::new();
+    let mut csproj_dirs: HashSet<String> = HashSet::new();
+    let mut csproj_tfm_dirs: HashSet<String> = HashSet::new();
+    let mut locked_by_dir: HashSet<(String, String)> = HashSet::new();
+
+    for rt in &store.runtimes {
+        let path = rt.span.path.as_str();
+        let dir = dir_of(path).to_string();
+        if is_csproj_path(path) {
+            csproj_dirs.insert(dir.clone());
+            if rt.kind == RuntimeKind::DotNetRuntime {
+                csproj_tfm_dirs.insert(dir);
+            }
+        } else if is_directory_packages_props_path(path)
+            && rt.kind == RuntimeKind::PackageDependency
+        {
+            cpm_by_dir
+                .entry(dir)
+                .or_default()
+                .entry(rt.name.to_ascii_lowercase())
+                .or_insert_with(|| (rt.version_raw.clone(), rt.confidence));
+        } else if is_packages_lock_path(path)
+            && rt.kind == RuntimeKind::PackageDependency
+            && rt.confidence == RuntimeConfidence::Exact
+        {
+            locked_by_dir.insert((dir, rt.name.to_ascii_lowercase()));
+        }
+    }
+
+    // 1. Resolve versionless (`managed`) `<PackageReference>` items from nearest ancestor CPM.
+    if !cpm_by_dir.is_empty() {
+        for rt in &mut store.runtimes {
+            if rt.kind != RuntimeKind::PackageDependency
+                || !rt.version_raw.eq_ignore_ascii_case(MANAGED_VERSION_MARKER)
+                || (!is_csproj_path(&rt.span.path) && !is_directory_build_props_path(&rt.span.path))
+            {
+                continue;
+            }
+            let target_dir = dir_of(&rt.span.path);
+            let pkg_key = rt.name.to_ascii_lowercase();
+            // MSBuild searches upward and binds to the nearest `Directory.Packages.props`.
+            let best_match = cpm_by_dir
+                .iter()
+                .filter(|(props_dir, _)| is_ancestor_dir(props_dir, target_dir))
+                .max_by_key(|(props_dir, _)| props_dir.len())
+                .and_then(|(_, catalog)| catalog.get(&pkg_key));
+            if let Some((ver, conf)) = best_match {
+                rt.version_raw = ver.clone();
+                rt.confidence = *conf;
+            }
+        }
+    }
+
+    // 2. Prune superseded entries (CPM catalog once a csproj exists below it, same-dir lockfile
+    // precedence, and same-dir `Directory.Build.props` TFM overridden by `*.csproj`).
+    store.runtimes.retain(|rt| {
+        let path = rt.span.path.as_str();
+        let dir = dir_of(path);
+
+        if is_directory_packages_props_path(path) && rt.kind == RuntimeKind::PackageDependency {
+            let has_scoped_csproj = csproj_dirs
+                .iter()
+                .any(|cs_dir| is_ancestor_dir(dir, cs_dir));
+            if has_scoped_csproj {
+                return false;
+            }
+        }
+
+        if rt.kind == RuntimeKind::PackageDependency
+            && (is_csproj_path(path)
+                || is_directory_build_props_path(path)
+                || is_directory_packages_props_path(path))
+            && locked_by_dir.contains(&(dir.to_string(), rt.name.to_ascii_lowercase()))
+        {
+            return false;
+        }
+
+        if rt.kind == RuntimeKind::DotNetRuntime
+            && is_directory_build_props_path(path)
+            && csproj_tfm_dirs.contains(dir)
+        {
+            return false;
+        }
+
+        true
+    });
+}
+
+fn is_csproj_path(rel_path: &str) -> bool {
+    let lower = rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .to_ascii_lowercase();
+    lower.ends_with(".csproj") && lower.len() > ".csproj".len()
+}
+
+fn is_directory_packages_props_path(rel_path: &str) -> bool {
+    rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .eq_ignore_ascii_case("directory.packages.props")
+}
+
+fn is_directory_build_props_path(rel_path: &str) -> bool {
+    rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .eq_ignore_ascii_case("directory.build.props")
+}
+
+fn is_packages_lock_path(rel_path: &str) -> bool {
+    rel_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(rel_path)
+        .eq_ignore_ascii_case("packages.lock.json")
+}
+
+fn is_dotnet_manifest_path(rel_path: &str) -> bool {
+    is_csproj_path(rel_path)
+        || is_directory_packages_props_path(rel_path)
+        || is_directory_build_props_path(rel_path)
+        || is_packages_lock_path(rel_path)
+        || rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path)
+            .eq_ignore_ascii_case("global.json")
+}
+
+fn find_web_sdk_line(project: &XmlElement) -> Option<u32> {
+    if let Some(sdk_attr) = project.attr_ignore_ascii_case("sdk")
+        && sdk_attr.split(';').any(is_web_sdk_name)
+    {
+        return Some(project.line.max(1));
+    }
+    for child in &project.children {
+        if child.local_name().eq_ignore_ascii_case("sdk")
+            && let Some(name) = child.attr_ignore_ascii_case("name")
+            && is_web_sdk_name(name)
+        {
+            return Some(child.line.max(1));
+        }
+    }
+    None
+}
+
+fn is_web_sdk_name(raw: &str) -> bool {
+    let name = raw.trim().split('/').next().unwrap_or("").trim();
+    name.eq_ignore_ascii_case("Microsoft.NET.Sdk.Web")
+}
+
+fn child_text_ignore_ascii_case<'a>(el: &'a XmlElement, local: &str) -> Option<&'a str> {
+    let child = el
+        .children
+        .iter()
+        .find(|c| c.local_name().eq_ignore_ascii_case(local))?;
+    let t = child.text.trim();
+    if t.is_empty() { None } else { Some(t) }
+}
+
+fn collect_msbuild_properties(project: &XmlElement) -> HashMap<String, String> {
+    let mut props = HashMap::new();
+    for pg in project
+        .children
+        .iter()
+        .filter(|c| c.local_name().eq_ignore_ascii_case("propertygroup"))
+    {
+        for child in &pg.children {
+            let val = child.text.trim();
+            if !val.is_empty() {
+                props.insert(child.local_name().to_ascii_lowercase(), val.to_string());
+            }
+        }
+    }
+    props
+}
+
+/// One-level bounded MSBuild `$(Property)` interpolation. Never recurses into substituted values,
+/// so cyclic property definitions (`$(A) -> $(B) -> $(A)`) terminate in a single pass.
+fn interpolate_msbuild_once(raw: &str, props: &HashMap<String, String>) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.contains("$(") {
+        return trimmed.to_string();
+    }
+
+    let mut out = String::with_capacity(trimmed.len().min(MAX_INTERPOLATED_LEN));
+    let mut rest = trimmed;
+    while let Some(start) = rest.find("$(") {
+        push_bounded(&mut out, rest.get(..start).unwrap_or(""));
+        let after = rest.get(start + 2..).unwrap_or("");
+        if let Some(end) = after.find(')') {
+            let key = after.get(..end).unwrap_or("").trim();
+            if let Some(val) = props.get(&key.to_ascii_lowercase()) {
+                push_bounded(&mut out, val);
+            } else {
+                push_bounded(&mut out, "$(");
+                push_bounded(&mut out, key);
+                push_bounded(&mut out, ")");
+            }
+            rest = after.get(end + 1..).unwrap_or("");
+        } else {
+            push_bounded(&mut out, "$(");
+            rest = after;
+        }
+        if out.len() >= MAX_INTERPOLATED_LEN {
+            break;
+        }
+    }
+    if out.len() < MAX_INTERPOLATED_LEN {
+        push_bounded(&mut out, rest);
+    }
+    out
+}
+
+fn push_bounded(out: &mut String, s: &str) {
+    let remaining = MAX_INTERPOLATED_LEN.saturating_sub(out.len());
+    if remaining == 0 {
+        return;
+    }
+    if s.len() <= remaining {
+        out.push_str(s);
+    } else {
+        for ch in s.chars() {
+            if out.len() + ch.len_utf8() > MAX_INTERPOLATED_LEN {
+                break;
+            }
+            out.push(ch);
+        }
+    }
+}
+
+/// Parses a .NET Target Framework Moniker (TFM) into a `major.minor` (or `major.minor.patch`)
+/// runtime version. Returns `None` for `.NET Standard` (`netstandard*`) or unrecognized/unresolved
+/// expressions.
+pub(crate) fn parse_dotnet_tfm(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('$') || trimmed.contains('&') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let base = lower.split('-').next().unwrap_or(&lower);
+    if base.starts_with("netstandard") {
+        return None;
+    }
+
+    if let Some(rest) = base.strip_prefix("netcoreapp") {
+        return validate_dotted_version(rest);
+    }
+
+    if let Some(rest) = base.strip_prefix("net") {
+        if rest.contains('.') {
+            return validate_dotted_version(rest);
+        }
+        // Classic .NET Framework TFMs (`net48`, `net472`, `net461`, `net45`, `net35`).
+        if matches!(rest.len(), 2 | 3)
+            && rest.bytes().all(|b| b.is_ascii_digit())
+            && matches!(rest.as_bytes()[0], b'2' | b'3' | b'4')
+        {
+            let bytes = rest.as_bytes();
+            let major = (bytes[0] - b'0') as u32;
+            let minor = (bytes[1] - b'0') as u32;
+            if bytes.len() == 3 {
+                let patch = (bytes[2] - b'0') as u32;
+                return Some(format!("{major}.{minor}.{patch}"));
+            }
+            return Some(format!("{major}.{minor}"));
+        }
+    }
+
+    None
+}
+
+fn validate_dotted_version(raw: &str) -> Option<String> {
+    let mut parts = raw.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(extra) = parts.next() {
+        if extra.is_empty() || !extra.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some()
+        {
+            return None;
+        }
+        return Some(format!("{major}.{minor}.{extra}"));
+    }
+    Some(format!("{major}.{minor}"))
+}
+
+/// Strips optional UTF-8 BOM, JSONC comments (`//`, `/* ... */`), and trailing commas before
+/// `]` or `}` without altering string literals. Returns `Err` on unterminated block comments.
+pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
+    let src = input.strip_prefix('\u{feff}').unwrap_or(input);
+    let bytes = src.as_bytes();
+    let mut no_comments = String::with_capacity(src.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            let ch = src[i..].chars().next().unwrap_or('\0');
+            no_comments.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        if b == b'"' {
+            in_string = true;
+            no_comments.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    no_comments.push('\n');
+                }
+                i += 1;
+            }
+            if !closed {
+                return Err("unterminated block comment");
+            }
+            continue;
+        }
+
+        let ch = src[i..].chars().next().unwrap_or('\0');
+        no_comments.push(ch);
+        i += ch.len_utf8();
+    }
+
+    // Second pass: remove trailing commas immediately preceding `}` or `]` outside strings.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    in_string = false;
+    escaped = false;
+    let mut j = 0;
+    while j < nb.len() {
+        let b = nb[j];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            let ch = no_comments[j..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            j += ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            out.push('"');
+            j += 1;
+            continue;
+        }
+        if b == b',' {
+            let mut look = j + 1;
+            while look < nb.len() && nb[look].is_ascii_whitespace() {
+                look += 1;
+            }
+            if look < nb.len() && (nb[look] == b'}' || nb[look] == b']') {
+                j += 1;
+                continue;
+            }
+        }
+        let ch = no_comments[j..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        j += ch.len_utf8();
+    }
+
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::extractors::manifests::extract;
+
+    #[test]
+    fn extracts_multitargeting_csproj_and_tracked_packages() {
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFrameworks>net8.0;net10.0-windows;netstandard2.0</TargetFrameworks>
+    <IdentityModelVer>8.19.0</IdentityModelVer>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="$(IdentityModelVer)" />
+    <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="[8.19.0]" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
+    <PackageReference Include="Portable.BouncyCastle" Version="1.9.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.*" />
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+  </ItemGroup>
+</Project>
+"#;
+        let mut store = FactStore::default();
+        extract("src/Api/Api.csproj", csproj.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        let tfms: Vec<(&str, RuntimeConfidence)> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::DotNetRuntime)
+            .map(|r| (r.version_raw.as_str(), r.confidence))
+            .collect();
+        // `netstandard2.0` is an API surface and must not emit a runtime version.
+        assert_eq!(
+            tfms,
+            vec![
+                ("8.0", RuntimeConfidence::InferredFromBuildTarget),
+                ("10.0", RuntimeConfidence::InferredFromBuildTarget),
+            ]
+        );
+
+        let deps: Vec<(&str, &str, RuntimeConfidence)> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::PackageDependency)
+            .map(|r| (r.name.as_str(), r.version_raw.as_str(), r.confidence))
+            .collect();
+
+        assert!(deps.contains(&(
+            "Microsoft.AspNetCore.App",
+            "8.0",
+            RuntimeConfidence::InferredFromBuildTarget
+        )));
+        assert!(deps.contains(&(
+            "System.IdentityModel.Tokens.Jwt",
+            "8.19.0",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&(
+            "Microsoft.IdentityModel.Tokens",
+            "8.19.0",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&(
+            "BouncyCastle.Cryptography",
+            "2.4.0",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&("Portable.BouncyCastle", "1.9.0", RuntimeConfidence::Exact)));
+        assert!(deps.contains(&(
+            "Microsoft.AspNetCore.Authentication.JwtBearer",
+            "10.0.*",
+            RuntimeConfidence::Unknown
+        )));
+        assert!(!deps.iter().any(|(n, _, _)| n.contains("Newtonsoft")));
+    }
+
+    #[test]
+    fn central_package_management_resolves_managed_refs_and_respects_version_override() {
+        let props = r#"<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" />
+    <PackageVersion Include="System.IdentityModel.Tokens.Jwt" Version="8.19.0" />
+    <PackageVersion Include="BouncyCastle.Cryptography" Version="2.4.0" />
+  </ItemGroup>
+</Project>
+"#;
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.Tokens" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" VersionOverride="8.23.0" />
+  </ItemGroup>
+</Project>
+"#;
+        let mut store = FactStore::default();
+        extract("Directory.Packages.props", props.as_bytes(), &mut store);
+        extract("src/Auth/Auth.csproj", csproj.as_bytes(), &mut store);
+        reconcile_dotnet_runtimes(&mut store);
+
+        let deps: Vec<(&str, &str, &str, RuntimeConfidence)> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::PackageDependency)
+            .map(|r| {
+                (
+                    r.span.path.as_str(),
+                    r.name.as_str(),
+                    r.version_raw.as_str(),
+                    r.confidence,
+                )
+            })
+            .collect();
+
+        assert!(deps.contains(&(
+            "src/Auth/Auth.csproj",
+            "Microsoft.IdentityModel.Tokens",
+            "8.19.0",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&(
+            "src/Auth/Auth.csproj",
+            "System.IdentityModel.Tokens.Jwt",
+            "8.23.0",
+            RuntimeConfidence::Exact
+        )));
+        // Unreferenced BouncyCastle from the root CPM catalog must not bleed into Auth.csproj.
+        assert!(!deps.iter().any(|(_, n, _, _)| n.contains("BouncyCastle")));
+    }
+
+    #[test]
+    fn packages_lock_json_takes_precedence_over_csproj_and_cpm() {
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.0.*" />
+    <PackageReference Include="BouncyCastle.Cryptography" Version="2.3.0" />
+  </ItemGroup>
+</Project>
+"#;
+        let lock = r#"{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "Microsoft.IdentityModel.Tokens": {
+        "type": "Direct",
+        "requested": "[8.0.*, )",
+        "resolved": "8.19.1"
+      },
+      "System.IdentityModel.Tokens.Jwt": {
+        "type": "Transitive",
+        "resolved": "8.19.1"
+      },
+      "BouncyCastle.Cryptography": {
+        "type": "Direct",
+        "requested": "[2.3.0, )",
+        "resolved": "2.4.0"
+      },
+      "MySharedLib": {
+        "type": "Project"
+      }
+    }
+  }
+}"#;
+        let mut store = FactStore::default();
+        extract("src/Api/Api.csproj", csproj.as_bytes(), &mut store);
+        extract("src/Api/packages.lock.json", lock.as_bytes(), &mut store);
+        reconcile_dotnet_runtimes(&mut store);
+
+        let deps: Vec<(&str, &str, &str, RuntimeConfidence)> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::PackageDependency)
+            .map(|r| {
+                (
+                    r.span.path.as_str(),
+                    r.name.as_str(),
+                    r.version_raw.as_str(),
+                    r.confidence,
+                )
+            })
+            .collect();
+
+        assert!(deps.contains(&(
+            "src/Api/packages.lock.json",
+            "Microsoft.IdentityModel.Tokens",
+            "8.19.1",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&(
+            "src/Api/packages.lock.json",
+            "System.IdentityModel.Tokens.Jwt",
+            "8.19.1",
+            RuntimeConfidence::Exact
+        )));
+        assert!(deps.contains(&(
+            "src/Api/packages.lock.json",
+            "BouncyCastle.Cryptography",
+            "2.4.0",
+            RuntimeConfidence::Exact
+        )));
+        // The weaker/older csproj entries must be superseded by the lockfile.
+        assert!(!deps.iter().any(|(p, n, _, _)| {
+            *p == "src/Api/Api.csproj" && *n == "Microsoft.IdentityModel.Tokens"
+        }));
+        assert!(!deps.iter().any(|(p, n, _, _)| {
+            *p == "src/Api/Api.csproj" && *n == "BouncyCastle.Cryptography"
+        }));
+        // The Web SDK framework dependency stays intact.
+        assert!(deps.contains(&(
+            "src/Api/Api.csproj",
+            "Microsoft.AspNetCore.App",
+            "10.0",
+            RuntimeConfidence::InferredFromBuildTarget
+        )));
+    }
+
+    #[test]
+    fn extracts_directory_build_props_and_global_json_with_same_dir_override() {
+        let build_props = r#"<Project>
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+</Project>
+"#;
+        let csproj = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+  </PropertyGroup>
+</Project>
+"#;
+        let global_json =
+            "\u{feff}{\n  // SDK pin\n  \"sdk\": {\n    \"version\": \"10.0.100\",\n  }\n}\n";
+
+        let mut store = FactStore::default();
+        extract("Directory.Build.props", build_props.as_bytes(), &mut store);
+        extract("App.csproj", csproj.as_bytes(), &mut store);
+        extract("global.json", global_json.as_bytes(), &mut store);
+        reconcile_dotnet_runtimes(&mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+
+        let runtimes: Vec<(&str, &str)> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::DotNetRuntime)
+            .map(|r| (r.span.path.as_str(), r.version_raw.as_str()))
+            .collect();
+        // Same-dir App.csproj overrides Directory.Build.props TFM; global.json stays.
+        assert!(runtimes.contains(&("App.csproj", "10.0")));
+        assert!(runtimes.contains(&("global.json", "10.0.100")));
+        assert!(!runtimes.iter().any(|(p, _)| *p == "Directory.Build.props"));
+
+        // FrameworkReference from Directory.Build.props is preserved.
+        assert!(store.runtimes.iter().any(|r| {
+            r.kind == RuntimeKind::PackageDependency && r.name == "Microsoft.AspNetCore.App"
+        }));
+    }
+
+    #[test]
+    fn handles_xxe_malformed_json_and_plain_csproj_safely() {
+        let xxe_csproj = r#"<?xml version="1.0"?>
+<!DOCTYPE Project [
+  <!ENTITY secret SYSTEM "file:///etc/passwd">
+]>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>&secret;</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.Tokens" Version="&secret;" />
+  </ItemGroup>
+</Project>"#;
+        let mut store = FactStore::default();
+        extract("Xxe.csproj", xxe_csproj.as_bytes(), &mut store);
+        assert!(
+            !store
+                .runtimes
+                .iter()
+                .any(|r| r.kind == RuntimeKind::DotNetRuntime)
+        );
+        let tok = store
+            .runtimes
+            .iter()
+            .find(|r| r.name == "Microsoft.IdentityModel.Tokens")
+            .expect("tracked package still recorded");
+        assert_eq!(tok.version_raw, "&secret;");
+        assert_eq!(tok.confidence, RuntimeConfidence::Unknown);
+
+        let mut bad_json = FactStore::default();
+        extract("global.json", b"{ broken", &mut bad_json);
+        extract("packages.lock.json", b"{ broken", &mut bad_json);
+        assert_eq!(bad_json.diagnostics.len(), 2);
+        assert!(
+            bad_json
+                .diagnostics
+                .iter()
+                .all(|d| d.kind == DiagnosticKind::ParseError)
+        );
+
+        let plain = r#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Serilog" Version="4.0.0" />
+  </ItemGroup>
+</Project>"#;
+        let mut plain_store = FactStore::default();
+        extract("Plain.csproj", plain.as_bytes(), &mut plain_store);
+        assert!(plain_store.runtimes.is_empty());
+        assert!(plain_store.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn deduplicates_multitargeted_packages_lock_and_parses_classic_netfx_tfms() {
+        assert_eq!(parse_dotnet_tfm("net10.0"), Some("10.0".to_string()));
+        assert_eq!(
+            parse_dotnet_tfm("net8.0-windows10.0.19041.0"),
+            Some("8.0".to_string())
+        );
+        assert_eq!(parse_dotnet_tfm("netcoreapp3.1"), Some("3.1".to_string()));
+        assert_eq!(parse_dotnet_tfm("net48"), Some("4.8".to_string()));
+        assert_eq!(parse_dotnet_tfm("net472"), Some("4.7.2".to_string()));
+        assert_eq!(parse_dotnet_tfm("netstandard2.0"), None);
+        assert_eq!(parse_dotnet_tfm("$(CustomTfm)"), None);
+
+        let lock = r#"{
+  "version": 1,
+  "dependencies": {
+    "net8.0": {
+      "Microsoft.IdentityModel.Tokens": { "type": "Direct", "resolved": "8.19.0" }
+    },
+    "net10.0": {
+      "Microsoft.IdentityModel.Tokens": { "type": "Direct", "resolved": "8.19.0" }
+    }
+  }
+}"#;
+        let mut store = FactStore::default();
+        extract("packages.lock.json", lock.as_bytes(), &mut store);
+        assert_eq!(store.runtimes.len(), 1);
+        assert_eq!(store.runtimes[0].name, "Microsoft.IdentityModel.Tokens");
+        assert_eq!(store.runtimes[0].version_raw, "8.19.0");
+        assert_eq!(store.runtimes[0].confidence, RuntimeConfidence::Exact);
+    }
+
+    #[test]
+    fn scan_repo_reconciles_cpm_and_lockfile_end_to_end() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("Directory.Packages.props"),
+            r#"<Project>
+  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" />
+    <PackageVersion Include="System.IdentityModel.Tokens.Jwt" Version="8.19.0" />
+  </ItemGroup>
+</Project>"#,
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.path().join("src/Api")).unwrap();
+        std::fs::write(
+            dir.path().join("src/Api/Api.csproj"),
+            r#"<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="Microsoft.IdentityModel.Tokens" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" />
+  </ItemGroup>
+</Project>"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/Api/packages.lock.json"),
+            r#"{
+  "version": 1,
+  "dependencies": {
+    "net10.0": {
+      "System.IdentityModel.Tokens.Jwt": { "type": "Direct", "resolved": "8.23.0" }
+    }
+  }
+}"#,
+        )
+        .unwrap();
+
+        let report = crate::scan_repo(dir.path(), &crate::LookapqcConfig::default(), None).unwrap();
+        assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    }
+}

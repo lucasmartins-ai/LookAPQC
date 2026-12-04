@@ -1,4 +1,5 @@
 pub mod cargo;
+pub mod dotnet;
 pub mod go;
 pub mod gradle;
 pub mod java_version;
@@ -40,6 +41,17 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         ".java-version" => java_version::parse_java_version_file(rel_path, text, store),
         ".sdkmanrc" => java_version::parse_sdkmanrc(rel_path, text, store),
         ".tool-versions" => java_version::parse_tool_versions(rel_path, text, store),
+        "global.json" => dotnet::parse_global_json(rel_path, text, store),
+        "packages.lock.json" => dotnet::parse_packages_lock_json(rel_path, text, store),
+        _ if lower == "directory.packages.props" => {
+            dotnet::parse_directory_packages_props(rel_path, bytes, store)
+        }
+        _ if lower == "directory.build.props" => {
+            dotnet::parse_directory_build_props(rel_path, bytes, store)
+        }
+        _ if lower.ends_with(".csproj") && lower.len() > ".csproj".len() => {
+            dotnet::parse_csproj(rel_path, bytes, store)
+        }
         _ if lower.starts_with("requirements") && lower.ends_with(".txt") => {
             python::parse_requirements_txt(rel_path, text, store)
         }

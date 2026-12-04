@@ -108,6 +108,7 @@ pub fn scan_repo_with_overrides(
     }
 
     store.diagnostics.extend(walk_output.diagnostics);
+    extractors::manifests::dotnet::reconcile_dotnet_runtimes(&mut store);
     store.sort_canonical();
 
     let db = CompatDb::load(root, &config.compat)?;
