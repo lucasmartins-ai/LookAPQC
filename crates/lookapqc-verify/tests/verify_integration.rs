@@ -1,0 +1,476 @@
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream};
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+
+use lookapqc_core::{
+    Finding, LookapqcConfig, ReadinessStatus, Severity, SizeBudgetKind, SizeBudgetStatus,
+    SourceSpan, ThreatClass, scan_repo,
+};
+use lookapqc_verify::{
+    GateStatus, ProbePolicy, TlsProbeOutcome, VerifyError, VerifyOptions, is_ip_allowed,
+    verify_sandbox,
+};
+use rcgen::{CertifiedKey, generate_simple_self_signed};
+use rustls::crypto::aws_lc_rs::{self, kx_group};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+use tempfile::TempDir;
+
+fn init_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git command should run");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q"]);
+    run(&["config", "user.email", "test@lookapqc.local"]);
+    run(&["config", "user.name", "LookAPQC Test"]);
+    run(&["add", "."]);
+    run(&["commit", "-q", "-m", "baseline"]);
+}
+
+#[test]
+fn static_gates_enforce_draft_downgrade_budget_runtime_and_secrets_with_git_baseline() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+    fs::write(
+        dir.path().join("nginx.conf"),
+        "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768:X25519;\n}\n",
+    )
+    .unwrap();
+    init_git_repo(dir.path());
+
+    let cfg = LookapqcConfig::default();
+
+    // 1. Clean state passes all static gates (and preserves ClientHello SizeAdvisory without failing!).
+    let clean = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_ref: Some("HEAD".to_string()),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(clean.passed);
+    assert!(clean.gates.iter().all(|g| g.status != GateStatus::Fail));
+
+    // 2. Reject leading-dash baseline ref (flag-injection guard).
+    let bad_ref = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_ref: Some("--upload-pack=evil".to_string()),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(bad_ref, VerifyError::InvalidBaselineRef { .. }));
+
+    // 3. Inject obsolete draft (`Kyber768`), TLSv1.0 downgrade, and a private key block -> Fail.
+    fs::write(
+        dir.path().join("tls.go"),
+        "package main\nimport \"crypto/tls\"\nfunc cfg() *tls.Config { return &tls.Config{ MinVersion: tls.VersionTLS10 } }\n// Kyber768\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("app.ts"),
+        "export const alg = 'Kyber768';\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("leaked.key"),
+        "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQ\n-----END PRIVATE KEY-----\n",
+    )
+    .unwrap();
+
+    let blocked = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_ref: Some("HEAD".to_string()),
+            changed_files: vec![
+                "tls.go".to_string(),
+                "app.ts".to_string(),
+                "leaked.key".to_string(),
+            ],
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!blocked.passed);
+
+    let gate_status = |name: &str| {
+        blocked
+            .gates
+            .iter()
+            .find(|g| g.gate == name)
+            .map(|g| g.status)
+            .unwrap()
+    };
+    assert_eq!(gate_status("no_obsolete_drafts"), GateStatus::Fail);
+    assert_eq!(gate_status("no_algorithm_downgrade"), GateStatus::Fail);
+    assert_eq!(gate_status("secret_hygiene"), GateStatus::Fail);
+
+    // Ensure private key base64 body never leaks into violations JSON!
+    let json_text = lookapqc_verify::render_verify_json(&blocked).unwrap();
+    assert!(!json_text.contains("MIIEvQIBADAN"));
+}
+
+#[test]
+fn byte_budget_gate_blocks_size_overflow_but_allows_size_advisory() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+    fs::write(
+        dir.path().join("nginx.conf"),
+        "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768:X25519;\n}\n",
+    )
+    .unwrap();
+    let cfg = LookapqcConfig::default();
+
+    // Baseline already clean (has only ClientHello SizeAdvisory LPQC009, zero SizeOverflow).
+    let base = scan_repo(dir.path(), &cfg, None).unwrap();
+    assert!(base.findings.iter().any(|f| {
+        f.rule == "LPQC009"
+            && f.size_budget
+                .as_ref()
+                .is_some_and(|b| b.status == SizeBudgetStatus::SizeAdvisory)
+    }));
+
+    let advisory_only = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_report: Some(base),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(advisory_only.passed);
+    let budget_gate = advisory_only
+        .gates
+        .iter()
+        .find(|g| g.gate == "byte_budget_safety")
+        .unwrap();
+    assert_eq!(budget_gate.status, GateStatus::Pass);
+
+    // Now add small Nginx header buffer + JWT -> hard SizeOverflow LPQC011 must FAIL Gate 3.
+    fs::write(
+        dir.path().join("nginx.conf"),
+        "http {\n  large_client_header_buffers 4 4k;\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve X25519MLKEM768:X25519;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("auth.ts"),
+        "import jwt from 'jsonwebtoken';\nexport function s(k: string) { return jwt.sign({}, k, { algorithm: 'RS256' }); }\n",
+    )
+    .unwrap();
+
+    let overflow_rep = verify_sandbox(dir.path(), &cfg, &VerifyOptions::default()).unwrap();
+    assert!(!overflow_rep.passed);
+    let budget_gate2 = overflow_rep
+        .gates
+        .iter()
+        .find(|g| g.gate == "byte_budget_safety")
+        .unwrap();
+    assert_eq!(budget_gate2.status, GateStatus::Fail);
+    assert!(budget_gate2.violations.iter().any(|v| v.rule == "LPQC011"));
+
+    // Keep unused imports check clean (synthetic types validated at compile time).
+    let _ = (
+        SizeBudgetKind::HttpHeader,
+        ThreatClass::HndlConfidentiality,
+        ReadinessStatus::ReadyByDefault,
+        Severity::Low,
+        Finding {
+            id: String::new(),
+            rule: String::new(),
+            severity: Severity::Low,
+            threat_class: ThreatClass::HndlConfidentiality,
+            readiness: ReadinessStatus::ReadyByDefault,
+            primary: SourceSpan::new("a", 1, 1, 1, 1),
+            related: vec![],
+            current_alg: String::new(),
+            target_alg: String::new(),
+            size_budget: None,
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: String::new(),
+        },
+    );
+}
+
+fn spawn_local_tls_server(
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    max_accepts: usize,
+) -> (u16, Vec<u8>, thread::JoinHandle<()>) {
+    let CertifiedKey { cert, signing_key } =
+        generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
+            .unwrap();
+    let cert_der = cert.der().to_vec();
+    let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(signing_key.serialize_der()));
+
+    let mut provider = aws_lc_rs::default_provider();
+    provider.kx_groups = groups;
+    let server_cfg = Arc::new(
+        ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(cert_der.clone())], key_der)
+            .unwrap(),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        for _ in 0..max_accepts {
+            let Ok((tcp, _)) = listener.accept() else {
+                break;
+            };
+            let _ = tcp.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = tcp.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let cfg = Arc::clone(&server_cfg);
+            thread::spawn(move || {
+                if let Ok(conn) = ServerConnection::new(cfg) {
+                    let mut stream = StreamOwned::new(conn, tcp);
+                    while stream.conn.is_handshaking() {
+                        if stream.conn.complete_io(&mut stream.sock).is_err() {
+                            return;
+                        }
+                    }
+                    stream.conn.send_close_notify();
+                    let _ = stream.flush();
+                }
+            });
+        }
+    });
+
+    (port, cert_der, handle)
+}
+
+#[test]
+fn live_tls_probe_detects_x25519mlkem768_classical_fallback_and_middlebox_mtu_drop() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("README.txt"), "empty").unwrap();
+    let cfg = LookapqcConfig::default();
+
+    // 1. Server supporting X25519MLKEM768 -> HybridPqcNegotiated (PASS).
+    let (pqc_port, pqc_cert, h1) =
+        spawn_local_tls_server(vec![kx_group::X25519MLKEM768, kx_group::X25519], 1);
+    let rep_pqc = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec![format!("localhost:{pqc_port}")],
+            probe_policy: ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec!["localhost".to_string()],
+                allow_loopback_probe: true,
+                timeout_ms: 3_000,
+                extra_root_certs_der: vec![pqc_cert],
+            },
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    h1.join().unwrap();
+    assert!(rep_pqc.passed, "rep_pqc failed: {rep_pqc:#?}");
+    assert_eq!(
+        rep_pqc.tls_probes[0].outcome,
+        TlsProbeOutcome::HybridPqcNegotiated
+    );
+    assert!(
+        rep_pqc.tls_probes[0]
+            .negotiated_group
+            .as_deref()
+            .unwrap()
+            .contains("X25519MLKEM768")
+    );
+    assert!(rep_pqc.tls_probes[0].cert_chain_bytes.unwrap() > 100);
+
+    // 2. Server supporting ONLY classical X25519 -> ClassicalFallbackOnly (FAIL).
+    let (cls_port, cls_cert, h2) = spawn_local_tls_server(vec![kx_group::X25519], 1);
+    let rep_cls = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec![format!("localhost:{cls_port}")],
+            probe_policy: ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec!["localhost".to_string()],
+                allow_loopback_probe: true,
+                timeout_ms: 3_000,
+                extra_root_certs_der: vec![cls_cert],
+            },
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    h2.join().unwrap();
+    assert!(!rep_cls.passed);
+    assert_eq!(
+        rep_cls.tls_probes[0].outcome,
+        TlsProbeOutcome::ClassicalFallbackOnly
+    );
+
+    // 3. Synthetic middlebox MTU dropper: drops connections with ClientHello record > 1000 B,
+    //    proxies smaller classical ClientHellos -> MiddleboxMtuDrop (FAIL).
+    let (backend_port, backend_cert, h_back) = spawn_local_tls_server(vec![kx_group::X25519], 1);
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_port = proxy_listener.local_addr().unwrap().port();
+    let h_proxy = thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut client, _)) = proxy_listener.accept() else {
+                break;
+            };
+            let _ = client.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = client.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut hdr = [0u8; 5];
+            if client.read_exact(&mut hdr).is_err() {
+                continue;
+            }
+            let rec_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            if rec_len > 1000 {
+                // Drop oversized ML-KEM ClientHello immediately (simulating broken middlebox/DPI).
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                drop(client);
+                continue;
+            }
+            let mut payload = vec![0u8; rec_len];
+            if client.read_exact(&mut payload).is_err() {
+                continue;
+            }
+            if let Ok(mut backend) = TcpStream::connect(("127.0.0.1", backend_port)) {
+                let _ = backend.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = backend.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = backend.write_all(&hdr);
+                let _ = backend.write_all(&payload);
+                let _ = backend.flush();
+                let mut c2 = client.try_clone().unwrap();
+                let mut b2 = backend.try_clone().unwrap();
+                let t1 = thread::spawn(move || {
+                    let _ = std::io::copy(&mut c2, &mut b2);
+                    let _ = b2.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut backend, &mut client);
+                let _ = client.shutdown(std::net::Shutdown::Both);
+                let _ = t1.join();
+            }
+        }
+    });
+
+    let rep_mtu = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec![format!("localhost:{proxy_port}")],
+            probe_policy: ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec!["localhost".to_string()],
+                allow_loopback_probe: true,
+                timeout_ms: 3_000,
+                extra_root_certs_der: vec![backend_cert],
+            },
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    h_proxy.join().unwrap();
+    h_back.join().unwrap();
+
+    assert!(!rep_mtu.passed);
+    assert_eq!(
+        rep_mtu.tls_probes[0].outcome,
+        TlsProbeOutcome::MiddleboxMtuDrop
+    );
+}
+
+#[test]
+fn ssrf_guard_blocks_unapproved_hosts_and_non_public_ips() {
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("README.txt"), "empty").unwrap();
+    let cfg = LookapqcConfig::default();
+
+    // Missing opt-in
+    let e1 = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec!["example.com:443".to_string()],
+            probe_policy: ProbePolicy::default(),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(e1, VerifyError::ProbePolicyDenied { .. }));
+
+    // Empty allowlist
+    let e2 = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec!["example.com:443".to_string()],
+            probe_policy: ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec![],
+                ..ProbePolicy::default()
+            },
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(e2, VerifyError::ProbePolicyDenied { .. }));
+
+    // Host not in allowlist
+    let e3 = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            probe_targets: vec!["evil.com:443".to_string()],
+            probe_policy: ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec!["*.staging.example.com".to_string()],
+                ..ProbePolicy::default()
+            },
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(e3, VerifyError::ProbePolicyDenied { .. }));
+
+    // Loopback / RFC1918 / metadata IPs blocked by SSRF check when allow_loopback_probe is false
+    for addr in [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.5.4",
+        "192.168.1.1",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "fc00::1",
+        "fe80::1",
+        "fec0::1",
+        "64:ff9b:1::1",
+        "168.63.129.16",
+    ] {
+        let ip: IpAddr = addr.parse().unwrap();
+        assert!(!is_ip_allowed(ip, false), "IP {addr} should be blocked");
+    }
+    assert!(is_ip_allowed("127.0.0.1".parse().unwrap(), true));
+    assert!(is_ip_allowed("93.184.216.34".parse().unwrap(), false));
+}

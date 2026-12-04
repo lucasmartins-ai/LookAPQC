@@ -2,7 +2,7 @@
 
 **Local-first, deterministic Rust Pre-flight & Blast-Radius Guardrail for Post-Quantum Cryptography (PQC) migrations.**
 
-> **Project Status:** Phases 1–2 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-cli`). See [`ROADMAP.md`](./ROADMAP.md) for Phase 3 (`lookapqc-mcp`) milestones.
+> **Project Status:** Phases 1–3 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-verify` + `lookapqc-mcp` + `lookapqc-cli`). See [`ROADMAP.md`](./ROADMAP.md) for beyond-MVP milestones.
 
 ---
 
@@ -24,7 +24,7 @@ LookAPQC correlates your codebase, `Dockerfile`/lockfiles, reverse-proxy configs
 ## Phase 1 Capabilities
 
 - **Surfaces Inspected:**
-  - Infrastructure & Runtimes: `Dockerfile`, `nginx.conf` (with `include` resolution and block inheritance), `sshd_config`, `.pem`/`.crt`/`.cer`/`.key`/`.pub`, and manifests/lockfiles (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `go.mod`, `Cargo.toml`, `pyproject.toml`, `requirements.txt`).
+  - Infrastructure & Runtimes: `Dockerfile`, `nginx.conf` (with `include` resolution and block inheritance), `sshd_config`, Envoy (`envoy.yaml`), Caddy (`Caddyfile`), Terraform/HCL (`*.tf` managed cloud TLS listeners/policies), `.pem`/`.crt`/`.cer`/`.key`/`.pub`, and manifests/lockfiles (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `go.mod`, `Cargo.toml`, `pyproject.toml`, `requirements.txt`).
   - Data Schemas: SQL DDL/migrations (`.sql`), Prisma (`schema.prisma`), and Drizzle TypeScript tables.
   - Application AST (`tree-sitter`): TypeScript/JavaScript, Go, and Python (with single-file import and constant resolution, plus detection of obsolete draft names like `Kyber*` and `Dilithium*`).
 - **Correlation Engines:**
@@ -37,11 +37,11 @@ LookAPQC correlates your codebase, `Dockerfile`/lockfiles, reverse-proxy configs
   - **Agent Compact JSON `1.0`** (`--format agent-json` / `--out-json`)
   - **SARIF 2.1.0** (`--format sarif` / `--out-sarif`) for GitHub Code Scanning
 
-## CLI Quickstart (Phases 1–2)
+## CLI & MCP Quickstart (Phases 1–3)
 
 ```bash
-# Build from source (MSRV 1.89+)
-cargo build --release --bin lookapqc
+# Build CLI and MCP server from source (MSRV 1.89+; requires CMake/C compiler for live TLS probe)
+cargo build --release --workspace
 
 # Terminal summary against NCSC 2028 policy (default)
 cargo run --bin lookapqc -- scan .
@@ -63,17 +63,46 @@ lookapqc codemod .
 lookapqc codemod . --apply
 
 # Extract minimal-token AST/schema refactor slices for AI agents (never auto-edits SQL/ORMs)
-lookapqc slice . --all-agent --format json
+lookapqc slice . --all-agent-refactors --format json
+
+# Pre-PR verify_sandbox gate against Git baseline + optional allowlisted hybrid PQC TLS probe (Phase 3)
+lookapqc verify . --baseline HEAD --format json
+lookapqc verify . --baseline HEAD \
+  --allow-network-probe \
+  --allow-probe-host staging.example.com \
+  --probe staging.example.com:443
 
 # Generate optional lookapqc.toml overrides
 lookapqc init
 ```
 
-Exit codes: `0` (clean / below threshold), `1` (`--fail-on` threshold triggered, or `codemod` safety/verification refusal), `2` (invalid CLI arguments, malformed config, or unreadable path).
+Exit codes: `0` (clean / below threshold / verification passed), `1` (`--fail-on` threshold triggered, or `verify` / `codemod` safety/verification failure), `2` (invalid CLI arguments, malformed config, SSRF policy denial, or unreadable path).
+
+### Local MCP Server (`lookapqc-mcp`)
+
+Register `lookapqc-mcp` over `stdio` in Antigravity, Claude Code (`.mcp.json`), or Cursor (`.cursor/mcp.json`):
+
+```json
+{
+  "mcpServers": {
+    "lookapqc": {
+      "command": "lookapqc-mcp",
+      "args": [
+        "--workspace-root",
+        "/path/to/repo"
+      ]
+    }
+  }
+}
+```
+
+Pass `--allow-apply` only if you want `apply_codemod(apply: true)` to mutate files on disk, and `--allow-network-probe --allow-probe-host <HOST>` to enable allowlisted staging TLS probes in `verify_sandbox`. Loopback probes are blocked in MCP mode.
 
 ## Documentation
 
-- [`docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md`](./docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md) — Detailed Phase 1 technical specification
+- [`docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md`](./docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md) — Phase 1 specification
+- [`docs/superpowers/specs/2026-12-04-lookapqc-phase2-design.md`](./docs/superpowers/specs/2026-12-04-lookapqc-phase2-design.md) — Phase 2 specification
+- [`docs/superpowers/specs/2026-12-04-lookapqc-phase3-design.md`](./docs/superpowers/specs/2026-12-04-lookapqc-phase3-design.md) — Phase 3 specification (`lookapqc-mcp`, `verify_sandbox`, Envoy/Caddy/Terraform)
 - [`ARCHITECTURE.md`](./ARCHITECTURE.md) — Pipeline architecture, module boundaries, and ADRs
 - [`ROADMAP.md`](./ROADMAP.md) — Phases 1, 2, 3, and beyond
 - [`AGENTS.md`](./AGENTS.md) — Operational contract and checklists for contributors and coding agents

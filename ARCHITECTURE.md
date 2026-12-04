@@ -1,6 +1,6 @@
 # LookAPQC Architecture
 
-This document describes the technical architecture of LookAPQC Phases 1–2 (Pre-flight Guardrail, Runtime-Gated Codemods, and Minimal-Token Refactor Slicing) and its clean extension boundaries for Phase 3 (`mcp`).
+This document describes the technical architecture of LookAPQC Phases 1–3 (Pre-flight Guardrail, Runtime-Gated Codemods, Minimal-Token Refactor Slicing, `verify_sandbox`, Live Hybrid PQC TLS Probing, and Local `stdio` MCP Server).
 
 ## 1. High-Level Data Flow
 
@@ -30,7 +30,7 @@ flowchart TD
 
 ## 2. Crate & Module Responsibilities
 
-Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-codemod` -> `lookapqc-core` (`renderers` -> `engines` -> `extractors` -> `model`). `lookapqc-core` remains 100% read-only (`scan_repo` / `scan_repo_with_overrides`); `lookapqc-codemod` owns `planner` (migration buckets & supplier blockers), `codemod` (surgical `TextEdit` patches, atomic anti-symlink writes, Layer-1 in-memory re-scan verification, optional Layer-2 `nginx -t`/`sshd -T` checks), and `slicer` (minimal AST/block context extraction with private-key redaction).
+Dependency direction is strictly unidirectional: `lookapqc-cli` + `lookapqc-mcp` -> `lookapqc-verify` + `lookapqc-codemod` -> `lookapqc-core` (`renderers` -> `engines` -> `extractors` -> `model`). `lookapqc-core` and `lookapqc-codemod` remain 100% pure Rust and zero-C (`lookapqc-core` strictly read-only via `scan_repo` / `scan_repo_with_overrides`); `lookapqc-codemod` owns `planner`, `codemod`, and `slicer`; `lookapqc-verify` isolates `verify_sandbox` gates and optional `rustls`/`aws-lc-rs` probing behind `live-tls-probe` with SSRF guards; `lookapqc-mcp` exposes the confined NDJSON JSON-RPC 2.0 `stdio` server.
 
 | Layer | Module | Responsibility | Forbidden |
 | --- | --- | --- | --- |
@@ -42,11 +42,12 @@ Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-cod
 | **Engines** | `core::engines::*` | Correlate cross-file facts (`runtime_pin`, `blast_radius`, `policy_risk`) and produce sorted `Finding`s. | File reading or formatting strings for terminal colors. |
 | **Renderers** | `core::renderers::*` | Pure serialization of `Report` into `terminal`, `cyclonedx` (1.7), `agent-json` (1.0), and `sarif` (2.1.0). | Re-evaluating policy logic. |
 
-## 3. Extractor Surfaces (Phase 1)
+## 3. Extractor Surfaces (Phases 1–3)
 
-- **Runtime (`runtime.rs`):** Extracts OS/OpenSSL base image hints (`Dockerfile`), Go toolchain (`go.mod`), Python/Node crypto/JWT library versions (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`).
+- **Runtime (`runtime.rs`):** Extracts OS/OpenSSL base image hints (`Dockerfile`), Envoy (`envoyproxy/envoy:*`) & Caddy (`caddy:*`) container image versions, Go toolchain (`go.mod`), Python/Node crypto/JWT library versions (`package.json`, `package-lock.json`, `pnpm-lock.yaml`, `pyproject.toml`, `requirements.txt`, `Cargo.toml`).
 - **Nginx (`nginx.rs`):** Dedicated parser resolving relative `include`s (cycle guard, max depth `16`) and scope inheritance (`http -> server -> location`) for TLS protocols, `ssl_ecdh_curve`, ciphers, and header buffer limits (`large_client_header_buffers`, `client_header_buffer_size`).
 - **OpenSSH (`openssh.rs`):** First-match `sshd_config` parser extracting `KexAlgorithms`, `HostKeyAlgorithms`, `PubkeyAcceptedAlgorithms`, and `Ciphers`.
+- **Envoy (`envoy.rs`), Caddy (`caddy.rs`), Terraform/HCL (`terraform.rs`):** Pure-Rust structural extractors for `envoy.yaml` (`ecdh_curves`, TLS bounds, `max_request_headers_kb`, draft detection), `Caddyfile` (`tls { protocols ... curves ... }`), and `*.tf` cloud TLS policies (`aws_lb_listener`, `aws_cloudfront_distribution`, `cloudflare_zone_settings_override`, `google_compute_ssl_policy`), routed as non-codemod `AgentRefactor` slices.
 - **PEM/X.509 (`pem.rs`):** Pure-Rust `x509-parser` + `pem` inspection of `.pem`/`.crt`/`.cer`/`.pub` bundles (algorithm, bit size, DER byte length, chain length, `not_after`) and redacted header-only metadata for private keys.
 - **Schemas (`schema.rs` + Drizzle in `ast/ts_js.rs`):** SQL (`sqlparser` + resilient DDL fallback), `schema.prisma`, and Drizzle TS `varchar` columns filtered by positive crypto-storage patterns and negative exclusions (`*_id`, `*_hash`, `*_at`, `csrf_token`, etc.).
 - **AST (`ast/{ts_js,go,python}.rs`):** `tree-sitter` queries with single-file import alias tracking and local constant resolution covering TLS configs, crypto primitives, JWT signing/verification, and obsolete draft identifiers (`Kyber*`, `Dilithium*`, `SPHINCS*`).
@@ -64,4 +65,4 @@ Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-cod
 - **ADR-003 — Zero C/C++ cryptographic dependencies in Phase 1:** Deferring `aws-lc-rs` and live TLS probing to Phase 3 keeps Phase 1 pure Rust (`x509-parser` + `tree-sitter`), eliminating CMake/OpenSSL build friction across developer machines and CI runners.
 - **ADR-004 — Opt-in Mosca rule (`x + y > z`):** Static source inspection cannot observe data confidentiality lifetimes (`x`). Computing Mosca only when `data_retention_years` is declared in `lookapqc.toml` prevents fabricated risk scores.
 - **ADR-005 — Deterministic report identifiers and omitted timestamps by default:** CycloneDX `serialNumber` uses UUIDv5 over the canonical report digest and timestamps require `--timestamp`, ensuring byte-for-byte reproducible outputs across parallel `rayon` runs.
-- **ADR-006 — Workspace split (`core` + `codemod` + `cli`) ready for `mcp`:** Keeping `lookapqc-core` read-only and isolating planning, patching, and slicing in `lookapqc-codemod` lets `lookapqc-cli` and Phase 3 (`lookapqc-mcp`) share the exact same deterministic analysis and remediation pipelines without architectural refactoring.
+- **ADR-006 — Workspace split (`core` + `codemod` + `verify` + `mcp` + `cli`):** Keeping `lookapqc-core` and `lookapqc-codemod` pure Rust/zero-C while isolating `aws-lc-rs`/`rustls` probing inside `lookapqc-verify` (`live-tls-probe` feature) and protocol framing inside `lookapqc-mcp` preserves fast offline builds and guarantees identical analysis/remediation behavior across CLI and AI agents.

@@ -18,10 +18,15 @@ use lookapqc_core::renderers::{self, OutputFormat};
 use lookapqc_core::{
     CliOverrides, CoreError, FailOn, LookapqcConfig, PolicyProfile, TargetDsa, scan_repo,
 };
+use lookapqc_verify::{
+    ProbePolicy, VerifyError, VerifyOptions, render_verify_json, render_verify_terminal,
+    verify_sandbox,
+};
 
 enum CliError {
     Core(CoreError),
     Remediate(RemediateError),
+    Verify(VerifyError),
 }
 
 impl fmt::Display for CliError {
@@ -29,6 +34,7 @@ impl fmt::Display for CliError {
         match self {
             Self::Core(e) => write!(f, "{e}"),
             Self::Remediate(e) => write!(f, "{e}"),
+            Self::Verify(e) => write!(f, "{e}"),
         }
     }
 }
@@ -42,6 +48,12 @@ impl From<CoreError> for CliError {
 impl From<RemediateError> for CliError {
     fn from(value: RemediateError) -> Self {
         Self::Remediate(value)
+    }
+}
+
+impl From<VerifyError> for CliError {
+    fn from(value: VerifyError) -> Self {
+        Self::Verify(value)
     }
 }
 
@@ -192,6 +204,65 @@ enum Commands {
         /// Extract slices for all AgentRefactor and ImmediateHygiene findings
         #[arg(long, required_unless_present = "finding")]
         all_agent_refactors: bool,
+
+        /// Output format (`terminal` or `json`)
+        #[arg(long, value_enum, default_value_t = SubFormatArg::Terminal)]
+        format: SubFormatArg,
+
+        /// Regulatory policy profile
+        #[arg(long, value_enum)]
+        policy: Option<PolicyArg>,
+
+        /// Target ML-DSA parameter set
+        #[arg(long, value_enum)]
+        target_dsa: Option<TargetDsaArg>,
+
+        /// Path to lookapqc.toml
+        #[arg(long, value_name = "PATH")]
+        config: Option<PathBuf>,
+
+        /// Maximum file size in bytes for source/config/schema files
+        #[arg(long, value_name = "N")]
+        max_file_bytes: Option<usize>,
+    },
+
+    /// Pre-PR verification gate blocking obsolete drafts, downgrades, SizeOverflow regressions, and optional live PQC TLS probes
+    Verify {
+        /// Target repository directory
+        #[arg(default_value = ".")]
+        path: PathBuf,
+
+        /// Git revision baseline (e.g., HEAD or main) for semantic diff comparison
+        #[arg(long, value_name = "GIT_REF")]
+        baseline: Option<String>,
+
+        /// Scope regression checks to specific repo-relative POSIX paths (repeatable)
+        #[arg(long = "changed", value_name = "REL_PATH")]
+        changed_files: Vec<String>,
+
+        /// Also run staged syntax checks (gofmt, sshd -t, nginx -t) without modifying disk
+        #[arg(long)]
+        verify_tools: bool,
+
+        /// Target endpoint (`host` or `host:port`) for hybrid X25519MLKEM768 + middlebox MTU TLS probe (repeatable)
+        #[arg(long = "probe", value_name = "HOST[:PORT]")]
+        probe_targets: Vec<String>,
+
+        /// Opt in to live network probing for `--probe`
+        #[arg(long)]
+        allow_network_probe: bool,
+
+        /// Allowlisted hostname or wildcard (`*.staging.example.com`) for `--probe` (repeatable)
+        #[arg(long = "allow-probe-host", value_name = "HOST")]
+        allow_probe_hosts: Vec<String>,
+
+        /// Explicitly permit probing loopback addresses (`127.0.0.1` / `::1`) for local staging verification
+        #[arg(long)]
+        allow_loopback_probe: bool,
+
+        /// Timeout in milliseconds for outbound TLS probe connections (default: 5000)
+        #[arg(long, default_value_t = 5000, value_name = "MS")]
+        probe_timeout_ms: u64,
 
         /// Output format (`terminal` or `json`)
         #[arg(long, value_enum, default_value_t = SubFormatArg::Terminal)]
@@ -491,6 +562,60 @@ fn run(cli: Cli) -> Result<ExitCode, CliError> {
             };
             write_stdout(&rendered)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Verify {
+            path,
+            baseline,
+            changed_files,
+            verify_tools,
+            probe_targets,
+            allow_network_probe,
+            allow_probe_hosts,
+            allow_loopback_probe,
+            probe_timeout_ms,
+            format,
+            policy,
+            target_dsa,
+            config,
+            max_file_bytes,
+        } => {
+            let overrides = CliOverrides {
+                profile: policy.map(Into::into),
+                target_dsa: target_dsa.map(Into::into),
+                fail_on: None,
+                max_file_bytes,
+            };
+            let resolved_config =
+                LookapqcConfig::load_and_merge(&path, config.as_deref(), &overrides)?;
+
+            let opts = VerifyOptions {
+                baseline_ref: baseline,
+                baseline_report: None,
+                changed_files,
+                verify_tools,
+                probe_targets,
+                probe_policy: ProbePolicy {
+                    allow_network_probe,
+                    allowed_hosts: allow_probe_hosts,
+                    allow_loopback_probe,
+                    timeout_ms: probe_timeout_ms,
+                    extra_root_certs_der: Vec::new(),
+                },
+            };
+            let verify_report = verify_sandbox(&path, &resolved_config, &opts)?;
+            let no_color = std::env::var_os("NO_COLOR").is_some();
+
+            let rendered = match format {
+                SubFormatArg::Terminal => render_verify_terminal(&verify_report, no_color),
+                SubFormatArg::Json => render_verify_json(&verify_report)?,
+            };
+            write_stdout(&rendered)?;
+
+            if verify_report.passed {
+                Ok(ExitCode::SUCCESS)
+            } else {
+                Ok(ExitCode::from(1))
+            }
         }
     }
 }

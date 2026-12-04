@@ -15,6 +15,7 @@ path = "src/main.rs"
 clap.workspace = true
 lookapqc-codemod = { path = "../lookapqc-codemod" }
 lookapqc-core = { path = "../lookapqc-core" }
+lookapqc-verify = { path = "../lookapqc-verify" }
 
 [dev-dependencies]
 tempfile.workspace = true

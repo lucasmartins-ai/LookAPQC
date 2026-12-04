@@ -5,7 +5,7 @@ This file defines the working contract for AI coding agents and human contributo
 ## 1. Project Overview & Lifecycle Status
 
 - **Product:** LookAPQC — a local-first, deterministic Rust **Pre-flight & Blast-Radius Guardrail** for Post-Quantum Cryptography (PQC) readiness (Open-Core, Apache-2.0 core).
-- **Current Status:** Phase 2 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, migration planner, runtime-gated codemods, minimal-token AST/block slicer, 6 synthetic fixture repositories). Ready for Phase 3 (`lookapqc-mcp`) planning per `ROADMAP.md`.
+- **Current Status:** Phases 1–3 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-verify` + `lookapqc-mcp` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, migration planner, runtime-gated codemods, minimal-token AST/block slicer, `verify_sandbox` + hybrid PQC TLS probe, `stdio` MCP server, 9 synthetic fixture repositories).
 - **Language Policy:** All source code, documentation, comments, identifiers, fixtures, and commit messages MUST be in **English**. Never add `Co-Authored-By` or AI/agent attribution trailers.
 
 ## 2. Workspace Layout
@@ -15,8 +15,10 @@ LookAPQC/
 ├── Cargo.toml                  # Workspace root (edition = "2024", rust-version = "1.89")
 ├── Cargo.lock                  # Committed for deterministic CLI builds
 ├── crates/
-│   ├── lookapqc-core/          # Pure read-only analysis engine (no terminal I/O, no exit codes)
-│   ├── lookapqc-codemod/       # Migration planner, runtime-gated codemod engine, and AST slicer
+│   ├── lookapqc-core/          # Pure read-only analysis engine (zero-C, no terminal I/O, no exit codes)
+│   ├── lookapqc-codemod/       # Migration planner, runtime-gated codemod engine, and AST slicer (zero-C)
+│   ├── lookapqc-verify/        # verify_sandbox static/baseline gates + optional hybrid PQC TLS probe
+│   ├── lookapqc-mcp/           # Confined stdio JSON-RPC 2.0 MCP server wrapping all 5 primitives
 │   └── lookapqc-cli/           # clap CLI binary (`lookapqc`)
 ├── fixtures/                   # Synthetic test repositories & golden contract files
 └── docs/superpowers/specs/     # Approved design specifications
@@ -30,6 +32,7 @@ Once the Rust workspace is scaffolded, every code change MUST pass all three che
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo check -p lookapqc-verify --no-default-features
 ```
 
 Before committing code or configuration changes, also run the required code review workflow if applicable to the active harness.
@@ -71,17 +74,21 @@ Before committing code or configuration changes, also run the required code revi
 2. Guarantee deterministic ordering and verify zero private-key leakage.
 3. Wire the format into `lookapqc-cli` (`--format` or `--out-*` flag) and add contract + parallel-determinism tests.
 
-## 6. CLI Contract Reference (Phases 1–2)
+## 6. CLI & MCP Contract Reference (Phases 1–3)
 
-- Subcommands:
+- Subcommands (`lookapqc`):
   - `lookapqc scan [PATH]` (default `.`) — pre-flight analysis and CBOM/SARIF/JSON reporting.
   - `lookapqc init` — scaffold starter `lookapqc.toml`.
   - `lookapqc plan [PATH]` — bucketized PQC migration plan (`--format <terminal|json>`).
-  - `lookapqc codemod [PATH]` — runtime-gated surgical PQC remediation (dry-run by default; `--apply`, `--verify-tools`, `--id <FINDING_ID>`).
-  - `lookapqc slice [PATH] --id <FINDING_ID>` / `--all-agent` — extract minimal-token refactor context slices (`--format <terminal|json>`).
+  - `lookapqc codemod [PATH]` — runtime-gated surgical PQC remediation (dry-run by default; `--apply`, `--verify-tools`, `--only <ID,...>`).
+  - `lookapqc slice [PATH] --finding <ID>` / `--all-agent-refactors` — extract minimal-token refactor context slices (`--format <terminal|json>`).
+  - `lookapqc verify [PATH]` — pre-PR `verify_sandbox` gate (`--baseline <GIT_REF>`, `--changed <REL_PATH>`, `--verify-tools`, `--probe <HOST[:PORT]>`, `--allow-network-probe`, `--allow-probe-host <HOST>`, `--allow-loopback-probe`, `--format <terminal|json>`).
+- MCP server (`lookapqc-mcp`):
+  - Flags: `--workspace-root <DIR>` (confined canonical non-symlink root), `--allow-apply`, `--allow-network-probe`, `--allow-probe-host <HOST>`, `--probe-timeout-ms <MS>`.
+  - Tools: `scan_cbom`, `plan_migration`, `apply_codemod`, `get_refactor_slice`, `verify_sandbox`. Loopback probing is always disabled in MCP mode.
 - Key flags (`scan` / shared): `--format <terminal|agent-json|cyclonedx|sarif>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
-- Exit codes: `0` (pass), `1` (`--fail-on` threshold violated, or `codemod` verification/safety refusal), `2` (CLI/config/IO error).
-- Phase 2 invariants: `lookapqc-core` remains 100% read-only; `lookapqc-codemod` uses atomic anti-symlink writes, in-memory `scan_repo_with_overrides` Layer-1 verification before touching disk, and never auto-edits SQL/ORM schema findings (`LPQC012`).
+- Exit codes: `0` (pass), `1` (`--fail-on` threshold violated, or `verify`/`codemod` verification/safety refusal), `2` (CLI/config/SSRF-policy/IO error).
+- Phase 2–3 invariants: `lookapqc-core` & `lookapqc-codemod` remain zero-C (`lookapqc-core` read-only); `lookapqc-codemod` uses atomic anti-symlink writes and Layer-1 in-memory verification; `lookapqc-verify` isolates `rustls`/`aws-lc-rs` behind feature `live-tls-probe` with strict SSRF checks and blocks `SizeOverflow` without blocking `SizeAdvisory`.
 
 ## 7. Documentation Maintenance
 

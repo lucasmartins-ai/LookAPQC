@@ -1,0 +1,25 @@
+[package]
+name = "lookapqc-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Synchronous stdio Model Context Protocol server exposing LookAPQC pre-flight, codemod, slice, and verify_sandbox tools"
+
+[[bin]]
+name = "lookapqc-mcp"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+lookapqc-codemod = { path = "../lookapqc-codemod" }
+lookapqc-core = { path = "../lookapqc-core" }
+lookapqc-verify = { path = "../lookapqc-verify" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true

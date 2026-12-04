@@ -1,0 +1,27 @@
+[package]
+name = "lookapqc-verify"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Pre-PR verification sandbox, anti-draft/downgrade/budget gates, and hybrid PQC TLS probe"
+
+[features]
+default = ["live-tls-probe"]
+live-tls-probe = ["dep:rustls", "dep:rustls-pki-types", "dep:webpki-roots"]
+
+[dependencies]
+lookapqc-codemod = { path = "../lookapqc-codemod" }
+lookapqc-core = { path = "../lookapqc-core" }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+webpki-roots = { workspace = true, optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true

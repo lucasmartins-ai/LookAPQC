@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Phase 3 MCP server, `verify_sandbox`, live hybrid TLS probe, and expanded extractor pack (`crates/lookapqc-verify`, `crates/lookapqc-mcp`, `lookapqc verify`, Envoy/Caddy/Terraform):
+  - Pure-Rust extractors and block slicers for Envoy (`envoy.yaml` `ecdh_curves`, draft detection, `max_request_headers_kb`), Caddy (`Caddyfile` `tls { protocols ... curves ... }`), and Terraform/HCL (`*.tf` AWS ALB/CloudFront, Cloudflare, GCP SSL policies), plus Dockerfile version hints for Envoy and Caddy.
+  - `crates/lookapqc-verify` enforcing 5 deterministic pre-PR gates (`no_obsolete_drafts`, `no_algorithm_downgrade`, `byte_budget_safety` distinguishing `SizeOverflow` from non-blocking `SizeAdvisory`, `no_new_parse_or_runtime_breaks`, `secret_hygiene`) over clean `git archive` baselines plus optional `live-tls-probe` (`rustls` + `aws-lc-rs`, `X25519MLKEM768` verification, `MiddleboxMtuDrop` detection, strict SSRF allowlists).
+  - `crates/lookapqc-mcp` synchronous NDJSON `stdio` MCP server exposing `scan_cbom`, `plan_migration`, `apply_codemod`, `get_refactor_slice`, and `verify_sandbox` with workspace confinement and explicit `--allow-apply` / `--allow-network-probe` / `--allow-probe-host` guards.
+  - `lookapqc verify` CLI subcommand, 3 synthetic fixtures (`envoy-pinned-and-draft`, `terraform-aws-alb`, `caddy-pinned`), offline `X25519MLKEM768` / `MiddleboxMtuDrop` TLS server tests, and reproducible 9-fixture `agent_benchmark` suite.
 - Phase 2 remediation & slicing workspace extensions (`crates/lookapqc-codemod`, `lookapqc scan_repo_with_overrides`, CLI subcommands `plan`, `codemod`, `slice`):
   - Bucketized migration planner (`build_plan`, terminal & JSON output) separating deterministic codemods, agent refactor items, and external blockers.
   - Runtime-gated surgical codemods for Nginx (`nginx.conf` KEX pins + `large_client_header_buffers`), OpenSSH (`sshd_config`), and Go `tls.Config` (`CurvePreferences` with `go.mod >= 1.24`), verified in memory before atomic anti-symlink writes (dry-run by default, optional `--verify-tools`).

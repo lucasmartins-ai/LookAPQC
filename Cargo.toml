@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/lookapqc-core", "crates/lookapqc-codemod", "crates/lookapqc-cli"]
+members = ["crates/lookapqc-core", "crates/lookapqc-codemod", "crates/lookapqc-verify", "crates/lookapqc-mcp", "crates/lookapqc-cli"]
 resolver = "3"
 
 [workspace.package]
@@ -14,10 +14,14 @@ clap = { version = "4.6", features = ["derive"] }
 globset = "0.4"
 ignore = "0.4"
 rayon = "1.12"
+rcgen = "0.14"
+rustls = "0.23"
+rustls-pki-types = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 sqlparser = "0.64"
+tar = "0.4"
 tempfile = "3"
 thiserror = "2.0"
 toml = "1.2"
@@ -27,4 +31,5 @@ tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"
 tree-sitter-typescript = "0.23.2"
 uuid = { version = "1.29", features = ["v5"] }
+webpki-roots = "1"
 x509-parser = "0.18"

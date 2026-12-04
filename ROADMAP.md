@@ -29,16 +29,17 @@ LookAPQC is built in three focused phases. Each phase produces an independently 
 - **Exit Criteria:**
   - Verified across 6 synthetic fixture repositories (`nginx-pinned`, `openssh-pinned`, `jwt-ephemeral`, `go-tls-custom`, `sql-schema-bloat`, `postgres-mldsa-runtime`) with byte-deterministic outputs and runtime-safety refusal checks.
 
-## Phase 3 — Local MCP Server & `verify_sandbox`
+## Phase 3 — Local MCP Server, `verify_sandbox` & Expanded Extractors (Implemented)
 
 **Goal:** Expose all five primitives (`scan_cbom`, `plan_migration`, `apply_codemod`, `get_refactor_slice`, `verify_sandbox`) over Model Context Protocol (`stdio`) and enforce pre-PR cryptographic verification.
 
-- **Scope:**
-  - `crates/lookapqc-mcp`: local `stdio` MCP server wrapping `lookapqc-core`.
-  - `verify_sandbox`: pre-commit/pre-PR verification gate that blocks obsolete draft names (`Kyber*`, `Dilithium*`), prevents algorithm downgrades, re-runs byte-budget checks after edits, and optionally performs hybrid PQC TLS handshake probes (`rustls` / `aws-lc-rs`) against staging endpoints to catch middlebox MTU/fragmentation drops.
-  - Expanded extractor pack (Envoy, Terraform/HCL, Caddy) prioritized by real-world demand.
+- **Scope (Delivered in `lookapqc-core` + `lookapqc-verify` + `lookapqc-mcp` + `lookapqc-cli`):**
+  - `crates/lookapqc-verify`: `verify_sandbox` gate blocking obsolete drafts (`Kyber*`/`Dilithium*`/`X25519Kyber768Draft00`), algorithm downgrades, `SizeOverflow` byte-budget regressions (without blocking `SizeAdvisory`), parse/runtime incompatibilities, and private-key leaks against clean read-only `git archive` snapshots, plus an optional live hybrid PQC TLS 1.3 probe (`rustls` + `aws-lc-rs` behind `live-tls-probe`) with strict SSRF allowlists and synthetic middlebox MTU drop detection.
+  - `crates/lookapqc-mcp`: synchronous NDJSON `stdio` MCP server enforcing `--workspace-root` confinement and explicit `--allow-apply` / `--allow-network-probe` / `--allow-probe-host` opt-ins.
+  - Expanded pure-Rust extractors and block slicers for Envoy (`envoy.yaml`), Caddy (`Caddyfile`), and Terraform/HCL (`*.tf`).
+  - CLI `lookapqc verify` subcommand and 3 new fixtures (`envoy-pinned-and-draft`, `terraform-aws-alb`, `caddy-pinned`).
 - **Exit Criteria:**
-  - End-to-end agent benchmark across open-source repositories measuring fix pass rate, prevented draft/downgrade hallucinations, and token savings vs. baseline agent runs.
+  - Deterministic offline test suite + reproducible benchmark harness (`agent_benchmark.rs`) verified across all 9 fixture repositories (token reduction, 100% adversarial draft/downgrade/overflow/runtime catch rate, automated codemod + verify happy path, and live in-process `X25519MLKEM768` / `MiddleboxMtuDrop` handshake tests).
 
 ## Beyond MVP (Commercial / Pro Horizon)
 

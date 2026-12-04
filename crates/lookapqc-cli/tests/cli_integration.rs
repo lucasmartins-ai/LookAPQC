@@ -236,4 +236,35 @@ fn plan_codemod_and_slice_cli_workflow_end_to_end() {
         .output()
         .unwrap();
     assert_eq!(bad_slice.status.code(), Some(2));
+
+    // 6. verify passes (exit 0) on the remediated nginx.conf, and fails (exit 1) when draft injected
+    let verify_ok = Command::new(bin_path())
+        .args(["verify"])
+        .arg(dir.path())
+        .args(["--changed", "nginx.conf", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(verify_ok.status.code(), Some(0));
+
+    fs::write(
+        dir.path().join("draft.ts"),
+        "export const k = 'Kyber768';\n",
+    )
+    .unwrap();
+    let verify_fail = Command::new(bin_path())
+        .args(["verify"])
+        .arg(dir.path())
+        .args(["--changed", "draft.ts"])
+        .output()
+        .unwrap();
+    assert_eq!(verify_fail.status.code(), Some(1));
+
+    // 7. verify with --probe without --allow-network-probe returns exit code 2
+    let verify_denied = Command::new(bin_path())
+        .args(["verify"])
+        .arg(dir.path())
+        .args(["--probe", "example.com:443"])
+        .output()
+        .unwrap();
+    assert_eq!(verify_denied.status.code(), Some(2));
 }
