@@ -1096,6 +1096,13 @@ fn evaluate_crypto_fact(
                         | "SSLParameters.setProtocols"
                         | "SSLParameters.setEnabledProtocols"
                         | "System.setProperty(jdk.tls.client.protocols)"
+                        | "EnabledSslProtocols"
+                        | "SslProtocols"
+                        | "ServicePointManager.SecurityProtocol"
+                        | "SslStream.AuthenticateAsServer"
+                        | "SslStream.AuthenticateAsClient"
+                        | "SslStream.AuthenticateAsServerAsync"
+                        | "SslStream.AuthenticateAsClientAsync"
                 );
             if has_deprecated {
                 out.findings.push(Finding {
@@ -1349,7 +1356,10 @@ fn evaluate_crypto_fact(
         }
         CryptoPurpose::SignatureLongLived => {
             let upper_alg = crypto.algorithm.to_ascii_uppercase();
-            if upper_alg.starts_with("ML-DSA") || upper_alg.starts_with("SLH-DSA") {
+            if upper_alg.starts_with("ML-DSA")
+                || upper_alg.starts_with("SLH-DSA")
+                || upper_alg.starts_with("COMPOSITE-ML-DSA")
+            {
                 out.assets.push(make_asset(
                     &format!(
                         "sig-pqc-{}:{}:{}",

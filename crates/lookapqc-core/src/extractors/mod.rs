@@ -96,7 +96,7 @@ pub fn extract_file_with_overrides(
             app_config::extract(&file.rel_path, bytes, &mut store);
         }
         FileKind::CSharp => {
-            // No-op stub until Phase C lands the .NET extractor.
+            ast::csharp::extract(&file.rel_path, bytes, &mut store);
         }
     }
     store
@@ -108,19 +108,17 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn remaining_wave1_file_kinds_dispatch_to_noop_stubs() {
+    fn csharp_file_kind_dispatches_to_csharp_extractor() {
         let root = Path::new(".");
         let file = WalkedFile {
             rel_path: "Auth.cs".to_string(),
             abs_path: PathBuf::from("Auth.cs"),
             kind: FileKind::CSharp,
-            bytes: b"class Stub {}".to_vec(),
+            bytes: b"using System.Security.Cryptography;\nclass Auth { void F() { RSA.Create(2048); } }\n"
+                .to_vec(),
         };
         let store = extract_file(root, &file);
-        assert_eq!(
-            store,
-            FactStore::default(),
-            "expected no-op stub for Auth.cs"
-        );
+        assert_eq!(store.cryptos.len(), 1);
+        assert_eq!(store.cryptos[0].api_symbol, "RSA.Create");
     }
 }
