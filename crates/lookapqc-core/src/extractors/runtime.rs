@@ -560,20 +560,23 @@ fn detect_dotnet_image_runtime(
     let (repo_raw, tag_opt) = split_image_repo_and_tag(without_digest);
     let repo_lower = repo_raw.to_ascii_lowercase();
 
-    let is_runtime_repo = matches!(
+    let is_installed_runtime_repo = matches!(
         repo_lower.as_str(),
         "mcr.microsoft.com/dotnet/aspnet"
             | "mcr.microsoft.com/dotnet/runtime"
-            | "mcr.microsoft.com/dotnet/runtime-deps"
             | "mcr.microsoft.com/dotnet/core/aspnet"
             | "mcr.microsoft.com/dotnet/core/runtime"
+    );
+    // `sdk` is a builder image and `runtime-deps` ships only native OS deps (no .NET runtime),
+    // so neither confirms an `Exact` installed .NET runtime version.
+    let is_inferred_dotnet_repo = matches!(
+        repo_lower.as_str(),
+        "mcr.microsoft.com/dotnet/sdk"
+            | "mcr.microsoft.com/dotnet/core/sdk"
+            | "mcr.microsoft.com/dotnet/runtime-deps"
             | "mcr.microsoft.com/dotnet/core/runtime-deps"
     );
-    let is_sdk_repo = matches!(
-        repo_lower.as_str(),
-        "mcr.microsoft.com/dotnet/sdk" | "mcr.microsoft.com/dotnet/core/sdk"
-    );
-    if !is_runtime_repo && !is_sdk_repo {
+    if !is_installed_runtime_repo && !is_inferred_dotnet_repo {
         return None;
     }
 
@@ -600,7 +603,7 @@ fn detect_dotnet_image_runtime(
     }
 
     if let Some(ver) = extract_leading_dotnet_version(&tag_lower) {
-        if is_runtime_repo && is_recognized_ga_dotnet_tag(&tag_lower) {
+        if is_installed_runtime_repo && is_recognized_ga_dotnet_tag(&tag_lower) {
             return Some((name, ver, RuntimeConfidence::Exact));
         }
         return Some((name, ver, RuntimeConfidence::InferredFromBaseImage));
@@ -1072,16 +1075,147 @@ fn unquote_env_value(raw: &str) -> String {
 }
 
 fn extract_openssl_run_hint(run_line: &str) -> Option<String> {
-    let lower = run_line.to_ascii_lowercase();
-    for marker in ["openssl=", "libssl3=", "libssl3t64="] {
-        if let Some(pos) = lower.find(marker) {
-            let after = &run_line[pos + marker.len()..];
-            let ver: String = after
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
-                .collect();
-            if !ver.is_empty() {
-                return Some(ver);
+    let mut rest = run_line.trim();
+    if let Some(after_run) = rest.get(3..)
+        && rest[..3].eq_ignore_ascii_case("RUN")
+        && after_run.chars().next().is_some_and(char::is_whitespace)
+    {
+        rest = after_run.trim_start();
+    }
+    // Skip Dockerfile RUN flags (`--mount=...`, `--network=...`, `--security=...`).
+    while rest.starts_with("--") {
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        rest = rest[end..].trim_start();
+    }
+
+    // Exec-form JSON array `RUN ["apt-get", "install", "-y", "openssl=3.5.0-1"]`.
+    if rest.starts_with('[')
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(rest)
+    {
+        return extract_openssl_from_command_tokens(&arr);
+    }
+
+    for seg in split_shell_commands(rest) {
+        let tokens = split_docker_env_tokens(&seg);
+        if let Some(ver) = extract_openssl_from_command_tokens(&tokens) {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+fn split_shell_commands(input: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) if ch == q => {
+                quote = None;
+                cur.push(ch);
+            }
+            Some('"') if ch == '\\' => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            Some(_) => cur.push(ch),
+            None if ch == '\\' => {
+                cur.push(ch);
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            }
+            None if ch == '"' || ch == '\'' => {
+                quote = Some(ch);
+                cur.push(ch);
+            }
+            None if ch == ';' || ch == '\n' => {
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None if ch == '&' && chars.peek() == Some(&'&') => {
+                chars.next();
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None if ch == '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                if !cur.trim().is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Extracts an OpenSSL package version ONLY from an actual package-manager install/upgrade
+/// command (`apt-get install`, `apk add`, `dnf install`, etc.), never from `echo`/`printf`.
+fn extract_openssl_from_command_tokens(tokens: &[String]) -> Option<String> {
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        let tok = unquote_env_value(&tokens[idx]);
+        let is_env_assign = tok.contains('=')
+            && !tok.starts_with('-')
+            && tok.split_once('=').is_some_and(|(k, _)| {
+                !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            });
+        if is_env_assign || matches!(tok.as_str(), "env" | "sudo" | "command" | "exec") {
+            idx += 1;
+            continue;
+        }
+        break;
+    }
+
+    let cmd = unquote_env_value(tokens.get(idx)?);
+    let base_cmd = cmd.rsplit('/').next().unwrap_or(&cmd).to_ascii_lowercase();
+    let is_pkg_mgr = matches!(
+        base_cmd.as_str(),
+        "apt" | "apt-get" | "apk" | "dnf" | "yum" | "microdnf" | "tdnf" | "zypper" | "pacman"
+    );
+    if !is_pkg_mgr {
+        return None;
+    }
+
+    let mut saw_install_action = false;
+    for raw in &tokens[idx + 1..] {
+        let tok = unquote_env_value(raw);
+        let lower = tok.to_ascii_lowercase();
+        if !saw_install_action {
+            if matches!(
+                lower.as_str(),
+                "install" | "add" | "upgrade" | "reinstall" | "dist-upgrade" | "in" | "-s" | "-u"
+            ) || (base_cmd == "pacman" && lower.starts_with("-s"))
+            {
+                saw_install_action = true;
+            }
+            continue;
+        }
+        if lower.starts_with('-') {
+            continue;
+        }
+        for marker in ["openssl=", "libssl3=", "libssl3t64="] {
+            if let Some(after) = lower.strip_prefix(marker) {
+                let raw_after = &tok[marker.len()..];
+                let ver: String = raw_after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
+                    .collect();
+                if !ver.is_empty() && after.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+                    return Some(ver);
+                }
             }
         }
     }
@@ -1631,13 +1765,29 @@ RUN apt-get update && apt-get install -y libssl3t64=3.5.0-1
         );
 
         // 4. Unverified tags (patch tags, unmapped major, floating alpine, runtime/runtime-deps)
-        //    extract DotNetRuntime but resolve OpenSSL as Unknown -> LPQC006.
-        for unverified in [
-            "FROM mcr.microsoft.com/dotnet/aspnet:10.0.1\n",
-            "FROM mcr.microsoft.com/dotnet/aspnet:9.0\n",
-            "FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine\n",
-            "FROM mcr.microsoft.com/dotnet/runtime:10.0\n",
-            "FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble\n",
+        //    resolve OpenSSL as Unknown -> LPQC006. `aspnet`/`runtime` GA tags are Exact, whereas
+        //    `runtime-deps` only ships native OS dependencies (never Exact .NET runtime).
+        for (unverified, expected_conf) in [
+            (
+                "FROM mcr.microsoft.com/dotnet/aspnet:10.0.1\n",
+                RuntimeConfidence::Exact,
+            ),
+            (
+                "FROM mcr.microsoft.com/dotnet/aspnet:9.0\n",
+                RuntimeConfidence::Exact,
+            ),
+            (
+                "FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine\n",
+                RuntimeConfidence::Exact,
+            ),
+            (
+                "FROM mcr.microsoft.com/dotnet/runtime:10.0\n",
+                RuntimeConfidence::Exact,
+            ),
+            (
+                "FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble\n",
+                RuntimeConfidence::InferredFromBaseImage,
+            ),
         ] {
             let (st, out) = eval_dotnet_tls(unverified);
             assert!(
@@ -1645,8 +1795,8 @@ RUN apt-get update && apt-get install -y libssl3t64=3.5.0-1
                     .iter()
                     .any(|r| r.kind == RuntimeKind::DotNetRuntime
                         && r.is_final_stage
-                        && r.confidence == RuntimeConfidence::Exact),
-                "expected Exact DotNetRuntime for {unverified}"
+                        && r.confidence == expected_conf),
+                "expected {expected_conf:?} DotNetRuntime for {unverified}"
             );
             assert!(
                 out.findings.iter().any(|f| f.rule == "LPQC006"),
@@ -1655,7 +1805,42 @@ RUN apt-get update && apt-get install -y libssl3t64=3.5.0-1
             );
         }
 
-        // 5. Digest-pinned and prerelease tags never get `RuntimeConfidence::Exact`.
+        // 5. Digest-pinned images never confirm OpenSSL from the ignored tag (Unknown -> LPQC006),
+        //    non-install `RUN echo libssl3t64=3.5.0` does not fake an OpenSslHint, and a descendant
+        //    stage upgrading libssl3t64=3.5.0 overrides an ancestor stage's 3.0.x install.
+        let (_, out_digest) =
+            eval_dotnet_tls("FROM mcr.microsoft.com/dotnet/aspnet:11.0@sha256:abcdef0123456789\n");
+        assert!(
+            out_digest.findings.iter().any(|f| f.rule == "LPQC006"),
+            "digest-pinned image must not trust tag for OpenSSL: {:?}",
+            out_digest.findings
+        );
+
+        let (_, out_echo) = eval_dotnet_tls(
+            "FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble\nRUN echo libssl3t64=3.5.0-1\n",
+        );
+        assert!(
+            out_echo.findings.iter().any(|f| f.rule == "LPQC004"),
+            "RUN echo must not override base OpenSSL 3.0: {:?}",
+            out_echo.findings
+        );
+
+        let (_, out_descendant) = eval_dotnet_tls(
+            r#"
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS base
+RUN apt-get install -y libssl3t64=3.0.13-1
+
+FROM base AS final
+RUN apt-get install -y libssl3t64=3.5.0-1
+"#,
+        );
+        assert!(
+            out_descendant.findings.is_empty(),
+            "descendant stage OpenSSL 3.5 upgrade must beat ancestor 3.0 hint: {:?}",
+            out_descendant.findings
+        );
+
+        // 6. Digest-pinned and prerelease tags never get `RuntimeConfidence::Exact`.
         for non_exact in [
             "FROM mcr.microsoft.com/dotnet/aspnet:10.0-resolute@sha256:abcdef0123456789\n",
             "FROM mcr.microsoft.com/dotnet/aspnet:10.0-preview\n",

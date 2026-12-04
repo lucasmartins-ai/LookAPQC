@@ -388,45 +388,93 @@ pub(crate) fn parse_global_json(rel_path: &str, text: &str, store: &mut FactStor
     });
 }
 
+/// Reconciles cross-file .NET manifest facts after parallel extraction (standalone helper
+/// for unit tests without walked raw manifest bytes).
+#[cfg(test)]
+pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
+    reconcile_dotnet_runtimes_with_files(store, &[]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CpmVersionEntry {
+    Single(String, RuntimeConfidence),
+    Conflict,
+}
+
 /// Reconciles cross-file .NET manifest facts after parallel extraction:
 /// 1. Resolves versionless (`"managed"`) `<PackageReference>` items from the nearest ancestor
-///    `Directory.Packages.props` (Central Package Management) and prunes catalog-only
-///    `Directory.Packages.props` entries once a `*.csproj` sits underneath it.
-/// 2. Applies `packages.lock.json` exact-version precedence over same-directory `*.csproj`,
-///    `Directory.Build.props`, and `Directory.Packages.props` entries.
-/// 3. Lets a same-directory `*.csproj` `<TargetFramework(s)>` override `Directory.Build.props`.
-pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
-    let has_dotnet_manifest = store
-        .runtimes
-        .iter()
-        .any(|r| is_dotnet_manifest_path(&r.span.path));
+///    `Directory.Packages.props` (preserving empty/disabled files as MSBuild search barriers,
+///    refusing conflicting conditional `<PackageVersion>` entries, and resolving root
+///    `Directory.Build.props` refs via consuming `*.csproj` directories).
+/// 2. Prunes `<PackageVersion>` catalog entries once any `*.csproj` (even factless) sits beneath
+///    it while keeping `<GlobalPackageReference>` / `<PackageReference>` entries intact.
+/// 3. Applies `packages.lock.json` exact-version precedence over same-directory `*.csproj` only
+///    when the directory holds a single `*.csproj`.
+/// 4. Lets a same-directory `*.csproj` `<TargetFramework(s)>` override `Directory.Build.props`.
+pub(crate) fn reconcile_dotnet_runtimes_with_files(
+    store: &mut FactStore,
+    manifest_files: &[(&str, &[u8])],
+) {
+    let has_dotnet_manifest = !manifest_files.is_empty()
+        || store
+            .runtimes
+            .iter()
+            .any(|r| is_dotnet_manifest_path(&r.span.path));
     if !has_dotnet_manifest {
         return;
     }
 
-    // Collect `Directory.Packages.props` version catalogs grouped by directory.
-    let mut cpm_by_dir: BTreeMap<String, HashMap<String, (String, RuntimeConfidence)>> =
-        BTreeMap::new();
+    // Collect `Directory.Packages.props` barriers + `<PackageVersion>` catalogs, active
+    // `<GlobalPackageReference>`/`<PackageReference>` spans, and all `*.csproj` counts per dir.
+    let mut cpm_by_dir: BTreeMap<String, HashMap<String, CpmVersionEntry>> = BTreeMap::new();
+    let mut active_cpm_ref_lines: HashSet<(String, u32)> = HashSet::new();
     let mut csproj_dirs: HashSet<String> = HashSet::new();
+    let mut csproj_count_by_dir: HashMap<String, usize> = HashMap::new();
     let mut csproj_tfm_dirs: HashSet<String> = HashSet::new();
     let mut locked_by_dir: HashSet<(String, String)> = HashSet::new();
 
+    // Seed project counts and CPM barriers from all walked manifest files (including factless
+    // `.csproj` and empty/disabled/untracked-only `Directory.Packages.props`).
+    for &(rel_path, bytes) in manifest_files {
+        let dir = dir_of(rel_path).to_string();
+        if is_csproj_path(rel_path) {
+            csproj_dirs.insert(dir.clone());
+            *csproj_count_by_dir.entry(dir).or_insert(0) += 1;
+        } else if is_directory_packages_props_path(rel_path) {
+            let catalog = cpm_by_dir.entry(dir).or_default();
+            collect_cpm_file_metadata(rel_path, bytes, catalog, &mut active_cpm_ref_lines);
+        }
+    }
+
+    // Fallback metadata from `store.runtimes` (used when tests call `reconcile_dotnet_runtimes`
+    // without passing `manifest_files`, plus lockfile and TFM tracking).
+    let mut seen_csproj_paths: HashSet<String> = manifest_files
+        .iter()
+        .filter(|(p, _)| is_csproj_path(p))
+        .map(|(p, _)| (*p).to_string())
+        .collect();
     for rt in &store.runtimes {
         let path = rt.span.path.as_str();
         let dir = dir_of(path).to_string();
         if is_csproj_path(path) {
             csproj_dirs.insert(dir.clone());
+            if seen_csproj_paths.insert(path.to_string()) {
+                *csproj_count_by_dir.entry(dir.clone()).or_insert(0) += 1;
+            }
             if rt.kind == RuntimeKind::DotNetRuntime {
                 csproj_tfm_dirs.insert(dir);
             }
-        } else if is_directory_packages_props_path(path)
+        } else if manifest_files.is_empty()
+            && is_directory_packages_props_path(path)
             && rt.kind == RuntimeKind::PackageDependency
         {
-            cpm_by_dir
-                .entry(dir)
-                .or_default()
-                .entry(rt.name.to_ascii_lowercase())
-                .or_insert_with(|| (rt.version_raw.clone(), rt.confidence));
+            let catalog = cpm_by_dir.entry(dir).or_default();
+            record_cpm_entry(
+                catalog,
+                rt.name.to_ascii_lowercase(),
+                rt.version_raw.clone(),
+                rt.confidence,
+            );
         } else if is_packages_lock_path(path)
             && rt.kind == RuntimeKind::PackageDependency
             && rt.confidence == RuntimeConfidence::Exact
@@ -435,42 +483,84 @@ pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
         }
     }
 
-    // 1. Resolve versionless (`managed`) `<PackageReference>` items from nearest ancestor CPM.
+    // 1. Resolve versionless (`managed`) `<PackageReference>` items.
     if !cpm_by_dir.is_empty() {
         for rt in &mut store.runtimes {
             if rt.kind != RuntimeKind::PackageDependency
                 || !rt.version_raw.eq_ignore_ascii_case(MANAGED_VERSION_MARKER)
-                || (!is_csproj_path(&rt.span.path) && !is_directory_build_props_path(&rt.span.path))
             {
                 continue;
             }
-            let target_dir = dir_of(&rt.span.path);
+            let path = rt.span.path.as_str();
+            let target_dir = dir_of(path);
             let pkg_key = rt.name.to_ascii_lowercase();
-            // MSBuild searches upward and binds to the nearest `Directory.Packages.props`.
-            let best_match = cpm_by_dir
-                .iter()
-                .filter(|(props_dir, _)| is_ancestor_dir(props_dir, target_dir))
-                .max_by_key(|(props_dir, _)| props_dir.len())
-                .and_then(|(_, catalog)| catalog.get(&pkg_key));
-            if let Some((ver, conf)) = best_match {
-                rt.version_raw = ver.clone();
-                rt.confidence = *conf;
+
+            if is_csproj_path(path) {
+                if let Some(CpmVersionEntry::Single(ver, conf)) =
+                    lookup_nearest_cpm(&cpm_by_dir, target_dir, &pkg_key)
+                {
+                    rt.version_raw = ver.clone();
+                    rt.confidence = *conf;
+                }
+            } else if is_directory_build_props_path(path) {
+                // Check nearest CPM at/above `Directory.Build.props`, then fall back to consuming
+                // descendant `*.csproj` projects (resolving only when all consuming projects agree).
+                if let Some(CpmVersionEntry::Single(ver, conf)) =
+                    lookup_nearest_cpm(&cpm_by_dir, target_dir, &pkg_key)
+                {
+                    rt.version_raw = ver.clone();
+                    rt.confidence = *conf;
+                } else {
+                    let mut agreed: Option<(&String, RuntimeConfidence)> = None;
+                    let mut conflict = false;
+                    for cs_dir in &csproj_dirs {
+                        if !is_ancestor_dir(target_dir, cs_dir) {
+                            continue;
+                        }
+                        match lookup_nearest_cpm(&cpm_by_dir, cs_dir, &pkg_key) {
+                            Some(CpmVersionEntry::Single(v, c)) => match agreed {
+                                None => agreed = Some((v, *c)),
+                                Some((prev_v, prev_c)) if prev_v == v && prev_c == *c => {}
+                                Some(_) => {
+                                    conflict = true;
+                                    break;
+                                }
+                            },
+                            Some(CpmVersionEntry::Conflict) => {
+                                conflict = true;
+                                break;
+                            }
+                            None => {}
+                        }
+                    }
+                    if !conflict && let Some((ver, conf)) = agreed {
+                        rt.version_raw = ver.clone();
+                        rt.confidence = conf;
+                    }
+                }
             }
         }
     }
 
-    // 2. Prune superseded entries (CPM catalog once a csproj exists below it, same-dir lockfile
-    // precedence, and same-dir `Directory.Build.props` TFM overridden by `*.csproj`).
+    // 2. Prune superseded entries:
+    //    - `<PackageVersion>` catalog entries once any `*.csproj` sits underneath it (preserving
+    //      `<GlobalPackageReference>` / `<PackageReference>` active entries),
+    //    - same-dir lockfile precedence when the directory has a single `*.csproj`,
+    //    - same-dir `Directory.Build.props` TFM overridden by `*.csproj`.
     store.runtimes.retain(|rt| {
         let path = rt.span.path.as_str();
         let dir = dir_of(path);
 
         if is_directory_packages_props_path(path) && rt.kind == RuntimeKind::PackageDependency {
-            let has_scoped_csproj = csproj_dirs
-                .iter()
-                .any(|cs_dir| is_ancestor_dir(dir, cs_dir));
-            if has_scoped_csproj {
-                return false;
+            let is_active_ref =
+                active_cpm_ref_lines.contains(&(path.to_string(), rt.span.start_line));
+            if !is_active_ref {
+                let has_scoped_csproj = csproj_dirs
+                    .iter()
+                    .any(|cs_dir| is_ancestor_dir(dir, cs_dir));
+                if has_scoped_csproj {
+                    return false;
+                }
             }
         }
 
@@ -478,6 +568,7 @@ pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
             && (is_csproj_path(path)
                 || is_directory_build_props_path(path)
                 || is_directory_packages_props_path(path))
+            && csproj_count_by_dir.get(dir).copied().unwrap_or(0) <= 1
             && locked_by_dir.contains(&(dir.to_string(), rt.name.to_ascii_lowercase()))
         {
             return false;
@@ -492,6 +583,121 @@ pub(crate) fn reconcile_dotnet_runtimes(store: &mut FactStore) {
 
         true
     });
+}
+
+fn lookup_nearest_cpm<'a>(
+    cpm_by_dir: &'a BTreeMap<String, HashMap<String, CpmVersionEntry>>,
+    target_dir: &str,
+    pkg_key: &str,
+) -> Option<&'a CpmVersionEntry> {
+    // MSBuild stops searching upward at the nearest `Directory.Packages.props` directory,
+    // even if that file is empty, disables CPM, or does not list `pkg_key`.
+    let (_, nearest_catalog) = cpm_by_dir
+        .iter()
+        .filter(|(props_dir, _)| is_ancestor_dir(props_dir, target_dir))
+        .max_by_key(|(props_dir, _)| props_dir.len())?;
+    nearest_catalog.get(pkg_key)
+}
+
+fn record_cpm_entry(
+    catalog: &mut HashMap<String, CpmVersionEntry>,
+    pkg_key: String,
+    version: String,
+    confidence: RuntimeConfidence,
+) {
+    match catalog.get_mut(&pkg_key) {
+        None => {
+            catalog.insert(pkg_key, CpmVersionEntry::Single(version, confidence));
+        }
+        Some(CpmVersionEntry::Single(prev_v, prev_c))
+            if *prev_v == version && *prev_c == confidence => {}
+        Some(entry) => {
+            *entry = CpmVersionEntry::Conflict;
+        }
+    }
+}
+
+fn collect_cpm_file_metadata(
+    rel_path: &str,
+    bytes: &[u8],
+    catalog: &mut HashMap<String, CpmVersionEntry>,
+    active_ref_lines: &mut HashSet<(String, u32)>,
+) {
+    let parsed = parse_xml(rel_path, bytes);
+    let Some(project) = parsed
+        .roots
+        .iter()
+        .find(|el| el.local_name().eq_ignore_ascii_case("project"))
+        .or_else(|| parsed.roots.first())
+    else {
+        return;
+    };
+    let props = collect_msbuild_properties(project);
+    let cpm_disabled = props
+        .get("managepackageversionscentrally")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+
+    for ig in project
+        .children
+        .iter()
+        .filter(|c| c.local_name().eq_ignore_ascii_case("itemgroup"))
+    {
+        for item in &ig.children {
+            let tag = item.local_name();
+            if tag.eq_ignore_ascii_case("globalpackagereference")
+                || tag.eq_ignore_ascii_case("packagereference")
+            {
+                active_ref_lines.insert((rel_path.to_string(), item.line.max(1)));
+                continue;
+            }
+            if cpm_disabled || !tag.eq_ignore_ascii_case("packageversion") {
+                continue;
+            }
+            let Some(raw_inc) = item
+                .attr_ignore_ascii_case("include")
+                .or_else(|| item.attr_ignore_ascii_case("update"))
+            else {
+                continue;
+            };
+            let inc_resolved = interpolate_msbuild_once(raw_inc, &props);
+            let raw_ver = item
+                .attr_ignore_ascii_case("versionoverride")
+                .or_else(|| child_text_ignore_ascii_case(item, "versionoverride"))
+                .or_else(|| item.attr_ignore_ascii_case("version"))
+                .or_else(|| child_text_ignore_ascii_case(item, "version"));
+            let version = match raw_ver {
+                Some(v) => {
+                    let interp = interpolate_msbuild_once(v, &props);
+                    let norm = normalize_nuget_version(&interp);
+                    if norm.is_empty() {
+                        MANAGED_VERSION_MARKER.to_string()
+                    } else {
+                        norm
+                    }
+                }
+                None => MANAGED_VERSION_MARKER.to_string(),
+            };
+            let conf = dotnet_dep_version_confidence(&version);
+            for pkg_raw in inc_resolved.split(';') {
+                let pkg = pkg_raw.trim();
+                if is_tracked_dotnet_package(pkg) {
+                    record_cpm_entry(catalog, pkg.to_ascii_lowercase(), version.clone(), conf);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn is_dotnet_manifest_path(rel_path: &str) -> bool {
+    is_csproj_path(rel_path)
+        || is_directory_packages_props_path(rel_path)
+        || is_directory_build_props_path(rel_path)
+        || is_packages_lock_path(rel_path)
+        || rel_path
+            .rsplit('/')
+            .next()
+            .unwrap_or(rel_path)
+            .eq_ignore_ascii_case("global.json")
 }
 
 fn is_csproj_path(rel_path: &str) -> bool {
@@ -525,18 +731,6 @@ fn is_packages_lock_path(rel_path: &str) -> bool {
         .next()
         .unwrap_or(rel_path)
         .eq_ignore_ascii_case("packages.lock.json")
-}
-
-fn is_dotnet_manifest_path(rel_path: &str) -> bool {
-    is_csproj_path(rel_path)
-        || is_directory_packages_props_path(rel_path)
-        || is_directory_build_props_path(rel_path)
-        || is_packages_lock_path(rel_path)
-        || rel_path
-            .rsplit('/')
-            .next()
-            .unwrap_or(rel_path)
-            .eq_ignore_ascii_case("global.json")
 }
 
 fn find_web_sdk_line(project: &XmlElement) -> Option<u32> {
@@ -745,6 +939,7 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
             let mut closed = false;
+            let mut saw_newline = false;
             while i + 1 < bytes.len() {
                 if bytes[i] == b'*' && bytes[i + 1] == b'/' {
                     i += 2;
@@ -753,11 +948,16 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
                 }
                 if bytes[i] == b'\n' {
                     no_comments.push('\n');
+                    saw_newline = true;
                 }
                 i += 1;
             }
             if !closed {
                 return Err("unterminated block comment");
+            }
+            // Emit whitespace so removing `/* ... */` never fuses adjacent tokens (`32/*c*/768`).
+            if !saw_newline {
+                no_comments.push(' ');
             }
             continue;
         }
@@ -767,11 +967,13 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
         i += ch.len_utf8();
     }
 
-    // Second pass: remove trailing commas immediately preceding `}` or `]` outside strings.
+    // Second pass: remove trailing commas immediately preceding `}` or `]` outside strings,
+    // rejecting stray commas inside empty containers (`{,}`, `[,]`).
     let nb = no_comments.as_bytes();
     let mut out = String::with_capacity(no_comments.len());
     in_string = false;
     escaped = false;
+    let mut prev_sig: Option<u8> = None;
     let mut j = 0;
     while j < nb.len() {
         let b = nb[j];
@@ -782,6 +984,7 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
                 escaped = true;
             } else if b == b'"' {
                 in_string = false;
+                prev_sig = Some(b'"');
             }
             let ch = no_comments[j..].chars().next().unwrap_or('\0');
             out.push(ch);
@@ -799,10 +1002,14 @@ pub(crate) fn strip_jsonc(input: &str) -> Result<String, &'static str> {
             while look < nb.len() && nb[look].is_ascii_whitespace() {
                 look += 1;
             }
-            if look < nb.len() && (nb[look] == b'}' || nb[look] == b']') {
+            let follows_value = prev_sig.is_some_and(|p| !matches!(p, b'{' | b'[' | b',' | b':'));
+            if follows_value && look < nb.len() && (nb[look] == b'}' || nb[look] == b']') {
                 j += 1;
                 continue;
             }
+        }
+        if !b.is_ascii_whitespace() {
+            prev_sig = Some(b);
         }
         let ch = no_comments[j..].chars().next().unwrap_or('\0');
         out.push(ch);
@@ -1205,5 +1412,142 @@ mod tests {
 
         let report = crate::scan_repo(dir.path(), &crate::LookapqcConfig::default(), None).unwrap();
         assert!(report.diagnostics.is_empty(), "{:?}", report.diagnostics);
+    }
+
+    #[test]
+    fn cpm_hardening_barriers_global_refs_factless_csproj_multi_csproj_and_conflicts() {
+        // 1. Subdirectory `src/Directory.Packages.props` (even disabled/empty) acts as an
+        //    MSBuild barrier so `src/App.csproj` does NOT inherit root CPM versions.
+        let root_cpm = br#"<Project>
+  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" />
+    <GlobalPackageReference Include="BouncyCastle.Cryptography" Version="2.4.0" />
+  </ItemGroup>
+</Project>"#;
+        let sub_cpm = br#"<Project>
+  <PropertyGroup><ManagePackageVersionsCentrally>false</ManagePackageVersionsCentrally></PropertyGroup>
+</Project>"#;
+        let sub_csproj = br#"<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup><PackageReference Include="Microsoft.IdentityModel.Tokens" /></ItemGroup>
+</Project>"#;
+        let mut st1 = FactStore::default();
+        extract("Directory.Packages.props", root_cpm, &mut st1);
+        extract("src/Directory.Packages.props", sub_cpm, &mut st1);
+        extract("src/App.csproj", sub_csproj, &mut st1);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st1,
+            &[
+                ("Directory.Packages.props", root_cpm),
+                ("src/Directory.Packages.props", sub_cpm),
+                ("src/App.csproj", sub_csproj),
+            ],
+        );
+        let tok = st1
+            .runtimes
+            .iter()
+            .find(|r| r.span.path == "src/App.csproj" && r.name == "Microsoft.IdentityModel.Tokens")
+            .expect("App.csproj managed ref present");
+        assert_eq!(tok.version_raw, "managed");
+        assert_eq!(tok.confidence, RuntimeConfidence::Unknown);
+        // `<GlobalPackageReference>` in root `Directory.Packages.props` survives catalog pruning.
+        assert!(st1.runtimes.iter().any(|r| {
+            r.span.path == "Directory.Packages.props" && r.name == "BouncyCastle.Cryptography"
+        }));
+
+        // 2. Root `Directory.Build.props` managed ref resolves via consuming `src/Directory.Packages.props`,
+        //    and a factless `src/Empty.csproj` still prunes unused CPM catalog entries.
+        let build_props = br#"<Project>
+  <PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup>
+  <ItemGroup><PackageReference Include="Microsoft.IdentityModel.Tokens" /></ItemGroup>
+</Project>"#;
+        let src_cpm = br#"<Project>
+  <ItemGroup>
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.21.0" />
+    <PackageVersion Include="Portable.BouncyCastle" Version="1.9.0" />
+  </ItemGroup>
+</Project>"#;
+        let empty_csproj = br#"<Project Sdk="Microsoft.NET.Sdk" />"#;
+        let mut st2 = FactStore::default();
+        extract("Directory.Build.props", build_props, &mut st2);
+        extract("src/Directory.Packages.props", src_cpm, &mut st2);
+        extract("src/Empty.csproj", empty_csproj, &mut st2);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st2,
+            &[
+                ("Directory.Build.props", build_props),
+                ("src/Directory.Packages.props", src_cpm),
+                ("src/Empty.csproj", empty_csproj),
+            ],
+        );
+        let inherited = st2
+            .runtimes
+            .iter()
+            .find(|r| {
+                r.span.path == "Directory.Build.props" && r.name == "Microsoft.IdentityModel.Tokens"
+            })
+            .expect("Directory.Build.props ref resolved");
+        assert_eq!(inherited.version_raw, "8.21.0");
+        assert_eq!(inherited.confidence, RuntimeConfidence::Exact);
+        assert!(
+            !st2.runtimes
+                .iter()
+                .any(|r| r.name == "Portable.BouncyCastle")
+        );
+
+        // 3. Two `*.csproj` files sharing one folder do not let `packages.lock.json` erase the
+        //    other project's package version.
+        let csproj_a = br#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup><PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.10.0" /></ItemGroup>
+</Project>"#;
+        let csproj_b = br#"<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup><PackageReference Include="Microsoft.IdentityModel.Tokens" Version="8.20.0" /></ItemGroup>
+</Project>"#;
+        let lock = br#"{"version":1,"dependencies":{"net10.0":{"Microsoft.IdentityModel.Tokens":{"type":"Direct","resolved":"8.10.0"}}}}"#;
+        let mut st3 = FactStore::default();
+        extract("shared/A.csproj", csproj_a, &mut st3);
+        extract("shared/B.csproj", csproj_b, &mut st3);
+        extract("shared/packages.lock.json", lock, &mut st3);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st3,
+            &[
+                ("shared/A.csproj", csproj_a),
+                ("shared/B.csproj", csproj_b),
+                ("shared/packages.lock.json", lock),
+            ],
+        );
+        assert!(
+            st3.runtimes
+                .iter()
+                .any(|r| r.span.path == "shared/B.csproj" && r.version_raw == "8.20.0")
+        );
+
+        // 4. Conflicting conditional `<PackageVersion>` entries stay unresolved (`managed` / `Unknown`).
+        let conflict_cpm = br#"<Project>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net8.0'">
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.0.0" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(TargetFramework)' == 'net10.0'">
+    <PackageVersion Include="Microsoft.IdentityModel.Tokens" Version="8.19.0" />
+  </ItemGroup>
+</Project>"#;
+        let mut st4 = FactStore::default();
+        extract("Directory.Packages.props", conflict_cpm, &mut st4);
+        extract("App.csproj", sub_csproj, &mut st4);
+        reconcile_dotnet_runtimes_with_files(
+            &mut st4,
+            &[
+                ("Directory.Packages.props", conflict_cpm),
+                ("App.csproj", sub_csproj),
+            ],
+        );
+        let conflicted = st4
+            .runtimes
+            .iter()
+            .find(|r| r.span.path == "App.csproj" && r.name == "Microsoft.IdentityModel.Tokens")
+            .expect("conflicted ref present");
+        assert_eq!(conflicted.version_raw, "managed");
+        assert_eq!(conflicted.confidence, RuntimeConfidence::Unknown);
     }
 }

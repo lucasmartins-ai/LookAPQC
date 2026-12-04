@@ -66,6 +66,11 @@ pub fn scan_repo_with_overrides(
         }
     }
 
+    // Collect project-scoped C# `global using` directives (keyed by nearest ancestor `*.csproj`
+    // directory, falling back to repo root) when C# source files are present.
+    let csharp_globals_by_root =
+        collect_csharp_project_globals(root, &walk_output.files, overrides);
+
     let results: Vec<(FactStore, Option<ScanDiagnostic>)> = walk_output
         .files
         .par_iter()
@@ -92,6 +97,19 @@ pub fn scan_repo_with_overrides(
                     }),
                 );
             }
+            if file.kind == walker::FileKind::CSharp && !csharp_globals_by_root.is_empty() {
+                let bytes = effective_file_bytes(root, file, overrides);
+                let globals =
+                    lookup_csharp_project_globals(&file.rel_path, &csharp_globals_by_root);
+                let mut fstore = FactStore::default();
+                extractors::ast::csharp::extract_with_global_usings(
+                    &file.rel_path,
+                    bytes,
+                    globals,
+                    &mut fstore,
+                );
+                return (fstore, None);
+            }
             (
                 extractors::extract_file_with_overrides(root, file, overrides),
                 None,
@@ -108,11 +126,97 @@ pub fn scan_repo_with_overrides(
     }
 
     store.diagnostics.extend(walk_output.diagnostics);
-    extractors::manifests::dotnet::reconcile_dotnet_runtimes(&mut store);
+    let dotnet_manifests: Vec<(&str, &[u8])> = walk_output
+        .files
+        .iter()
+        .filter(|f| {
+            f.kind == walker::FileKind::RuntimeManifest
+                && extractors::manifests::dotnet::is_dotnet_manifest_path(&f.rel_path)
+        })
+        .map(|f| {
+            (
+                f.rel_path.as_str(),
+                effective_file_bytes(root, f, overrides),
+            )
+        })
+        .collect();
+    extractors::manifests::dotnet::reconcile_dotnet_runtimes_with_files(
+        &mut store,
+        &dotnet_manifests,
+    );
     store.sort_canonical();
 
     let db = CompatDb::load(root, &config.compat)?;
     engines::correlate(&store, config, &db, timestamp)
+}
+
+fn effective_file_bytes<'a>(
+    root: &Path,
+    file: &'a walker::WalkedFile,
+    overrides: &'a BTreeMap<String, Vec<u8>>,
+) -> &'a [u8] {
+    if has_backslash_component(root, &file.abs_path) {
+        &file.bytes
+    } else {
+        overrides
+            .get(&file.rel_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&file.bytes)
+    }
+}
+
+fn collect_csharp_project_globals(
+    root: &Path,
+    files: &[walker::WalkedFile],
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> BTreeMap<String, extractors::ast::csharp::CSharpImports> {
+    let has_cs = files.iter().any(|f| f.kind == walker::FileKind::CSharp);
+    if !has_cs {
+        return BTreeMap::new();
+    }
+    let csproj_dirs: Vec<&str> = files
+        .iter()
+        .filter(|f| {
+            f.kind == walker::FileKind::RuntimeManifest
+                && f.rel_path.to_ascii_lowercase().ends_with(".csproj")
+        })
+        .map(|f| engines::scope::dir_of(&f.rel_path))
+        .collect();
+
+    let project_root_for = |rel_path: &str| -> String {
+        let dir = engines::scope::dir_of(rel_path);
+        csproj_dirs
+            .iter()
+            .copied()
+            .filter(|cs_dir| engines::scope::is_ancestor_dir(cs_dir, dir))
+            .max_by_key(|cs_dir| cs_dir.len())
+            .unwrap_or("")
+            .to_string()
+    };
+
+    let mut by_root: BTreeMap<String, extractors::ast::csharp::CSharpImports> = BTreeMap::new();
+    for file in files {
+        if file.kind != walker::FileKind::CSharp {
+            continue;
+        }
+        let bytes = effective_file_bytes(root, file, overrides);
+        let globals = extractors::ast::csharp::extract_global_usings_from_bytes(bytes);
+        let proj_root = project_root_for(&file.rel_path);
+        by_root.entry(proj_root).or_default().merge_from(&globals);
+    }
+    by_root
+}
+
+fn lookup_csharp_project_globals<'a>(
+    rel_path: &str,
+    by_root: &'a BTreeMap<String, extractors::ast::csharp::CSharpImports>,
+) -> Option<&'a extractors::ast::csharp::CSharpImports> {
+    let dir = engines::scope::dir_of(rel_path);
+    by_root
+        .iter()
+        .filter(|(proj_root, _)| engines::scope::is_ancestor_dir(proj_root, dir))
+        .max_by_key(|(proj_root, _)| proj_root.len())
+        .map(|(_, imp)| imp)
 }
 
 fn has_backslash_component(root: &Path, abs_path: &Path) -> bool {

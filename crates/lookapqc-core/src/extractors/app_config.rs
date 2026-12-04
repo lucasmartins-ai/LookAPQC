@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::extractors::manifests::dotnet::strip_jsonc;
 use crate::model::{
     DiagnosticKind, FactStore, ProxyDirective, ProxyFact, ProxySystem, ScanDiagnostic, SourceSpan,
@@ -54,11 +56,30 @@ fn extract_kestrel_appsettings_json(rel_path: &str, text: &str, store: &mut Fact
     };
 
     let mut path_segments = Vec::new();
+    let mut seen_leaves: HashSet<Vec<String>> = HashSet::new();
+    let mut duplicate_key: Option<String> = None;
     let mut found_limits = Vec::new();
-    collect_kestrel_header_limits(&val, &mut path_segments, 0, &mut found_limits);
+    collect_kestrel_header_limits(
+        &val,
+        &mut path_segments,
+        0,
+        &mut seen_leaves,
+        &mut duplicate_key,
+        &mut found_limits,
+    );
+
+    if let Some(dup) = duplicate_key {
+        store.diagnostics.push(ScanDiagnostic {
+            path: rel_path.to_string(),
+            extractor: "app_config".to_string(),
+            kind: DiagnosticKind::ParseError,
+            message: format!("duplicate flattened configuration key `{dup}` in appsettings JSON"),
+        });
+        return;
+    }
 
     for bytes in found_limits {
-        let (line_no, end_col) = find_json_key_line(&cleaned, "maxrequestheaderstotalsize");
+        let (line_no, end_col) = find_kestrel_limit_line(&cleaned);
         store.proxies.push(ProxyFact {
             system: ProxySystem::Kestrel,
             scope_path: vec!["Kestrel".to_string(), "Limits".to_string()],
@@ -74,9 +95,11 @@ fn collect_kestrel_header_limits(
     val: &serde_json::Value,
     path: &mut Vec<String>,
     depth: usize,
+    seen_leaves: &mut HashSet<Vec<String>>,
+    duplicate_key: &mut Option<String>,
     out: &mut Vec<usize>,
 ) {
-    if depth >= MAX_JSON_DEPTH {
+    if depth >= MAX_JSON_DEPTH || duplicate_key.is_some() {
         return;
     }
     let Some(obj) = val.as_object() else {
@@ -89,19 +112,25 @@ fn collect_kestrel_header_limits(
             continue;
         };
         let pushed_len = path.len();
+        // Preserve empty segments and whitespace verbatim just as .NET `JsonConfigurationFileParser`
+        // does (`Kestrel::Limits:...` has an empty segment and never binds to `Kestrel:Limits:...`).
         for seg in key.split(':') {
-            let trimmed = seg.trim();
-            if !trimmed.is_empty() {
-                path.push(trimmed.to_ascii_lowercase());
-            }
+            path.push(seg.to_ascii_lowercase());
         }
-        let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-        if refs.as_slice() == ["kestrel", "limits", "maxrequestheaderstotalsize"] {
-            if let Some(bytes) = parse_kestrel_header_limit_json_value(child) {
+        if child.is_object() {
+            collect_kestrel_header_limits(child, path, depth + 1, seen_leaves, duplicate_key, out);
+        } else {
+            if !seen_leaves.insert(path.clone()) {
+                *duplicate_key = Some(path.join(":"));
+                path.truncate(pushed_len);
+                return;
+            }
+            let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+            if refs.as_slice() == ["kestrel", "limits", "maxrequestheaderstotalsize"]
+                && let Some(bytes) = parse_kestrel_header_limit_json_value(child)
+            {
                 out.push(bytes);
             }
-        } else if child.is_object() {
-            collect_kestrel_header_limits(child, path, depth + 1, out);
         }
         path.truncate(pushed_len);
     }
@@ -119,11 +148,109 @@ fn parse_kestrel_header_limit_json_value(val: &serde_json::Value) -> Option<usiz
     usize::try_from(raw_u64).ok()
 }
 
-fn find_json_key_line(cleaned_json: &str, needle_lower: &str) -> (u32, u32) {
-    for (idx, line) in cleaned_json.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains(needle_lower) && lower.contains(':') {
-            return ((idx + 1) as u32, line.len().max(1) as u32);
+/// Locates the exact 1-based line and length of the `Kestrel:Limits:MaxRequestHeadersTotalSize`
+/// property in valid JSON without matching unrelated sections sharing the leaf key name.
+fn find_kestrel_limit_line(cleaned_json: &str) -> (u32, u32) {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Container {
+        Obj { expecting_key: bool, pushed: usize },
+        Arr,
+    }
+
+    let bytes = cleaned_json.as_bytes();
+    let mut stack: Vec<Container> = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut line_no: u32 = 1;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'\n' => {
+                line_no = line_no.saturating_add(1);
+                i += 1;
+            }
+            b' ' | b'\t' | b'\r' => i += 1,
+            b'{' => {
+                stack.push(Container::Obj {
+                    expecting_key: true,
+                    pushed: 0,
+                });
+                i += 1;
+            }
+            b'[' => {
+                stack.push(Container::Arr);
+                i += 1;
+            }
+            b'}' => {
+                if let Some(Container::Obj { pushed, .. }) = stack.pop() {
+                    path.truncate(path.len().saturating_sub(pushed));
+                }
+                i += 1;
+            }
+            b']' => {
+                stack.pop();
+                i += 1;
+            }
+            b',' => {
+                if let Some(Container::Obj {
+                    expecting_key,
+                    pushed,
+                }) = stack.last_mut()
+                {
+                    path.truncate(path.len().saturating_sub(*pushed));
+                    *pushed = 0;
+                    *expecting_key = true;
+                }
+                i += 1;
+            }
+            b':' => {
+                if let Some(Container::Obj { expecting_key, .. }) = stack.last_mut() {
+                    *expecting_key = false;
+                }
+                i += 1;
+            }
+            b'"' => {
+                let start_line = line_no;
+                let str_start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == b'\n' {
+                        line_no = line_no.saturating_add(1);
+                    }
+                    i += 1;
+                }
+                let raw_json_str = &cleaned_json[str_start..i];
+                if let Some(Container::Obj {
+                    expecting_key,
+                    pushed,
+                }) = stack.last_mut()
+                    && *expecting_key
+                    && let Ok(key) = serde_json::from_str::<String>(raw_json_str)
+                {
+                    let segs: Vec<String> =
+                        key.split(':').map(|s| s.to_ascii_lowercase()).collect();
+                    *pushed = segs.len();
+                    path.extend(segs);
+                    let refs: Vec<&str> = path.iter().map(String::as_str).collect();
+                    if refs.as_slice() == ["kestrel", "limits", "maxrequestheaderstotalsize"] {
+                        let line_len = cleaned_json
+                            .lines()
+                            .nth((start_line - 1) as usize)
+                            .map_or(1, |l| l.len().max(1) as u32);
+                        return (start_line, line_len);
+                    }
+                }
+            }
+            _ => i += 1,
         }
     }
     (1, 1)
@@ -1156,5 +1283,62 @@ server:
         );
         assert!(plain_store.proxies.is_empty());
         assert!(plain_store.diagnostics.is_empty());
+
+        // Regression tests for Codex findings:
+        // 1. Empty colon segments (`Kestrel::Limits:...`) do not match Kestrel limits.
+        let mut empty_seg_store = FactStore::default();
+        extract(
+            "appsettings.json",
+            br#"{ "Kestrel::Limits:MaxRequestHeadersTotalSize": 8192 }"#,
+            &mut empty_seg_store,
+        );
+        assert!(empty_seg_store.proxies.is_empty());
+        assert!(empty_seg_store.diagnostics.is_empty());
+
+        // 2. Duplicate flattened keys emit a ParseError diagnostic and no ambiguous limit.
+        let dup = r#"{
+  "Kestrel:Limits:MaxRequestHeadersTotalSize": 8192,
+  "Kestrel": { "Limits": { "MaxRequestHeadersTotalSize": 65536 } }
+}"#;
+        let mut dup_store = FactStore::default();
+        extract("appsettings.json", dup.as_bytes(), &mut dup_store);
+        assert!(dup_store.proxies.is_empty());
+        assert!(
+            dup_store
+                .diagnostics
+                .iter()
+                .any(|d| d.kind == DiagnosticKind::ParseError)
+        );
+
+        // 3. Unrelated earlier section with `MaxRequestHeadersTotalSize` does not hijack span line.
+        let multi_section = r#"{
+  "OtherServer": { "MaxRequestHeadersTotalSize": 1024 },
+  "Kestrel": {
+    "Limits": {
+      "MaxRequestHeadersTotalSize": 16384
+    }
+  }
+}"#;
+        let mut ms_store = FactStore::default();
+        extract("appsettings.json", multi_section.as_bytes(), &mut ms_store);
+        assert_eq!(ms_store.proxies.len(), 1);
+        assert_eq!(ms_store.proxies[0].span.start_line, 5);
+
+        // 4. Token-splitting block comment `32/*c*/768` and stray comma `{,}` are rejected as ParseError.
+        for bad in [
+            r#"{ "Kestrel": { "Limits": { "MaxRequestHeadersTotalSize": 32/*c*/768 } } }"#,
+            r#"{,}"#,
+            r#"{ "Kestrel": [,] }"#,
+        ] {
+            let mut st = FactStore::default();
+            extract("appsettings.json", bad.as_bytes(), &mut st);
+            assert!(st.proxies.is_empty(), "expected no proxy for {bad}");
+            assert!(
+                st.diagnostics
+                    .iter()
+                    .any(|d| d.kind == DiagnosticKind::ParseError),
+                "expected ParseError for {bad}"
+            );
+        }
     }
 }

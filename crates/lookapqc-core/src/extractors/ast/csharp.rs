@@ -22,11 +22,12 @@ const IDENTITY_TOKENS_NS: &[&str] = &["Microsoft.IdentityModel.Tokens"];
 const DATA_ANNOTATIONS_NS: &[&str] = &["System.ComponentModel.DataAnnotations"];
 const DATA_ANNOTATIONS_SCHEMA_NS: &[&str] = &["System.ComponentModel.DataAnnotations.Schema"];
 
-#[derive(Debug, Default)]
-struct CSharpImports {
+#[derive(Debug, Default, Clone)]
+pub(crate) struct CSharpImports {
     namespaces: HashSet<String>,
     static_types: HashSet<String>,
     aliases: HashMap<String, String>,
+    local_types: HashSet<String>,
 }
 
 impl CSharpImports {
@@ -52,6 +53,21 @@ impl CSharpImports {
         }
     }
 
+    fn add_local_type(&mut self, name: &str) {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            self.local_types.insert(trimmed.to_string());
+        }
+    }
+
+    pub(crate) fn merge_from(&mut self, other: &CSharpImports) {
+        self.namespaces.extend(other.namespaces.iter().cloned());
+        self.static_types.extend(other.static_types.iter().cloned());
+        for (k, v) in &other.aliases {
+            self.aliases.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+
     fn has_namespace(&self, ns: &str) -> bool {
         self.namespaces.contains(ns)
     }
@@ -71,7 +87,8 @@ impl CSharpImports {
     }
 
     /// Resolves a type/qualifier expression against expected namespaces and type name,
-    /// supporting `using`, `global using`, aliases (`using X = ...`), `global::`, and FQNs.
+    /// supporting `using`, `global using`, aliases (`using X = ...`, both `.` and `::`),
+    /// `global::`, FQNs, and local type shadowing.
     fn matches_type(&self, raw_expr: &str, expected_namespaces: &[&str], type_name: &str) -> bool {
         let compact: String = raw_expr.chars().filter(|c| !c.is_whitespace()).collect();
         let expr = strip_global_prefix(&compact);
@@ -94,8 +111,8 @@ impl CSharpImports {
                 .any(|ns| target == &format!("{ns}.{type_name}"));
         }
 
-        // 3. Namespace alias prefix (`using Crypto = System.Security.Cryptography;` -> `Crypto.RSA`).
-        if let Some((head, tail)) = expr.split_once('.')
+        // 3. Namespace alias prefix (`using Crypto = System.Security.Cryptography;` -> `Crypto.RSA` or `Crypto::RSA`).
+        if let Some((head, tail)) = expr.split_once("::").or_else(|| expr.split_once('.'))
             && let Some(target) = self.aliases.get(head)
         {
             let expanded = format!("{target}.{tail}");
@@ -104,8 +121,12 @@ impl CSharpImports {
                 .any(|ns| expanded == format!("{ns}.{type_name}"));
         }
 
-        // 4. Unqualified simple type name resolved via imported namespaces.
+        // 4. Unqualified simple type name resolved via imported namespaces unless shadowed by a
+        //    locally declared type (`class MLDsa {}`) in scope.
         if expr == type_name {
+            if self.local_types.contains(type_name) {
+                return false;
+            }
             return expected_namespaces
                 .iter()
                 .any(|ns| self.namespaces.contains(*ns));
@@ -124,7 +145,49 @@ struct CSharpConsts {
     member_storage: HashMap<(String, String), ColumnStorage>,
 }
 
+/// Fast-path extractor for project-wide `global using` directives in a C# source file.
+pub(crate) fn extract_global_usings_from_bytes(bytes: &[u8]) -> CSharpImports {
+    let mut out = CSharpImports::default();
+    let Ok(raw_text) = std::str::from_utf8(bytes) else {
+        return out;
+    };
+    let text = raw_text.strip_prefix('\u{feff}').unwrap_or(raw_text);
+    if !text.contains("global") {
+        return out;
+    }
+    let mut parser = tree_sitter::Parser::new();
+    if parser
+        .set_language(&tree_sitter_c_sharp::LANGUAGE.into())
+        .is_err()
+    {
+        return out;
+    }
+    let Some(tree) = parser.parse(text, None) else {
+        return out;
+    };
+    let root = tree.root_node();
+    let mut cursor = root.walk();
+    for child in root.children(&mut cursor) {
+        if child.kind() == "using_directive" {
+            let cleaned = strip_c_style_comments(node_text(child, text));
+            if strip_keyword(cleaned.trim(), "global").is_some() {
+                parse_using_directive(child, text, &mut out);
+            }
+        }
+    }
+    out
+}
+
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    extract_with_global_usings(rel_path, bytes, None, store);
+}
+
+pub(crate) fn extract_with_global_usings(
+    rel_path: &str,
+    bytes: &[u8],
+    project_globals: Option<&CSharpImports>,
+    store: &mut FactStore,
+) {
     let Ok(raw_text) = std::str::from_utf8(bytes) else {
         store.diagnostics.push(ScanDiagnostic {
             path: rel_path.to_string(),
@@ -148,9 +211,16 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
 
     let root = tree.root_node();
     let mut imports = CSharpImports::default();
+    if let Some(globals) = project_globals {
+        imports.merge_from(globals);
+    }
+    // Collect root-level `using_directive`s and top-level local types into `imports` first so
+    // namespace-scoped `using` blocks cannot overwrite sibling namespaces' aliases.
+    collect_scope_usings_and_types(root, text, &mut imports);
+
     let mut consts = CSharpConsts::default();
     let mut type_stack = Vec::new();
-    collect_csharp_context(root, text, 0, &mut type_stack, &mut imports, &mut consts);
+    collect_csharp_context(root, text, 0, &mut type_stack, &imports, &mut consts);
 
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     let mut ns_stack = Vec::new();
@@ -176,6 +246,33 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     );
 }
 
+fn collect_scope_usings_and_types(scope_node: Node<'_>, src: &str, imports: &mut CSharpImports) {
+    let mut cursor = scope_node.walk();
+    for child in scope_node.children(&mut cursor) {
+        match child.kind() {
+            "using_directive" => {
+                parse_using_directive(child, src, imports);
+            }
+            "class_declaration"
+            | "struct_declaration"
+            | "record_declaration"
+            | "interface_declaration"
+            | "enum_declaration" => {
+                if let Some(name) = child.child_by_field_name("name") {
+                    imports.add_local_type(node_text(name, src));
+                }
+            }
+            "file_scoped_namespace_declaration" => {
+                collect_scope_usings_and_types(child, src, imports);
+            }
+            "declaration_list" => {
+                collect_scope_usings_and_types(child, src, imports);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn strip_global_prefix(s: &str) -> &str {
     let trimmed = s.trim();
     trimmed.strip_prefix("global::").unwrap_or(trimmed)
@@ -186,7 +283,7 @@ fn collect_csharp_context(
     src: &str,
     depth: usize,
     type_stack: &mut Vec<String>,
-    imports: &mut CSharpImports,
+    imports: &CSharpImports,
     consts: &mut CSharpConsts,
 ) {
     if depth >= MAX_AST_DEPTH {
@@ -194,8 +291,14 @@ fn collect_csharp_context(
     }
 
     match node.kind() {
-        "using_directive" => {
-            parse_using_directive(node, src, imports);
+        "using_directive" => return,
+        "namespace_declaration" => {
+            let mut ns_imports = imports.clone();
+            collect_scope_usings_and_types(node, src, &mut ns_imports);
+            let mut cursor = node.walk();
+            for child in node.children(&mut cursor) {
+                collect_csharp_context(child, src, depth + 1, type_stack, &ns_imports, consts);
+            }
             return;
         }
         "class_declaration"
@@ -538,6 +641,8 @@ fn walk_csharp_node(
             if let Some(ref ns) = ns_name {
                 ns_stack.push(ns.clone());
             }
+            let mut ns_imports = imports.clone();
+            collect_scope_usings_and_types(node, src, &mut ns_imports);
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
                 walk_csharp_node(
@@ -545,7 +650,7 @@ fn walk_csharp_node(
                     rel_path,
                     src,
                     depth + 1,
-                    imports,
+                    &ns_imports,
                     consts,
                     ns_stack,
                     type_stack,
@@ -771,10 +876,10 @@ fn format_enclosing_symbol(
             parts.push(ty.as_str());
         }
     }
-    if let Some(m) = method_stack.last()
-        && !m.is_empty()
-    {
-        parts.push(m.as_str());
+    for m in method_stack {
+        if !m.is_empty() {
+            parts.push(m.as_str());
+        }
     }
     if parts.is_empty() {
         None
@@ -1003,9 +1108,14 @@ fn inspect_csharp_invocation(
             | "AuthenticateAsServerAsync"
             | "AuthenticateAsClient"
             | "AuthenticateAsClientAsync"
-    ) {
+    ) && (imports.has_namespace("System.Net.Security")
+        || receiver_opt.as_deref().is_some_and(|r| {
+            let lower = r.to_ascii_lowercase();
+            lower.contains("sslstream") || lower.contains("ssl_stream")
+        }))
+    {
         for arg in &args {
-            if let Some(proto_pin) = extract_protocol_pin_expr(*arg, src, imports) {
+            if let Some(proto_pin) = extract_protocol_pin_expr(*arg, src, imports, true) {
                 store.cryptos.push(CryptoFact {
                     language: Language::CSharp,
                     library: "System.Net.Security".to_string(),
@@ -1155,17 +1265,21 @@ fn inspect_csharp_object_creation(
     }
 
     if imports.matches_type(type_txt, NET_HTTP_NS, "HttpClient") {
-        store.cryptos.push(CryptoFact {
-            language: Language::CSharp,
-            library: "System.Net.Http".to_string(),
-            api_symbol: "HttpClient".to_string(),
-            algorithm: "default".to_string(),
-            purpose: CryptoPurpose::KeyExchange,
-            is_explicit_pin: false,
-            is_obsolete_draft: false,
-            enclosing_symbol: enclosing.map(str::to_string),
-            span: span_for_node(rel_path, new_node),
-        });
+        let has_nested_pin =
+            args_node.is_some_and(|n| subtree_has_active_tls_pin(n, src, imports, 0));
+        if !has_nested_pin {
+            store.cryptos.push(CryptoFact {
+                language: Language::CSharp,
+                library: "System.Net.Http".to_string(),
+                api_symbol: "HttpClient".to_string(),
+                algorithm: "default".to_string(),
+                purpose: CryptoPurpose::KeyExchange,
+                is_explicit_pin: false,
+                is_obsolete_draft: false,
+                enclosing_symbol: enclosing.map(str::to_string),
+                span: span_for_node(rel_path, new_node),
+            });
+        }
         return;
     }
 
@@ -1222,10 +1336,34 @@ fn inspect_csharp_implicit_new(
         "assignment_expression" => parent
             .child_by_field_name("left")
             .is_some_and(|lhs| node_text(lhs, src).trim().ends_with("SigningCredentials")),
+        "property_declaration" => parent.child_by_field_name("type").is_some_and(|t| {
+            imports.matches_type(
+                node_text(t, src).trim(),
+                IDENTITY_TOKENS_NS,
+                "SigningCredentials",
+            )
+        }),
+        "arrow_expression_clause" => parent.parent().is_some_and(|gp| match gp.kind() {
+            "property_declaration" => gp.child_by_field_name("type").is_some_and(|t| {
+                imports.matches_type(
+                    node_text(t, src).trim(),
+                    IDENTITY_TOKENS_NS,
+                    "SigningCredentials",
+                )
+            }),
+            "method_declaration" => gp.child_by_field_name("returns").is_some_and(|t| {
+                imports.matches_type(
+                    node_text(t, src).trim(),
+                    IDENTITY_TOKENS_NS,
+                    "SigningCredentials",
+                )
+            }),
+            _ => false,
+        }),
         "variable_declarator" | "equals_value_clause" => {
             let mut cur = Some(parent);
             while let Some(n) = cur {
-                if n.kind() == "variable_declaration" {
+                if n.kind() == "variable_declaration" || n.kind() == "property_declaration" {
                     return n.child_by_field_name("type").is_some_and(|t| {
                         imports.matches_type(
                             node_text(t, src).trim(),
@@ -1316,9 +1454,15 @@ fn inspect_csharp_assignment(
         .next()
         .unwrap_or(lhs_compact.as_str());
 
+    let is_plain_assign = assign_node
+        .child_by_field_name("operator")
+        .is_none_or(|op| node_text(op, src).trim() == "=");
+
     // 1. `EnabledSslProtocols = SslProtocols.Tls12` / `SslProtocols = ...` / `ServicePointManager.SecurityProtocol = ...`
+    // Compound `|=` preserves any existing TLS 1.3 bit, so only plain `=` may report a TLS 1.2 cap
+    // while `|=` still flags deprecated `< TLS 1.2` protocols (`LPQC002`).
     if matches!(lhs_member, "EnabledSslProtocols" | "SslProtocols")
-        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports)
+        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, is_plain_assign)
     {
         store.cryptos.push(CryptoFact {
             language: Language::CSharp,
@@ -1337,7 +1481,7 @@ fn inspect_csharp_assignment(
     if lhs_member == "SecurityProtocol"
         && (lhs_compact.ends_with("ServicePointManager.SecurityProtocol")
             || imports.has_static_type("System.Net.ServicePointManager"))
-        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports)
+        && let Some(proto_pin) = extract_protocol_pin_expr(rhs, src, imports, is_plain_assign)
     {
         store.cryptos.push(CryptoFact {
             language: Language::CSharp,
@@ -1370,11 +1514,9 @@ fn inspect_csharp_assignment(
     }
 
     // 3. Kestrel code header limit (`options.Limits.MaxRequestHeadersTotalSize = 65536`).
-    let is_plain_assign = assign_node
-        .child_by_field_name("operator")
-        .is_none_or(|op| node_text(op, src).trim() == "=");
     if lhs_member == "MaxRequestHeadersTotalSize"
         && is_plain_assign
+        && is_kestrel_limits_context(assign_node, &lhs_compact, src, imports)
         && let Some(bytes) = eval_csharp_usize_expr(rhs, src, consts)
         && bytes > 0
         && bytes <= i32::MAX as usize
@@ -1550,29 +1692,42 @@ fn is_kestrel_use_https_context(
     src: &str,
     imports: &CSharpImports,
 ) -> bool {
-    if imports.has_namespace_prefix("Microsoft.AspNetCore") {
+    if has_enclosing_kestrel_listener_call(call_node, src) {
         return true;
     }
-    if let Some(recv) = receiver_opt {
+    if imports.has_namespace_prefix("Microsoft.AspNetCore")
+        && let Some(recv) = receiver_opt
+    {
         let lower = recv.to_ascii_lowercase();
         if lower.contains("listen") || lower.contains("kestrel") {
             return true;
         }
     }
-    let mut cur = call_node.parent();
+    false
+}
+
+fn has_enclosing_kestrel_listener_call(node: Node<'_>, src: &str) -> bool {
+    let mut cur = node.parent();
     let mut hops = 0;
     while let Some(n) = cur {
-        if hops > 8 {
+        if hops > 10 {
             break;
         }
         if n.kind() == "invocation_expression"
             && let Some(fn_node) = n.child_by_field_name("function")
         {
-            let fn_txt = node_text(fn_node, src);
-            if fn_txt.contains("ConfigureKestrel")
-                || fn_txt.contains("UseKestrel")
-                || fn_txt.contains("Listen")
-            {
+            let (_, m) = split_invocation_target(fn_node, src);
+            if matches!(
+                m.as_str(),
+                "ConfigureKestrel"
+                    | "UseKestrel"
+                    | "ConfigureEndpointDefaults"
+                    | "Listen"
+                    | "ListenAnyIP"
+                    | "ListenLocalhost"
+                    | "ListenUnixSocket"
+                    | "ListenHandle"
+            ) {
                 return true;
             }
         }
@@ -1580,6 +1735,46 @@ fn is_kestrel_use_https_context(
         hops += 1;
     }
     false
+}
+
+fn is_kestrel_limits_context(
+    assign_node: Node<'_>,
+    lhs_compact: &str,
+    src: &str,
+    imports: &CSharpImports,
+) -> bool {
+    // 1. Direct `new KestrelServerLimits { MaxRequestHeadersTotalSize = ... }` initializer.
+    if let Some(init) = assign_node.parent()
+        && init.kind() == "initializer_expression"
+        && let Some(new_expr) = init.parent()
+        && new_expr.kind() == "object_creation_expression"
+        && let Some(ty) = new_expr.child_by_field_name("type")
+    {
+        let ty_txt = node_text(ty, src).trim();
+        let simple = strip_global_prefix(ty_txt)
+            .rsplit('.')
+            .next()
+            .unwrap_or(ty_txt);
+        if simple == "KestrelServerLimits" {
+            return true;
+        }
+    }
+
+    // 2. Inside `ConfigureKestrel(...)` / `UseKestrel(...)` (works with .NET implicit usings).
+    if has_enclosing_kestrel_listener_call(assign_node, src) {
+        return true;
+    }
+
+    // 3. `options.Limits.MaxRequestHeadersTotalSize` with ASP.NET Core / Kestrel namespace imported.
+    if lhs_compact.ends_with(".Limits.MaxRequestHeadersTotalSize")
+        && imports.has_namespace_prefix("Microsoft.AspNetCore")
+    {
+        return true;
+    }
+
+    // 4. Direct Kestrel namespace import with `Limits` or `Kestrel` qualifier.
+    imports.has_namespace_prefix("Microsoft.AspNetCore.Server.Kestrel")
+        && (lhs_compact.contains("Limits.") || lhs_compact.contains("Kestrel"))
 }
 
 fn subtree_has_active_tls_pin(
@@ -1597,13 +1792,16 @@ fn subtree_has_active_tls_pin(
                 node.child_by_field_name("left"),
                 node.child_by_field_name("right"),
             ) {
+                let is_plain_assign = node
+                    .child_by_field_name("operator")
+                    .is_none_or(|op| node_text(op, src).trim() == "=");
                 let lhs_txt: String = node_text(lhs, src)
                     .chars()
                     .filter(|c| !c.is_whitespace())
                     .collect();
                 let member = lhs_txt.rsplit('.').next().unwrap_or(&lhs_txt);
                 if matches!(member, "SslProtocols" | "EnabledSslProtocols")
-                    && extract_protocol_pin_expr(rhs, src, imports).is_some()
+                    && extract_protocol_pin_expr(rhs, src, imports, is_plain_assign).is_some()
                 {
                     return true;
                 }
@@ -1666,10 +1864,13 @@ fn classify_cipher_suites_policy_arg(arg_opt: Option<Node<'_>>, src: &str) -> Op
     let Some(arg) = arg_opt else {
         return Some("CipherSuitesPolicy".to_string());
     };
-    let mut suites = Vec::new();
-    collect_tls_cipher_suite_members(arg, src, 0, &mut suites);
+    // Only inspect direct literal sequence expressions (arrays, collection expressions, list
+    // initializers, `ImmutableArray.Create(...)`). Arbitrary expressions like LINQ `Where(...)`
+    // filters or variables may exclude TLS 1.3 suites and conservatively report as an explicit pin.
+    let Some(suites) = extract_literal_cipher_suites(arg, src) else {
+        return Some("CipherSuitesPolicy".to_string());
+    };
     if suites.is_empty() {
-        // Non-literal or variable suite list -> treat as an explicit pin (codemod refuses it).
         return Some("CipherSuitesPolicy".to_string());
     }
     let allows_tls13 = suites.iter().any(|s| is_tls13_cipher_suite(s));
@@ -1680,15 +1881,68 @@ fn classify_cipher_suites_policy_arg(arg_opt: Option<Node<'_>>, src: &str) -> Op
     }
 }
 
-fn collect_tls_cipher_suite_members(
-    node: Node<'_>,
-    src: &str,
-    depth: usize,
-    out: &mut Vec<String>,
-) {
-    if depth >= 32 {
-        return;
+fn extract_literal_cipher_suites(node: Node<'_>, src: &str) -> Option<Vec<String>> {
+    let mut cur = node;
+    let mut unwrap_depth = 0;
+    while cur.kind() == "parenthesized_expression" && unwrap_depth < 16 {
+        let mut c = cur.walk();
+        cur = cur.named_children(&mut c).next()?;
+        unwrap_depth += 1;
     }
+
+    let elements: Vec<Node<'_>> = match cur.kind() {
+        "array_creation_expression" | "implicit_array_creation_expression" => {
+            let mut c = cur.walk();
+            let init = cur
+                .named_children(&mut c)
+                .find(|ch| ch.kind() == "initializer_expression")?;
+            let mut ic = init.walk();
+            init.named_children(&mut ic).collect()
+        }
+        "collection_expression" => {
+            let mut c = cur.walk();
+            let mut elems = Vec::new();
+            for ch in cur.named_children(&mut c) {
+                if ch.kind() == "collection_element" {
+                    let mut ec = ch.walk();
+                    elems.push(ch.named_children(&mut ec).next()?);
+                } else {
+                    elems.push(ch);
+                }
+            }
+            elems
+        }
+        "object_creation_expression" => {
+            let init = cur.child_by_field_name("initializer")?;
+            let mut ic = init.walk();
+            init.named_children(&mut ic).collect()
+        }
+        "invocation_expression" => {
+            let f = cur.child_by_field_name("function")?;
+            let (recv, method) = split_invocation_target(f, src);
+            let is_literal_factory = method == "Create"
+                && recv
+                    .as_deref()
+                    .is_some_and(|r| r.ends_with("ImmutableArray") || r.ends_with("ImmutableList"));
+            if !is_literal_factory {
+                return None;
+            }
+            cur.child_by_field_name("arguments")
+                .map(collect_argument_nodes)
+                .unwrap_or_default()
+        }
+        _ => return None,
+    };
+
+    let mut suites = Vec::with_capacity(elements.len());
+    for elem in elements {
+        let suite = parse_direct_tls_cipher_suite(elem, src)?;
+        suites.push(suite);
+    }
+    Some(suites)
+}
+
+fn parse_direct_tls_cipher_suite(node: Node<'_>, src: &str) -> Option<String> {
     if node.kind() == "member_access_expression" {
         let txt: String = node_text(node, src)
             .chars()
@@ -1698,21 +1952,15 @@ fn collect_tls_cipher_suite_members(
             && (owner == "TlsCipherSuite" || owner.ends_with(".TlsCipherSuite"))
             && member.starts_with("TLS_")
         {
-            out.push(member.to_string());
-            return;
+            return Some(member.to_string());
         }
     } else if node.kind() == "identifier" {
         let txt = node_text(node, src).trim();
         if txt.starts_with("TLS_") {
-            out.push(txt.to_string());
-            return;
+            return Some(txt.to_string());
         }
     }
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        collect_tls_cipher_suite_members(child, src, depth + 1, out);
-    }
+    None
 }
 
 fn is_tls13_cipher_suite(suite: &str) -> bool {
@@ -1727,12 +1975,18 @@ fn is_tls13_cipher_suite(suite: &str) -> bool {
 }
 
 /// Evaluates a bitwise-OR expression of `SslProtocols.*` or `SecurityProtocolType.*` flags.
-/// Returns `Some(joined)` when deprecated protocols (`< TLS 1.2`) are enabled or when the mask
-/// caps TLS at 1.2 without allowing TLS 1.3. Returns `None` when TLS 1.3 is allowed with no
-/// deprecated protocols, when `None`/`SystemDefault` is used, or when unrecognized.
-fn extract_protocol_pin_expr(node: Node<'_>, src: &str, imports: &CSharpImports) -> Option<String> {
+/// Returns `Some(joined)` when deprecated protocols (`< TLS 1.2`) are enabled or (when
+/// `allow_tls12_cap` is true and every operand resolved cleanly) when the mask caps TLS at 1.2
+/// without allowing TLS 1.3.
+fn extract_protocol_pin_expr(
+    node: Node<'_>,
+    src: &str,
+    imports: &CSharpImports,
+    allow_tls12_cap: bool,
+) -> Option<String> {
     let mut protos: Vec<&'static str> = Vec::new();
-    collect_protocol_flags(node, src, imports, 0, &mut protos);
+    let mut has_unknown = false;
+    collect_protocol_flags(node, src, imports, 0, &mut protos, &mut has_unknown);
     if protos.is_empty() {
         return None;
     }
@@ -1750,7 +2004,7 @@ fn extract_protocol_pin_expr(node: Node<'_>, src: &str, imports: &CSharpImports)
         }
     }
 
-    if has_deprecated || (has_tls12 && !has_tls13) {
+    if has_deprecated || (allow_tls12_cap && has_tls12 && !has_tls13 && !has_unknown) {
         let mut deduped = Vec::new();
         for p in protos {
             if !deduped.contains(&p) {
@@ -1769,15 +2023,17 @@ fn collect_protocol_flags(
     imports: &CSharpImports,
     depth: usize,
     out: &mut Vec<&'static str>,
+    has_unknown: &mut bool,
 ) {
     if depth >= 32 {
+        *has_unknown = true;
         return;
     }
     match node.kind() {
         "parenthesized_expression" => {
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                collect_protocol_flags(child, src, imports, depth + 1, out);
+                collect_protocol_flags(child, src, imports, depth + 1, out, has_unknown);
             }
         }
         "binary_expression" => {
@@ -1786,11 +2042,17 @@ fn collect_protocol_flags(
                 .is_some_and(|op| node_text(op, src).trim() == "|");
             if is_bitor {
                 if let Some(l) = node.child_by_field_name("left") {
-                    collect_protocol_flags(l, src, imports, depth + 1, out);
+                    collect_protocol_flags(l, src, imports, depth + 1, out, has_unknown);
+                } else {
+                    *has_unknown = true;
                 }
                 if let Some(r) = node.child_by_field_name("right") {
-                    collect_protocol_flags(r, src, imports, depth + 1, out);
+                    collect_protocol_flags(r, src, imports, depth + 1, out, has_unknown);
+                } else {
+                    *has_unknown = true;
                 }
+            } else {
+                *has_unknown = true;
             }
         }
         "member_access_expression" | "identifier" => {
@@ -1802,6 +2064,7 @@ fn collect_protocol_flags(
                 let is_ssl_proto = imports.matches_type(owner, AUTH_NS, "SslProtocols");
                 let is_sec_proto = imports.matches_type(owner, NET_NS, "SecurityProtocolType");
                 if !is_ssl_proto && !is_sec_proto {
+                    *has_unknown = true;
                     return;
                 }
                 m
@@ -1810,6 +2073,7 @@ fn collect_protocol_flags(
             {
                 compact.as_str()
             } else {
+                *has_unknown = true;
                 return;
             };
 
@@ -1827,10 +2091,14 @@ fn collect_protocol_flags(
                 }
                 // `None` / `SystemDefault` delegate protocol choice to the OS.
                 "None" | "SystemDefault" => {}
-                _ => {}
+                _ => {
+                    *has_unknown = true;
+                }
             }
         }
-        _ => {}
+        _ => {
+            *has_unknown = true;
+        }
     }
 }
 
@@ -2053,19 +2321,42 @@ fn resolve_csharp_string(node: Node<'_>, src: &str, consts: &CSharpConsts) -> Op
 }
 
 fn eval_csharp_usize_expr(node: Node<'_>, src: &str, consts: &CSharpConsts) -> Option<usize> {
+    eval_csharp_usize_expr_bounded(node, src, consts, 0)
+}
+
+fn eval_csharp_usize_expr_bounded(
+    node: Node<'_>,
+    src: &str,
+    consts: &CSharpConsts,
+    depth: usize,
+) -> Option<usize> {
+    const MAX_EXPR_DEPTH: usize = 32;
+    if depth >= MAX_EXPR_DEPTH {
+        return None;
+    }
     match node.kind() {
         "parenthesized_expression" => {
             let mut cursor = node.walk();
             let inner = node.named_children(&mut cursor).next()?;
-            eval_csharp_usize_expr(inner, src, consts)
+            eval_csharp_usize_expr_bounded(inner, src, consts, depth + 1)
         }
         "integer_literal" => parse_csharp_int_literal(node_text(node, src)),
         "binary_expression" => {
             let op = node
                 .child_by_field_name("operator")
                 .map(|n| node_text(n, src).trim())?;
-            let lhs = eval_csharp_usize_expr(node.child_by_field_name("left")?, src, consts)?;
-            let rhs = eval_csharp_usize_expr(node.child_by_field_name("right")?, src, consts)?;
+            let lhs = eval_csharp_usize_expr_bounded(
+                node.child_by_field_name("left")?,
+                src,
+                consts,
+                depth + 1,
+            )?;
+            let rhs = eval_csharp_usize_expr_bounded(
+                node.child_by_field_name("right")?,
+                src,
+                consts,
+                depth + 1,
+            )?;
             match op {
                 "*" => lhs.checked_mul(rhs),
                 "+" => lhs.checked_add(rhs),
@@ -2441,13 +2732,22 @@ fn emit_efcore_annotated_member(
         }
     }
 
-    // If no `[MaxLength]`/`[StringLength]` was set, check bounded `[Column(TypeName = "varchar(N)")]`.
-    if max_len.is_none()
-        && let Some(ref ty_name) = col_type_name
-        && let Some(n) = parse_sql_type_name_length(ty_name)
-    {
-        max_len = Some(n);
-        declared_attr = Some(ty_name.trim().to_string());
+    // Honor explicit SQL column type & width from `[Column(TypeName = "varchar(256)")]`:
+    // take the tighter width if both `[MaxLength]`/`[StringLength]` and `TypeName` are specified,
+    // and adopt the SQL column's text/binary storage class.
+    let mut effective_storage = storage;
+    if let Some(ref ty_name) = col_type_name {
+        if is_binary_sql_type_name(ty_name) {
+            effective_storage = ColumnStorage::Binary;
+        } else if is_text_sql_type_name(ty_name) {
+            effective_storage = ColumnStorage::Text;
+        }
+        if let Some(sql_len) = parse_sql_type_name_length(ty_name)
+            && max_len.is_none_or(|prev| sql_len < prev)
+        {
+            max_len = Some(sql_len);
+            declared_attr = Some(ty_name.trim().to_string());
+        }
     }
 
     // Per `compat/orm-defaults.toml`, EF Core has no conventional string max length
@@ -2467,7 +2767,7 @@ fn emit_efcore_annotated_member(
         column_name: target_col.to_string(),
         artifact_hint: hint,
         confidence,
-        storage,
+        storage: effective_storage,
         declared_type: declared_attr.unwrap_or_else(|| format!("MaxLength({limit})")),
         max_length: Some(limit),
         span: span_for_node(rel_path, member_node),
@@ -2511,6 +2811,38 @@ fn is_binary_sql_type_name(raw: &str) -> bool {
         || upper == "IMAGE"
 }
 
+fn is_text_sql_type_name(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    upper.starts_with("VARCHAR")
+        || upper.starts_with("NVARCHAR")
+        || upper.starts_with("CHAR")
+        || upper.starts_with("NCHAR")
+        || upper.starts_with("CHARACTER")
+        || upper == "TEXT"
+        || upper == "NTEXT"
+        || upper == "CLOB"
+}
+
+fn extract_has_conversion_storage(
+    func_node: Node<'_>,
+    args: &[Node<'_>],
+    src: &str,
+) -> Option<ColumnStorage> {
+    if let Some(ty) = extract_generic_type_arg(func_node, src) {
+        return csharp_column_storage(&ty);
+    }
+    if let Some(a0) = args.first() {
+        let raw = node_text(*a0, src).trim();
+        if let Some(inner) = raw
+            .strip_prefix("typeof(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            return csharp_column_storage(inner);
+        }
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inspect_efcore_fluent_has_max_length(
     call_node: Node<'_>,
@@ -2536,8 +2868,10 @@ fn inspect_efcore_fluent_has_max_length(
     // Walk backward through the fluent receiver chain (`builder.Property(...).IsRequired().HasMaxLength(N)`).
     let mut prop_call: Option<Node<'_>> = None;
     let mut chained_entity: Option<String> = None;
+    let mut chained_to_table: Option<String> = None;
     let mut explicit_col_name: Option<String> = None;
     let mut col_type_hint: Option<String> = None;
+    let mut conversion_storage: Option<ColumnStorage> = None;
 
     let mut cur_expr = func_node.child_by_field_name("expression");
     let mut hops = 0;
@@ -2559,6 +2893,13 @@ fn inspect_efcore_fluent_has_max_length(
             "Property" if prop_call.is_none() => {
                 prop_call = Some(expr);
             }
+            "ToTable" if prop_call.is_some() => {
+                if chained_to_table.is_none()
+                    && let Some(a0) = m_args.first()
+                {
+                    chained_to_table = resolve_csharp_string(*a0, src, consts);
+                }
+            }
             "Entity" if prop_call.is_some() => {
                 chained_entity = extract_entity_call_target(f, &m_args, src, consts);
                 break;
@@ -2576,6 +2917,9 @@ fn inspect_efcore_fluent_has_max_length(
                 {
                     col_type_hint = resolve_csharp_string(*a0, src, consts);
                 }
+            }
+            "HasConversion" if conversion_storage.is_none() => {
+                conversion_storage = extract_has_conversion_storage(f, &m_args, src);
             }
             _ => {}
         }
@@ -2615,6 +2959,8 @@ fn inspect_efcore_fluent_has_max_length(
                 && let Some(a0) = m_args.first()
             {
                 col_type_hint = resolve_csharp_string(*a0, src, consts);
+            } else if m == "HasConversion" && conversion_storage.is_none() {
+                conversion_storage = extract_has_conversion_storage(p, &m_args, src);
             }
             cur_parent = gp.parent();
             up_hops += 1;
@@ -2635,29 +2981,38 @@ fn inspect_efcore_fluent_has_max_length(
     };
 
     // Resolve entity name (for same-file type lookup) and table name (for corroboration).
+    // Only scan the enclosing method for `ToTable(...)` when inside `IEntityTypeConfiguration<T>`,
+    // never across unrelated `modelBuilder.Entity<Other>().ToTable(...)` calls in `OnModelCreating`.
+    let allow_method_to_table = chained_entity.is_none() && config_entity.is_some();
     let (enclosing_entity, enclosing_to_table) =
-        find_enclosing_efcore_entity_and_table(call_node, src, consts);
+        find_enclosing_efcore_entity_and_table(call_node, src, consts, allow_method_to_table);
     let entity_name = chained_entity
         .or(enclosing_entity)
         .or_else(|| config_entity.map(str::to_string));
-    let table_name = enclosing_to_table
+    let table_name = chained_to_table
+        .or(enclosing_to_table)
         .or_else(|| entity_name.clone())
         .or_else(|| current_table.map(str::to_string))
         .unwrap_or_else(|| "Entity".to_string());
 
-    // Resolve storage (`Text` vs `Binary`): generic `Property<byte[]>`, `.HasColumnType`,
-    // same-file entity property type, or default `Text`.
+    // Resolve storage (`Text` vs `Binary`): explicit SQL `HasColumnType` > `HasConversion<T>` >
+    // generic `Property<T>` > same-file entity property type > default `Text`.
+    let sql_type_storage = col_type_hint.as_deref().and_then(|t| {
+        if is_binary_sql_type_name(t) {
+            Some(ColumnStorage::Binary)
+        } else if is_text_sql_type_name(t) {
+            Some(ColumnStorage::Text)
+        } else {
+            None
+        }
+    });
     let generic_storage = prop_node
         .child_by_field_name("function")
         .and_then(|f| extract_generic_type_arg(f, src))
         .and_then(|t| csharp_column_storage(&t));
-    let storage = generic_storage
-        .or_else(|| {
-            col_type_hint
-                .as_deref()
-                .filter(|t| is_binary_sql_type_name(t))
-                .map(|_| ColumnStorage::Binary)
-        })
+    let storage = sql_type_storage
+        .or(conversion_storage)
+        .or(generic_storage)
         .or_else(|| {
             entity_name.as_deref().and_then(|e| {
                 consts
@@ -2667,6 +3022,16 @@ fn inspect_efcore_fluent_has_max_length(
             })
         })
         .unwrap_or(ColumnStorage::Text);
+
+    // If `.HasColumnType("varchar(256)")` specifies a tighter explicit SQL width than
+    // `.HasMaxLength(4096)`, use the tighter effective limit.
+    let (effective_len, declared_type) = match col_type_hint
+        .as_deref()
+        .and_then(|t| parse_sql_type_name_length(t).map(|n| (n, t)))
+    {
+        Some((sql_len, raw_ty)) if sql_len < max_len => (sql_len, raw_ty.trim().to_string()),
+        _ => (max_len, format!("HasMaxLength({max_len})")),
+    };
 
     let target_col = explicit_col_name
         .as_deref()
@@ -2684,8 +3049,8 @@ fn inspect_efcore_fluent_has_max_length(
         artifact_hint: hint,
         confidence,
         storage,
-        declared_type: format!("HasMaxLength({max_len})"),
-        max_length: Some(max_len),
+        declared_type,
+        max_length: Some(effective_len),
         span: SourceSpan::new(
             rel_path,
             (call_node.start_position().row + 1) as u32,
@@ -2775,6 +3140,7 @@ fn find_enclosing_efcore_entity_and_table(
     start_node: Node<'_>,
     src: &str,
     consts: &CSharpConsts,
+    allow_method_to_table: bool,
 ) -> (Option<String>, Option<String>) {
     let mut entity: Option<String> = None;
     let mut to_table: Option<String> = None;
@@ -2809,7 +3175,8 @@ fn find_enclosing_efcore_entity_and_table(
                 break;
             }
             "method_declaration" => {
-                if to_table.is_none()
+                if allow_method_to_table
+                    && to_table.is_none()
                     && let Some(body) = n.child_by_field_name("body")
                 {
                     to_table = find_to_table_in_block(body, src, consts, 0);
@@ -3560,6 +3927,310 @@ public class KestrelSetup
         assert_eq!(
             limits,
             vec![Some(65_536), Some(65_536), Some(16_384), Some(8_192)]
+        );
+    }
+
+    #[test]
+    fn codex_hardening_csharp_precision_bounds_scoping_and_efcore_edges() {
+        use crate::model::{ArtifactConfidence, ReadinessStatus};
+
+        // 1. Deeply nested arithmetic does not stack-overflow (`eval_csharp_usize_expr` bounded).
+        let nested_expr = format!("{}1{}", "(".repeat(200), " + 1)".repeat(200));
+        let deep_cs = format!(
+            "using Microsoft.AspNetCore.Server.Kestrel.Core;\nclass Deep {{ void F(KestrelServerOptions o) {{ o.Limits.MaxRequestHeadersTotalSize = {nested_expr}; }} }}\n"
+        );
+        let deep_store = extract_cs(&deep_cs);
+        assert!(deep_store.proxies.is_empty());
+
+        // 2. Local type shadowing (`class MLDsa`) prevents false `QuantumSafe`, namespace-scoped
+        //    aliases do not overwrite each other, `::` alias qualifier works, and local functions
+        //    include parent method in `enclosing_symbol`.
+        let scoped_cs = r#"
+namespace First
+{
+    using System.Security.Cryptography;
+    using Crypto = System.Security.Cryptography;
+    using Signer = System.Security.Cryptography.RSA;
+
+    public class MLDsa
+    {
+        public static void GenerateKey() { Signer.Create(2048); }
+    }
+
+    public class Service
+    {
+        public void Sign()
+        {
+            void Run() { Crypto::RSA.Create(2048); }
+            Run();
+            MLDsa.GenerateKey();
+        }
+        public void Verify()
+        {
+            void Run() { Signer.Create(2048); }
+            Run();
+        }
+    }
+}
+
+namespace Second
+{
+    using Signer = MyApp.CustomSigner;
+    public class Other
+    {
+        public void Go() { Signer.Create(); }
+    }
+}
+"#;
+        let scoped_store = extract_cs(scoped_cs);
+        assert!(
+            scoped_store.diagnostics.is_empty(),
+            "{:?}",
+            scoped_store.diagnostics
+        );
+        assert!(
+            !scoped_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol.starts_with("MLDsa.")),
+            "shadowed local MLDsa must not emit QuantumSafe fact: {:?}",
+            scoped_store.cryptos
+        );
+        let syms: Vec<Option<&str>> = scoped_store
+            .cryptos
+            .iter()
+            .map(|c| c.enclosing_symbol.as_deref())
+            .collect();
+        assert!(syms.contains(&Some("First.Service.Sign.Run")), "{syms:?}");
+        assert!(syms.contains(&Some("First.Service.Verify.Run")), "{syms:?}");
+        // `Second.Other.Go` uses custom `Signer` alias -> must not emit.
+        assert!(!syms.contains(&Some("Second.Other.Go")), "{syms:?}");
+
+        // 3. Compound `|=` with Tls12, partial mask `Tls12 | extra`, LINQ-filtered CipherSuitesPolicy,
+        //    HttpClient with pinned handler, non-Kestrel UseHttps, DTO MaxRequestHeadersTotalSize,
+        //    non-SslStream AuthenticateAsClient, and property-initializer SigningCredentials.
+        let precision_cs = r#"
+using System.Linq;
+using System.Net.Http;
+using System.Net.Security;
+using System.Security.Authentication;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.IdentityModel.Tokens;
+
+namespace Acme.Precision;
+
+public class EdgeCases
+{
+    public SigningCredentials Creds { get; } = new(null, SecurityAlgorithms.RsaSha256);
+    public SigningCredentials BuildCreds() => new(null, SecurityAlgorithms.EcdsaSha256);
+
+    public void Check(
+        SslServerAuthenticationOptions opts,
+        SslProtocols extra,
+        TlsCipherSuite[] allSuites,
+        dynamic customObj,
+        dynamic dto)
+    {
+        // Compound `|=` with Tls12 preserves TLS 1.3 -> NO cap finding; `|= Tls11` -> deprecated.
+        opts.EnabledSslProtocols |= SslProtocols.Tls12;
+        opts.EnabledSslProtocols |= SslProtocols.Tls11;
+
+        // Partial mask with unknown variable -> NO TLS 1.2 cap; with Tls11 -> deprecated.
+        opts.EnabledSslProtocols = SslProtocols.Tls12 | extra;
+        opts.EnabledSslProtocols = SslProtocols.Tls11 | extra;
+
+        // LINQ filter excluding TLS 1.3 suite must STILL emit explicit CipherSuitesPolicy pin.
+        var filtered = new CipherSuitesPolicy(allSuites.Where(s => s != TlsCipherSuite.TLS_AES_128_GCM_SHA256));
+
+        // HttpClient wrapping a pinned handler must NOT also emit a default HttpClient fact.
+        var pinnedClient = new HttpClient(new HttpClientHandler { SslProtocols = SslProtocols.Tls12 });
+
+        // Non-Kestrel `UseHttps` and non-Kestrel DTO `MaxRequestHeadersTotalSize` emit nothing.
+        customObj.UseHttps();
+        dto.MaxRequestHeadersTotalSize = 1024;
+    }
+}
+"#;
+        let prec_store = extract_cs(precision_cs);
+        assert!(
+            prec_store.diagnostics.is_empty(),
+            "{:?}",
+            prec_store.diagnostics
+        );
+        assert!(prec_store.proxies.is_empty(), "{:?}", prec_store.proxies);
+        assert!(
+            !prec_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "ListenOptions.UseHttps"),
+            "{:?}",
+            prec_store.cryptos
+        );
+        assert!(
+            !prec_store
+                .cryptos
+                .iter()
+                .any(|c| c.api_symbol == "HttpClient"),
+            "{:?}",
+            prec_store.cryptos
+        );
+        let jwts: Vec<&str> = prec_store
+            .cryptos
+            .iter()
+            .filter(|c| c.purpose == CryptoPurpose::SignatureEphemeralToken)
+            .map(|c| c.algorithm.as_str())
+            .collect();
+        assert_eq!(jwts, vec!["RS256", "ES256"]);
+        assert!(prec_store.cryptos.iter().any(|c| {
+            c.api_symbol == "CipherSuitesPolicy" && c.algorithm == "CipherSuitesPolicy"
+        }));
+        let proto_algs: Vec<&str> = prec_store
+            .cryptos
+            .iter()
+            .filter(|c| c.purpose == CryptoPurpose::ProtocolConfig)
+            .map(|c| c.algorithm.as_str())
+            .collect();
+        // Expect: Tls11 (from |=), Tls11 (from | extra), and Tls12 (from HttpClientHandler).
+        assert_eq!(proto_algs, vec!["TLSv1.1", "TLSv1.1", "TLSv1.2"]);
+
+        // Non-SslStream `AuthenticateAsClient` without `System.Net.Security` emits nothing.
+        let custom_auth = r#"
+using System.Security.Authentication;
+class Custom { void Run() { this.AuthenticateAsClient("h", SslProtocols.Tls12); } }
+"#;
+        let custom_auth_store = extract_cs(custom_auth);
+        assert!(custom_auth_store.cryptos.is_empty());
+
+        // 4. EF Core SQL width/type precedence + `HasConversion<string>()` + `OnModelCreating` ToTable isolation.
+        let ef_cs = r#"
+using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
+using Microsoft.EntityFrameworkCore;
+
+namespace Acme.EfEdge;
+
+public class EntityA { public string Name { get; set; } = ""; }
+public class EntityB
+{
+    [MaxLength(4096)]
+    [Column(TypeName = "varchar(256)")]
+    public string Signature { get; set; } = "";
+
+    public byte[] PublicKey { get; set; } = Array.Empty<byte>();
+}
+
+public class Ctx : DbContext
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<EntityA>().ToTable("auth");
+        modelBuilder.Entity<EntityB>().Property(x => x.Signature).HasMaxLength(512);
+        modelBuilder.Entity<EntityB>()
+            .Property(x => x.PublicKey)
+            .HasConversion<string>()
+            .HasColumnType("varchar(256)")
+            .HasMaxLength(4096);
+    }
+}
+"#;
+        let ef_store = extract_cs(ef_cs);
+        assert!(
+            ef_store.diagnostics.is_empty(),
+            "{:?}",
+            ef_store.diagnostics
+        );
+        let ann_sig = ef_store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "Signature" && s.max_length == Some(256))
+            .expect("DataAnnotation uses tighter varchar(256)");
+        assert_eq!(ann_sig.storage, ColumnStorage::Text);
+
+        // Fluent `EntityB.Signature` must NOT inherit `EntityA`'s `ToTable("auth")`.
+        let fluent_sig = ef_store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "Signature" && s.max_length == Some(512))
+            .expect("Fluent EntityB.Signature");
+        assert_eq!(fluent_sig.table_name, "EntityB");
+        assert_eq!(fluent_sig.confidence, ArtifactConfidence::Ambiguous);
+
+        // Fluent `byte[]` with `HasConversion<string>().HasColumnType("varchar(256)").HasMaxLength(4096)`
+        // reports Text storage and width 256.
+        let fluent_pk = ef_store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "PublicKey")
+            .expect("Fluent EntityB.PublicKey");
+        assert_eq!(fluent_pk.storage, ColumnStorage::Text);
+        assert_eq!(fluent_pk.max_length, Some(256));
+
+        // 5. Unresolved `CompositeMLDsa.GenerateKey(unknownAlg)` does not inherit `--target-dsa` level.
+        let comp_cs = r#"
+using System.Security.Cryptography;
+class Comp { void F(CompositeMLDsaAlgorithm alg) { CompositeMLDsa.GenerateKey(alg); } }
+"#;
+        let comp_store = extract_cs(comp_cs);
+        let db = CompatDb::load_embedded().unwrap();
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let out44 = runtime_pin::evaluate(&comp_store, TargetDsa::MlDsa44, &scope, &db);
+        let out87 = runtime_pin::evaluate(&comp_store, TargetDsa::MlDsa87, &scope, &db);
+        let a44 = out44
+            .assets
+            .iter()
+            .find(|a| a.readiness == ReadinessStatus::QuantumSafe)
+            .expect("CompositeMLDsa asset");
+        let a87 = out87
+            .assets
+            .iter()
+            .find(|a| a.readiness == ReadinessStatus::QuantumSafe)
+            .expect("CompositeMLDsa asset");
+        assert_eq!(a44.nist_quantum_level, None);
+        assert_eq!(a87.nist_quantum_level, None);
+
+        // 6. Cross-file `global using` works within the same `.csproj` and does not bleed into siblings.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("svc-a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("svc-b")).unwrap();
+        std::fs::write(
+            dir.path().join("svc-a/A.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("svc-a/GlobalUsings.cs"),
+            "global using System.Security.Cryptography;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("svc-a/Signer.cs"),
+            "class S { void F() { RSA.Create(2048); } }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("svc-b/B.csproj"),
+            "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup><TargetFramework>net10.0</TargetFramework></PropertyGroup></Project>",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("svc-b/NoImport.cs"),
+            "class S { void F() { RSA.Create(2048); } }\n",
+        )
+        .unwrap();
+        let rep = crate::scan_repo(dir.path(), &crate::LookapqcConfig::default(), None).unwrap();
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.rule == "LPQC008" && f.primary.path == "svc-a/Signer.cs"),
+            "{:?}",
+            rep.findings
+        );
+        assert!(
+            !rep.findings
+                .iter()
+                .any(|f| f.primary.path == "svc-b/NoImport.cs"),
+            "svc-a GlobalUsings.cs must not bleed into svc-b: {:?}",
+            rep.findings
         );
     }
 }
