@@ -88,7 +88,10 @@ pub fn extract_file_with_overrides(
         FileKind::Kotlin => {
             ast::jvm::kotlin::extract(&file.rel_path, bytes, &mut store);
         }
-        FileKind::AppConfig | FileKind::Scala | FileKind::CSharp => {
+        FileKind::Scala => {
+            ast::jvm::scala::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::AppConfig | FileKind::CSharp => {
             // No-op stubs until the remaining Phase B and C extractors land.
         }
     }
@@ -105,7 +108,6 @@ mod tests {
         let root = Path::new(".");
         for (rel, kind) in [
             ("application.properties", FileKind::AppConfig),
-            ("Auth.scala", FileKind::Scala),
             ("Auth.cs", FileKind::CSharp),
         ] {
             let file = WalkedFile {

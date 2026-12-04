@@ -3,6 +3,7 @@
 
 pub mod java;
 pub mod kotlin;
+pub mod scala;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -535,6 +536,64 @@ pub fn jpa_default_column_length() -> usize {
 }
 
 pub(crate) const JPA_PACKAGES: &[&str] = &["jakarta.persistence", "javax.persistence"];
+
+pub(crate) fn resolve_jca_receiver(
+    obj_text: Option<&str>,
+    method: &str,
+    imports: &JvmImports,
+) -> Option<(&'static str, &'static str)> {
+    const JCA_CLASSES: &[(&str, &str)] = &[
+        ("KeyPairGenerator", "java.security"),
+        ("Signature", "java.security"),
+        ("KeyAgreement", "javax.crypto"),
+        ("KEM", "javax.crypto"),
+        ("Cipher", "javax.crypto"),
+        ("SSLContext", "javax.net.ssl"),
+    ];
+
+    if let Some(obj) = obj_text {
+        for &(cls, pkg) in JCA_CLASSES {
+            if imports.matches_class(obj, &[pkg], cls) {
+                return Some((cls, pkg));
+            }
+        }
+        return None;
+    }
+
+    if let Some((owner, orig)) = imports.static_members.get(method)
+        && orig == "getInstance"
+    {
+        for &(cls, pkg) in JCA_CLASSES {
+            if owner == &format!("{pkg}.{cls}") {
+                return Some((cls, pkg));
+            }
+        }
+    }
+    for &(cls, pkg) in JCA_CLASSES {
+        if imports.static_wildcards.contains(&format!("{pkg}.{cls}")) {
+            return Some((cls, pkg));
+        }
+    }
+    None
+}
+
+pub(crate) fn is_auth0_algorithm_call(
+    obj_text: Option<&str>,
+    method: &str,
+    imports: &JvmImports,
+) -> bool {
+    if let Some(obj) = obj_text {
+        return imports.matches_class(obj, &["com.auth0.jwt.algorithms"], "Algorithm");
+    }
+    if let Some((owner, _)) = imports.static_members.get(method)
+        && owner == "com.auth0.jwt.algorithms.Algorithm"
+    {
+        return true;
+    }
+    imports
+        .static_wildcards
+        .contains("com.auth0.jwt.algorithms.Algorithm")
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct JpaColumnAnnotation {
