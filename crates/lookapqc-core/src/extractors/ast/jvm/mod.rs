@@ -2,6 +2,7 @@
 //! used by the Java, Kotlin, and Scala AST extractors.
 
 pub mod java;
+pub mod kotlin;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
