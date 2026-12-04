@@ -7,8 +7,10 @@ use crate::extractors::ast::{
     classify_cookie_token_signal, detect_obsolete_draft, node_text, parse_tree, span_for_node,
 };
 use crate::extractors::manifests::gradle::strip_c_style_comments;
+use crate::extractors::schema::classify_crypto_column;
 use crate::model::{
-    CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, ScanDiagnostic,
+    ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language,
+    ScanDiagnostic, SchemaFact, SchemaSource, SourceSpan,
 };
 
 const CRYPTO_NS: &[&str] = &["System.Security.Cryptography"];
@@ -17,6 +19,8 @@ const AUTH_NS: &[&str] = &["System.Security.Authentication"];
 const NET_NS: &[&str] = &["System.Net"];
 const NET_HTTP_NS: &[&str] = &["System.Net.Http"];
 const IDENTITY_TOKENS_NS: &[&str] = &["Microsoft.IdentityModel.Tokens"];
+const DATA_ANNOTATIONS_NS: &[&str] = &["System.ComponentModel.DataAnnotations"];
+const DATA_ANNOTATIONS_SCHEMA_NS: &[&str] = &["System.ComponentModel.DataAnnotations.Schema"];
 
 #[derive(Debug, Default)]
 struct CSharpImports {
@@ -115,6 +119,9 @@ impl CSharpImports {
 struct CSharpConsts {
     strings: HashMap<String, String>,
     ints: HashMap<String, usize>,
+    /// Maps `(ClassName, PropertyOrFieldName)` to `ColumnStorage` for same-file EF Core Fluent
+    /// API binary/text resolution.
+    member_storage: HashMap<(String, String), ColumnStorage>,
 }
 
 pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
@@ -148,6 +155,8 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
     let mut seen_drafts: HashSet<(u32, &'static str)> = HashSet::new();
     let mut ns_stack = Vec::new();
     let mut walk_types = Vec::new();
+    let mut table_stack = Vec::new();
+    let mut config_entity_stack = Vec::new();
     let mut method_stack = Vec::new();
 
     walk_csharp_node(
@@ -159,6 +168,8 @@ pub fn extract(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
         &consts,
         &mut ns_stack,
         &mut walk_types,
+        &mut table_stack,
+        &mut config_entity_stack,
         &mut method_stack,
         &mut seen_drafts,
         store,
@@ -208,6 +219,45 @@ fn collect_csharp_context(
         }
         "field_declaration" => {
             collect_csharp_field_consts(node, src, type_stack, imports, consts);
+            collect_csharp_field_storage(node, src, type_stack, consts);
+            return;
+        }
+        "property_declaration" => {
+            if let Some(cls) = type_stack.last()
+                && let (Some(type_node), Some(name_node)) = (
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("name"),
+                )
+                && let Some(storage) = csharp_column_storage(node_text(type_node, src))
+            {
+                let prop_name = node_text(name_node, src).trim().to_string();
+                if !prop_name.is_empty() {
+                    consts
+                        .member_storage
+                        .insert((cls.clone(), prop_name), storage);
+                }
+            }
+            return;
+        }
+        "parameter" => {
+            if let Some(cls) = type_stack.last()
+                && node
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .is_some_and(|gp| gp.kind() == "record_declaration")
+                && let (Some(type_node), Some(name_node)) = (
+                    node.child_by_field_name("type"),
+                    node.child_by_field_name("name"),
+                )
+                && let Some(storage) = csharp_column_storage(node_text(type_node, src))
+            {
+                let prop_name = node_text(name_node, src).trim().to_string();
+                if !prop_name.is_empty() {
+                    consts
+                        .member_storage
+                        .insert((cls.clone(), prop_name), storage);
+                }
+            }
             return;
         }
         "local_declaration_statement" => {
@@ -415,6 +465,8 @@ fn walk_csharp_node(
     consts: &CSharpConsts,
     ns_stack: &mut Vec<String>,
     type_stack: &mut Vec<String>,
+    table_stack: &mut Vec<String>,
+    config_entity_stack: &mut Vec<Option<String>>,
     method_stack: &mut Vec<String>,
     seen_drafts: &mut HashSet<(u32, &'static str)>,
     store: &mut FactStore,
@@ -449,6 +501,8 @@ fn walk_csharp_node(
                                 consts,
                                 ns_stack,
                                 type_stack,
+                                table_stack,
+                                config_entity_stack,
                                 method_stack,
                                 seen_drafts,
                                 store,
@@ -465,6 +519,8 @@ fn walk_csharp_node(
                         consts,
                         ns_stack,
                         type_stack,
+                        table_stack,
+                        config_entity_stack,
                         method_stack,
                         seen_drafts,
                         store,
@@ -493,6 +549,8 @@ fn walk_csharp_node(
                     consts,
                     ns_stack,
                     type_stack,
+                    table_stack,
+                    config_entity_stack,
                     method_stack,
                     seen_drafts,
                     store,
@@ -513,6 +571,17 @@ fn walk_csharp_node(
                 .filter(|s| !s.is_empty());
             if let Some(ref cls) = cls_name {
                 type_stack.push(cls.clone());
+                let table = extract_efcore_table_attribute(node, src, imports, consts)
+                    .unwrap_or_else(|| cls.clone());
+                table_stack.push(table);
+                config_entity_stack.push(extract_entity_type_config_target(node, src));
+            }
+            if node.kind() == "record_declaration"
+                && let Some(table_name) = table_stack.last()
+            {
+                inspect_efcore_record_params(
+                    node, rel_path, src, table_name, imports, consts, store,
+                );
             }
             let saved_methods = std::mem::take(method_stack);
             let mut cursor = node.walk();
@@ -526,6 +595,8 @@ fn walk_csharp_node(
                     consts,
                     ns_stack,
                     type_stack,
+                    table_stack,
+                    config_entity_stack,
                     method_stack,
                     seen_drafts,
                     store,
@@ -534,6 +605,8 @@ fn walk_csharp_node(
             *method_stack = saved_methods;
             if cls_name.is_some() {
                 type_stack.pop();
+                table_stack.pop();
+                config_entity_stack.pop();
             }
             return;
         }
@@ -556,6 +629,8 @@ fn walk_csharp_node(
                     consts,
                     ns_stack,
                     type_stack,
+                    table_stack,
+                    config_entity_stack,
                     method_stack,
                     seen_drafts,
                     store,
@@ -565,6 +640,16 @@ fn walk_csharp_node(
                 method_stack.pop();
             }
             return;
+        }
+        "property_declaration" => {
+            if let Some(table_name) = table_stack.last() {
+                inspect_efcore_property(node, rel_path, src, table_name, imports, consts, store);
+            }
+        }
+        "field_declaration" => {
+            if let Some(table_name) = table_stack.last() {
+                inspect_efcore_field(node, rel_path, src, table_name, imports, consts, store);
+            }
         }
         _ => {}
     }
@@ -608,6 +693,8 @@ fn walk_csharp_node(
                 src,
                 imports,
                 consts,
+                table_stack.last().map(String::as_str),
+                config_entity_stack.last().and_then(|e| e.as_deref()),
                 enclosing.as_deref(),
                 store,
             );
@@ -651,6 +738,8 @@ fn walk_csharp_node(
             consts,
             ns_stack,
             type_stack,
+            table_stack,
+            config_entity_stack,
             method_stack,
             seen_drafts,
             store,
@@ -691,12 +780,15 @@ fn compact_ident(raw: &str) -> String {
     cleaned.split_whitespace().collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn inspect_csharp_invocation(
     call_node: Node<'_>,
     rel_path: &str,
     src: &str,
     imports: &CSharpImports,
     consts: &CSharpConsts,
+    current_table: Option<&str>,
+    config_entity: Option<&str>,
     enclosing: Option<&str>,
     store: &mut FactStore,
 ) {
@@ -944,6 +1036,23 @@ fn inspect_csharp_invocation(
                 span: span_for_node(rel_path, call_node),
             });
         }
+        return;
+    }
+
+    // 9. EF Core Fluent API (`builder.Property(x => x.Signature).HasMaxLength(256)`).
+    if method == "HasMaxLength" && imports.has_namespace_prefix("Microsoft.EntityFrameworkCore") {
+        inspect_efcore_fluent_has_max_length(
+            call_node,
+            func_node,
+            args_node,
+            &args,
+            rel_path,
+            src,
+            consts,
+            current_table,
+            config_entity,
+            store,
+        );
     }
 }
 
@@ -1964,6 +2073,779 @@ fn parse_csharp_int_literal(raw: &str) -> Option<usize> {
     }
 }
 
+// --- EF Core schema column extraction (DataAnnotations + Fluent API) ---
+
+fn csharp_column_storage(raw_type: &str) -> Option<ColumnStorage> {
+    let compact: String = raw_type.chars().filter(|c| !c.is_whitespace()).collect();
+    let base = strip_global_prefix(&compact).trim_end_matches('?');
+    match base {
+        "string" | "String" | "System.String" => Some(ColumnStorage::Text),
+        "byte[]" | "Byte[]" | "System.Byte[]" => Some(ColumnStorage::Binary),
+        _ => None,
+    }
+}
+
+fn collect_csharp_field_storage(
+    field_node: Node<'_>,
+    src: &str,
+    type_stack: &[String],
+    consts: &mut CSharpConsts,
+) {
+    let Some(cls) = type_stack.last() else {
+        return;
+    };
+    let mut cursor = field_node.walk();
+    let Some(var_decl) = field_node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "variable_declaration")
+    else {
+        return;
+    };
+    let Some(type_node) = var_decl.child_by_field_name("type") else {
+        return;
+    };
+    let Some(storage) = csharp_column_storage(node_text(type_node, src)) else {
+        return;
+    };
+    let mut vc = var_decl.walk();
+    for decl in var_decl.named_children(&mut vc) {
+        if decl.kind() == "variable_declarator"
+            && let Some(name_node) = decl.child_by_field_name("name")
+        {
+            let name = node_text(name_node, src).trim().to_string();
+            if !name.is_empty() {
+                consts.member_storage.insert((cls.clone(), name), storage);
+            }
+        }
+    }
+}
+
+fn collect_attributes<'a>(node: Node<'a>) -> Vec<Node<'a>> {
+    let mut attrs = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if child.kind() == "attribute_list" {
+            let mut ac = child.walk();
+            for sub in child.named_children(&mut ac) {
+                if sub.kind() == "attribute" {
+                    attrs.push(sub);
+                }
+            }
+        }
+    }
+    attrs
+}
+
+fn matches_csharp_attribute(
+    attr: Node<'_>,
+    src: &str,
+    imports: &CSharpImports,
+    expected_ns: &[&str],
+    short_name: &str,
+) -> bool {
+    let Some(name_node) = attr.child_by_field_name("name") else {
+        return false;
+    };
+    let raw = node_text(name_node, src).trim();
+    let full_name = format!("{short_name}Attribute");
+    imports.matches_type(raw, expected_ns, short_name)
+        || imports.matches_type(raw, expected_ns, &full_name)
+}
+
+fn extract_attr_positional_arg<'a>(attr: Node<'a>, index: usize) -> Option<Node<'a>> {
+    let mut cursor = attr.walk();
+    let args_list = attr
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "attribute_argument_list")?;
+    let mut pos = 0usize;
+    let mut ac = args_list.walk();
+    for arg in args_list.named_children(&mut ac) {
+        if arg.kind() != "attribute_argument" {
+            continue;
+        }
+        if arg.child_by_field_name("name").is_some() {
+            continue;
+        }
+        if pos == index {
+            let mut ec = arg.walk();
+            return arg.named_children(&mut ec).next();
+        }
+        pos += 1;
+    }
+    None
+}
+
+fn extract_attr_named_arg<'a>(attr: Node<'a>, want_name: &str, src: &str) -> Option<Node<'a>> {
+    let mut cursor = attr.walk();
+    let args_list = attr
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "attribute_argument_list")?;
+    let mut ac = args_list.walk();
+    for arg in args_list.named_children(&mut ac) {
+        if arg.kind() != "attribute_argument" {
+            continue;
+        }
+        let Some(name_node) = arg.child_by_field_name("name") else {
+            continue;
+        };
+        if node_text(name_node, src).trim() == want_name {
+            let name_id = name_node.id();
+            let mut ec = arg.walk();
+            return arg.named_children(&mut ec).find(|c| c.id() != name_id);
+        }
+    }
+    None
+}
+
+fn extract_efcore_table_attribute(
+    type_node: Node<'_>,
+    src: &str,
+    imports: &CSharpImports,
+    consts: &CSharpConsts,
+) -> Option<String> {
+    for attr in collect_attributes(type_node) {
+        if matches_csharp_attribute(attr, src, imports, DATA_ANNOTATIONS_SCHEMA_NS, "Table") {
+            let arg = extract_attr_positional_arg(attr, 0)
+                .or_else(|| extract_attr_named_arg(attr, "name", src))
+                .or_else(|| extract_attr_named_arg(attr, "Name", src));
+            if let Some(n) = arg
+                .and_then(|a| resolve_csharp_string(a, src, consts))
+                .filter(|s| !s.trim().is_empty())
+            {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// Extracts `TEntity` from a class implementing `IEntityTypeConfiguration<TEntity>`.
+fn extract_entity_type_config_target(type_node: Node<'_>, src: &str) -> Option<String> {
+    let mut cursor = type_node.walk();
+    let base_list = type_node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "base_list")?;
+    let txt = node_text(base_list, src);
+    let idx = txt.find("IEntityTypeConfiguration<")?;
+    let after = &txt[idx + "IEntityTypeConfiguration<".len()..];
+    let end = after.find('>')?;
+    let inner = after[..end].trim();
+    let simple = inner.rsplit('.').next().unwrap_or(inner).trim();
+    if simple.is_empty() {
+        None
+    } else {
+        Some(simple.to_string())
+    }
+}
+
+fn inspect_efcore_record_params(
+    record_node: Node<'_>,
+    rel_path: &str,
+    src: &str,
+    table_name: &str,
+    imports: &CSharpImports,
+    consts: &CSharpConsts,
+    store: &mut FactStore,
+) {
+    let mut cursor = record_node.walk();
+    let Some(param_list) = record_node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "parameter_list")
+    else {
+        return;
+    };
+    let mut pc = param_list.walk();
+    for param in param_list.named_children(&mut pc) {
+        if param.kind() != "parameter" {
+            continue;
+        }
+        let (Some(type_node), Some(name_node)) = (
+            param.child_by_field_name("type"),
+            param.child_by_field_name("name"),
+        ) else {
+            continue;
+        };
+        let Some(storage) = csharp_column_storage(node_text(type_node, src)) else {
+            continue;
+        };
+        let prop_name = node_text(name_node, src).trim();
+        if prop_name.is_empty() {
+            continue;
+        }
+        emit_efcore_annotated_member(
+            param, prop_name, storage, table_name, rel_path, src, imports, consts, store,
+        );
+    }
+}
+
+fn inspect_efcore_property(
+    prop_node: Node<'_>,
+    rel_path: &str,
+    src: &str,
+    table_name: &str,
+    imports: &CSharpImports,
+    consts: &CSharpConsts,
+    store: &mut FactStore,
+) {
+    let (Some(type_node), Some(name_node)) = (
+        prop_node.child_by_field_name("type"),
+        prop_node.child_by_field_name("name"),
+    ) else {
+        return;
+    };
+    let Some(storage) = csharp_column_storage(node_text(type_node, src)) else {
+        return;
+    };
+    let prop_name = node_text(name_node, src).trim();
+    if prop_name.is_empty() {
+        return;
+    }
+    emit_efcore_annotated_member(
+        prop_node, prop_name, storage, table_name, rel_path, src, imports, consts, store,
+    );
+}
+
+fn inspect_efcore_field(
+    field_node: Node<'_>,
+    rel_path: &str,
+    src: &str,
+    table_name: &str,
+    imports: &CSharpImports,
+    consts: &CSharpConsts,
+    store: &mut FactStore,
+) {
+    let mut cursor = field_node.walk();
+    let Some(var_decl) = field_node
+        .named_children(&mut cursor)
+        .find(|c| c.kind() == "variable_declaration")
+    else {
+        return;
+    };
+    let Some(type_node) = var_decl.child_by_field_name("type") else {
+        return;
+    };
+    let Some(storage) = csharp_column_storage(node_text(type_node, src)) else {
+        return;
+    };
+    let mut vc = var_decl.walk();
+    for decl in var_decl.named_children(&mut vc) {
+        if decl.kind() == "variable_declarator"
+            && let Some(name_node) = decl.child_by_field_name("name")
+        {
+            let name = node_text(name_node, src).trim();
+            if !name.is_empty() {
+                emit_efcore_annotated_member(
+                    field_node, name, storage, table_name, rel_path, src, imports, consts, store,
+                );
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_efcore_annotated_member(
+    member_node: Node<'_>,
+    member_name: &str,
+    storage: ColumnStorage,
+    table_name: &str,
+    rel_path: &str,
+    src: &str,
+    imports: &CSharpImports,
+    consts: &CSharpConsts,
+    store: &mut FactStore,
+) {
+    let attrs = collect_attributes(member_node);
+    if attrs.is_empty() {
+        return;
+    }
+
+    let mut max_len: Option<usize> = None;
+    let mut declared_attr: Option<String> = None;
+    let mut explicit_col_name: Option<String> = None;
+    let mut col_type_name: Option<String> = None;
+
+    for attr in attrs {
+        if matches_csharp_attribute(attr, src, imports, DATA_ANNOTATIONS_NS, "MaxLength") {
+            let arg = extract_attr_positional_arg(attr, 0)
+                .or_else(|| extract_attr_named_arg(attr, "length", src));
+            if let Some(n) = arg
+                .and_then(|a| eval_csharp_usize_expr(a, src, consts))
+                .filter(|&n| n > 0)
+                && max_len.is_none_or(|prev| n < prev)
+            {
+                max_len = Some(n);
+                declared_attr = Some(match storage {
+                    ColumnStorage::Text => format!("[MaxLength({n})] string"),
+                    ColumnStorage::Binary => format!("[MaxLength({n})] byte[]"),
+                });
+            }
+        } else if matches_csharp_attribute(attr, src, imports, DATA_ANNOTATIONS_NS, "StringLength")
+            && storage == ColumnStorage::Text
+        {
+            let arg = extract_attr_positional_arg(attr, 0)
+                .or_else(|| extract_attr_named_arg(attr, "maximumLength", src));
+            if let Some(n) = arg
+                .and_then(|a| eval_csharp_usize_expr(a, src, consts))
+                .filter(|&n| n > 0)
+                && max_len.is_none_or(|prev| n < prev)
+            {
+                max_len = Some(n);
+                declared_attr = Some(format!("[StringLength({n})] string"));
+            }
+        } else if matches_csharp_attribute(attr, src, imports, DATA_ANNOTATIONS_SCHEMA_NS, "Column")
+        {
+            if let Some(col_arg) = extract_attr_positional_arg(attr, 0)
+                .or_else(|| extract_attr_named_arg(attr, "name", src))
+                .or_else(|| extract_attr_named_arg(attr, "Name", src))
+                && let Some(name) = resolve_csharp_string(col_arg, src, consts)
+                && !name.trim().is_empty()
+            {
+                explicit_col_name = Some(name);
+            }
+            if let Some(ty_arg) = extract_attr_named_arg(attr, "TypeName", src)
+                && let Some(ty) = resolve_csharp_string(ty_arg, src, consts)
+                && !ty.trim().is_empty()
+            {
+                col_type_name = Some(ty);
+            }
+        }
+    }
+
+    // If no `[MaxLength]`/`[StringLength]` was set, check bounded `[Column(TypeName = "varchar(N)")]`.
+    if max_len.is_none()
+        && let Some(ref ty_name) = col_type_name
+        && let Some(n) = parse_sql_type_name_length(ty_name)
+    {
+        max_len = Some(n);
+        declared_attr = Some(ty_name.trim().to_string());
+    }
+
+    // Per `compat/orm-defaults.toml`, EF Core has no conventional string max length
+    // (provider-dependent), so unconstrained properties emit no fact.
+    let Some(limit) = max_len else {
+        return;
+    };
+
+    let target_col = explicit_col_name.as_deref().unwrap_or(member_name);
+    let Some((hint, confidence)) = classify_crypto_column(target_col, table_name) else {
+        return;
+    };
+
+    store.schemas.push(SchemaFact {
+        source: SchemaSource::EfCore,
+        table_name: table_name.to_string(),
+        column_name: target_col.to_string(),
+        artifact_hint: hint,
+        confidence,
+        storage,
+        declared_type: declared_attr.unwrap_or_else(|| format!("MaxLength({limit})")),
+        max_length: Some(limit),
+        span: span_for_node(rel_path, member_node),
+    });
+}
+
+fn parse_sql_type_name_length(raw: &str) -> Option<usize> {
+    let upper = raw.trim().to_ascii_uppercase();
+    if upper.contains("(MAX)") {
+        return None;
+    }
+    let open = upper.find('(')?;
+    let close = upper[open + 1..].find(')')?;
+    let prefix = upper[..open].trim();
+    if !matches!(
+        prefix,
+        "VARCHAR"
+            | "NVARCHAR"
+            | "CHAR"
+            | "NCHAR"
+            | "CHARACTER VARYING"
+            | "CHARACTER"
+            | "VARBINARY"
+            | "BINARY"
+    ) {
+        return None;
+    }
+    let num = upper[open + 1..open + 1 + close]
+        .trim()
+        .parse::<usize>()
+        .ok()?;
+    (num > 0).then_some(num)
+}
+
+fn is_binary_sql_type_name(raw: &str) -> bool {
+    let upper = raw.trim().to_ascii_uppercase();
+    upper.starts_with("VARBINARY")
+        || upper.starts_with("BINARY")
+        || upper == "BYTEA"
+        || upper == "BLOB"
+        || upper == "IMAGE"
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_efcore_fluent_has_max_length(
+    call_node: Node<'_>,
+    func_node: Node<'_>,
+    args_node: Option<Node<'_>>,
+    args: &[Node<'_>],
+    rel_path: &str,
+    src: &str,
+    consts: &CSharpConsts,
+    current_table: Option<&str>,
+    config_entity: Option<&str>,
+    store: &mut FactStore,
+) {
+    let len_arg =
+        find_named_arg_with_src(args_node, "maxLength", src).or_else(|| args.first().copied());
+    let Some(max_len) = len_arg
+        .and_then(|n| eval_csharp_usize_expr(n, src, consts))
+        .filter(|&n| n > 0)
+    else {
+        return;
+    };
+
+    // Walk backward through the fluent receiver chain (`builder.Property(...).IsRequired().HasMaxLength(N)`).
+    let mut prop_call: Option<Node<'_>> = None;
+    let mut chained_entity: Option<String> = None;
+    let mut explicit_col_name: Option<String> = None;
+    let mut col_type_hint: Option<String> = None;
+
+    let mut cur_expr = func_node.child_by_field_name("expression");
+    let mut hops = 0;
+    while let Some(expr) = cur_expr {
+        if hops > 16 {
+            break;
+        }
+        if expr.kind() != "invocation_expression" {
+            break;
+        }
+        let Some(f) = expr.child_by_field_name("function") else {
+            break;
+        };
+        let (_, m) = split_invocation_target(f, src);
+        let m_args_node = expr.child_by_field_name("arguments");
+        let m_args = m_args_node.map(collect_argument_nodes).unwrap_or_default();
+
+        match m.as_str() {
+            "Property" if prop_call.is_none() => {
+                prop_call = Some(expr);
+            }
+            "Entity" if prop_call.is_some() => {
+                chained_entity = extract_entity_call_target(f, &m_args, src, consts);
+                break;
+            }
+            "HasColumnName" => {
+                if explicit_col_name.is_none()
+                    && let Some(a0) = m_args.first()
+                {
+                    explicit_col_name = resolve_csharp_string(*a0, src, consts);
+                }
+            }
+            "HasColumnType" => {
+                if col_type_hint.is_none()
+                    && let Some(a0) = m_args.first()
+                {
+                    col_type_hint = resolve_csharp_string(*a0, src, consts);
+                }
+            }
+            _ => {}
+        }
+
+        cur_expr = f.child_by_field_name("expression");
+        hops += 1;
+    }
+
+    let Some(prop_node) = prop_call else {
+        return;
+    };
+
+    // Also inspect chained calls AFTER `.HasMaxLength(N)` (e.g. `.HasMaxLength(256).HasColumnName("sig")`).
+    let mut cur_parent = call_node.parent();
+    let mut up_hops = 0;
+    while let Some(p) = cur_parent {
+        if up_hops > 12 {
+            break;
+        }
+        if p.kind() == "member_access_expression"
+            && let Some(gp) = p.parent()
+            && gp.kind() == "invocation_expression"
+            && gp.child_by_field_name("function").map(|n| n.id()) == Some(p.id())
+        {
+            let (_, m) = split_invocation_target(p, src);
+            let m_args = gp
+                .child_by_field_name("arguments")
+                .map(collect_argument_nodes)
+                .unwrap_or_default();
+            if m == "HasColumnName"
+                && explicit_col_name.is_none()
+                && let Some(a0) = m_args.first()
+            {
+                explicit_col_name = resolve_csharp_string(*a0, src, consts);
+            } else if m == "HasColumnType"
+                && col_type_hint.is_none()
+                && let Some(a0) = m_args.first()
+            {
+                col_type_hint = resolve_csharp_string(*a0, src, consts);
+            }
+            cur_parent = gp.parent();
+            up_hops += 1;
+            continue;
+        }
+        break;
+    }
+
+    let prop_args = prop_node
+        .child_by_field_name("arguments")
+        .map(collect_argument_nodes)
+        .unwrap_or_default();
+    let Some(prop_arg0) = prop_args.first() else {
+        return;
+    };
+    let Some(prop_name) = extract_fluent_property_name(*prop_arg0, src, consts) else {
+        return;
+    };
+
+    // Resolve entity name (for same-file type lookup) and table name (for corroboration).
+    let (enclosing_entity, enclosing_to_table) =
+        find_enclosing_efcore_entity_and_table(call_node, src, consts);
+    let entity_name = chained_entity
+        .or(enclosing_entity)
+        .or_else(|| config_entity.map(str::to_string));
+    let table_name = enclosing_to_table
+        .or_else(|| entity_name.clone())
+        .or_else(|| current_table.map(str::to_string))
+        .unwrap_or_else(|| "Entity".to_string());
+
+    // Resolve storage (`Text` vs `Binary`): generic `Property<byte[]>`, `.HasColumnType`,
+    // same-file entity property type, or default `Text`.
+    let generic_storage = prop_node
+        .child_by_field_name("function")
+        .and_then(|f| extract_generic_type_arg(f, src))
+        .and_then(|t| csharp_column_storage(&t));
+    let storage = generic_storage
+        .or_else(|| {
+            col_type_hint
+                .as_deref()
+                .filter(|t| is_binary_sql_type_name(t))
+                .map(|_| ColumnStorage::Binary)
+        })
+        .or_else(|| {
+            entity_name.as_deref().and_then(|e| {
+                consts
+                    .member_storage
+                    .get(&(e.to_string(), prop_name.clone()))
+                    .copied()
+            })
+        })
+        .unwrap_or(ColumnStorage::Text);
+
+    let target_col = explicit_col_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(prop_name.as_str());
+    let Some((hint, confidence)) = classify_crypto_column(target_col, &table_name) else {
+        return;
+    };
+
+    store.schemas.push(SchemaFact {
+        source: SchemaSource::EfCore,
+        table_name,
+        column_name: target_col.to_string(),
+        artifact_hint: hint,
+        confidence,
+        storage,
+        declared_type: format!("HasMaxLength({max_len})"),
+        max_length: Some(max_len),
+        span: SourceSpan::new(
+            rel_path,
+            (call_node.start_position().row + 1) as u32,
+            (call_node.end_position().row + 1) as u32,
+            (call_node.start_position().column + 1) as u32,
+            (call_node.end_position().column + 1) as u32,
+        ),
+    });
+}
+
+fn extract_fluent_property_name(
+    arg_node: Node<'_>,
+    src: &str,
+    consts: &CSharpConsts,
+) -> Option<String> {
+    if arg_node.kind() == "lambda_expression" {
+        let body = arg_node.child_by_field_name("body")?;
+        if body.kind() == "member_access_expression" {
+            let name = body
+                .child_by_field_name("name")
+                .map(|n| node_text(n, src).trim().to_string())?;
+            return (!name.is_empty()).then_some(name);
+        }
+        return None;
+    }
+
+    if arg_node.kind() == "invocation_expression"
+        && let Some(fn_node) = arg_node.child_by_field_name("function")
+        && node_text(fn_node, src).trim() == "nameof"
+    {
+        let inner_args = arg_node
+            .child_by_field_name("arguments")
+            .map(collect_argument_nodes)
+            .unwrap_or_default();
+        if let Some(a0) = inner_args.first() {
+            let raw = node_text(*a0, src).trim();
+            let last = raw.rsplit('.').next().unwrap_or(raw).trim();
+            if !last.is_empty() {
+                return Some(last.to_string());
+            }
+        }
+    }
+
+    resolve_csharp_string(arg_node, src, consts).filter(|s| !s.trim().is_empty())
+}
+
+fn extract_generic_type_arg(func_node: Node<'_>, src: &str) -> Option<String> {
+    let name_node = match func_node.kind() {
+        "member_access_expression" => func_node.child_by_field_name("name")?,
+        "generic_name" => func_node,
+        _ => return None,
+    };
+    let raw = node_text(name_node, src);
+    let open = raw.find('<')?;
+    let close = raw.rfind('>')?;
+    if close <= open + 1 {
+        return None;
+    }
+    Some(raw[open + 1..close].trim().to_string())
+}
+
+fn extract_entity_call_target(
+    func_node: Node<'_>,
+    args: &[Node<'_>],
+    src: &str,
+    consts: &CSharpConsts,
+) -> Option<String> {
+    if let Some(type_arg) = extract_generic_type_arg(func_node, src) {
+        let simple = type_arg.rsplit('.').next().unwrap_or(&type_arg).trim();
+        if !simple.is_empty() {
+            return Some(simple.to_string());
+        }
+    }
+    if let Some(a0) = args.first()
+        && let Some(name) = resolve_csharp_string(*a0, src, consts)
+        && !name.trim().is_empty()
+    {
+        return Some(name);
+    }
+    None
+}
+
+/// Finds the innermost enclosing `modelBuilder.Entity<T>(e => { ... })` entity name and any
+/// `ToTable("...")` call inside the innermost entity configuration block (`lambda_expression` or
+/// `Configure` method body).
+fn find_enclosing_efcore_entity_and_table(
+    start_node: Node<'_>,
+    src: &str,
+    consts: &CSharpConsts,
+) -> (Option<String>, Option<String>) {
+    let mut entity: Option<String> = None;
+    let mut to_table: Option<String> = None;
+
+    let mut cur = start_node.parent();
+    let mut hops = 0;
+    while let Some(n) = cur {
+        if hops > 32 {
+            break;
+        }
+        match n.kind() {
+            "lambda_expression" => {
+                if to_table.is_none()
+                    && let Some(body) = n.child_by_field_name("body")
+                {
+                    to_table = find_to_table_in_block(body, src, consts, 0);
+                }
+                // Check if this lambda is an argument to `modelBuilder.Entity<T>(e => ...)`.
+                if entity.is_none()
+                    && let Some(inv) = find_enclosing_invocation_for_arg(n)
+                    && let Some(f) = inv.child_by_field_name("function")
+                {
+                    let (_, m) = split_invocation_target(f, src);
+                    if m == "Entity" {
+                        let args = inv
+                            .child_by_field_name("arguments")
+                            .map(collect_argument_nodes)
+                            .unwrap_or_default();
+                        entity = extract_entity_call_target(f, &args, src, consts);
+                    }
+                }
+                break;
+            }
+            "method_declaration" => {
+                if to_table.is_none()
+                    && let Some(body) = n.child_by_field_name("body")
+                {
+                    to_table = find_to_table_in_block(body, src, consts, 0);
+                }
+                break;
+            }
+            _ => {}
+        }
+        cur = n.parent();
+        hops += 1;
+    }
+
+    (entity, to_table)
+}
+
+fn find_enclosing_invocation_for_arg(node: Node<'_>) -> Option<Node<'_>> {
+    let mut cur = node.parent();
+    for _ in 0..4 {
+        let p = cur?;
+        if p.kind() == "invocation_expression" {
+            return Some(p);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+fn find_to_table_in_block(
+    node: Node<'_>,
+    src: &str,
+    consts: &CSharpConsts,
+    depth: usize,
+) -> Option<String> {
+    if depth >= 16 {
+        return None;
+    }
+    if node.kind() == "invocation_expression"
+        && let Some(f) = node.child_by_field_name("function")
+    {
+        let (_, m) = split_invocation_target(f, src);
+        if m == "ToTable" {
+            let args = node
+                .child_by_field_name("arguments")
+                .map(collect_argument_nodes)
+                .unwrap_or_default();
+            if let Some(a0) = args.first()
+                && let Some(name) = resolve_csharp_string(*a0, src, consts)
+                && !name.trim().is_empty()
+            {
+                return Some(name);
+            }
+        }
+    }
+    // Do not descend into nested lambdas (sibling `Entity<Other>(...)` configurations).
+    if depth > 0 && node.kind() == "lambda_expression" {
+        return None;
+    }
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if let Some(found) = find_to_table_in_block(child, src, consts, depth + 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2381,5 +3263,222 @@ public class Startup
                 .iter()
                 .any(|c| c.purpose == CryptoPurpose::DataEncryption)
         );
+    }
+
+    #[test]
+    fn extracts_efcore_data_annotations_and_skips_unconstrained_strings() {
+        use crate::model::{ArtifactConfidence, ArtifactHint};
+
+        let cs = r#"
+using System.ComponentModel.DataAnnotations;
+using System.ComponentModel.DataAnnotations.Schema;
+
+namespace Acme.Data;
+
+[Table("auth_sessions")]
+public class SessionEntity
+{
+    private const int KeyLimit = 512;
+
+    [MaxLength(KeyLimit)]
+    public string PublicKey { get; set; } = string.Empty;
+
+    [StringLength(256, MinimumLength = 10)]
+    public string AccessToken { get; set; } = string.Empty;
+
+    [MaxLength(256)]
+    public byte[] Signature { get; set; } = Array.Empty<byte>();
+
+    // Explicitly renamed to an excluded opaque token -> ignored.
+    [Column("csrf_token")]
+    [MaxLength(128)]
+    public string Token { get; set; } = string.Empty;
+
+    // Unconstrained string & bare [MaxLength] (MAX) -> provider-dependent, no claim.
+    public string IdToken { get; set; } = string.Empty;
+
+    [MaxLength]
+    public string Certificate { get; set; } = string.Empty;
+
+    [Column(TypeName = "nvarchar(max)")]
+    public string RefreshToken { get; set; } = string.Empty;
+}
+
+public class DocumentEntity
+{
+    [MaxLength(256)]
+    public byte[] Signature { get; set; } = Array.Empty<byte>();
+}
+
+public record KeyRecord([property: MaxLength(512)] string PublicKey);
+"#;
+        let store = extract_cs(cs);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert_eq!(store.schemas.len(), 5, "{:?}", store.schemas);
+
+        let pk = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "auth_sessions" && s.column_name == "PublicKey")
+            .expect("PublicKey fact");
+        assert_eq!(pk.source, SchemaSource::EfCore);
+        assert_eq!(pk.artifact_hint, ArtifactHint::PublicKey);
+        assert_eq!(pk.confidence, ArtifactConfidence::High);
+        assert_eq!(pk.storage, ColumnStorage::Text);
+        assert_eq!(pk.max_length, Some(512));
+
+        let tok = store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "AccessToken")
+            .expect("AccessToken fact");
+        assert_eq!(tok.source, SchemaSource::EfCore);
+        assert_eq!(tok.artifact_hint, ArtifactHint::Token);
+        assert_eq!(tok.confidence, ArtifactConfidence::High);
+        assert_eq!(tok.storage, ColumnStorage::Text);
+        assert_eq!(tok.max_length, Some(256));
+
+        let auth_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "auth_sessions" && s.column_name == "Signature")
+            .expect("auth_sessions.Signature fact");
+        assert_eq!(auth_sig.storage, ColumnStorage::Binary);
+        // Corroborated by `[Table("auth_sessions")]` -> High confidence.
+        assert_eq!(auth_sig.confidence, ArtifactConfidence::High);
+        assert_eq!(auth_sig.max_length, Some(256));
+
+        let doc_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "DocumentEntity" && s.column_name == "Signature")
+            .expect("DocumentEntity.Signature fact");
+        assert_eq!(doc_sig.storage, ColumnStorage::Binary);
+        assert_eq!(doc_sig.confidence, ArtifactConfidence::Ambiguous);
+
+        let rec_pk = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "KeyRecord" && s.column_name == "PublicKey")
+            .expect("record primary constructor PublicKey fact");
+        assert_eq!(rec_pk.max_length, Some(512));
+    }
+
+    #[test]
+    fn extracts_efcore_fluent_has_max_length_and_correlates_to_lpqc012() {
+        use crate::config::LookapqcConfig;
+        use crate::engines::blast_radius;
+        use crate::model::{ArtifactConfidence, SizeBudgetStatus};
+
+        let cs = r#"
+using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Metadata.Builders;
+
+namespace Acme.Persistence;
+
+public class AuthCredential
+{
+    public byte[] Signature { get; set; } = Array.Empty<byte>();
+    public string PublicKey { get; set; } = string.Empty;
+}
+
+public class PlainDoc
+{
+    public string Signature { get; set; } = string.Empty;
+}
+
+public class AuthCredentialConfig : IEntityTypeConfiguration<AuthCredential>
+{
+    public void Configure(EntityTypeBuilder<AuthCredential> builder)
+    {
+        builder.Property(x => x.Signature).HasMaxLength(256);
+        builder.Property(x => x.PublicKey).IsRequired().HasMaxLength(512).HasColumnName("user_public_key");
+    }
+}
+
+public class AppDbContext : DbContext
+{
+    protected override void OnModelCreating(ModelBuilder modelBuilder)
+    {
+        modelBuilder.Entity<PlainDoc>(entity =>
+        {
+            entity.ToTable("plain_docs");
+            entity.Property(x => x.Signature).HasMaxLength(256);
+        });
+        modelBuilder.Entity<AuthCredential>()
+            .Property<byte[]>("Certificate")
+            .HasMaxLength(1024);
+        modelBuilder.Entity<AuthCredential>()
+            .Property(nameof(AuthCredential.PublicKey))
+            .HasMaxLength(256);
+    }
+}
+"#;
+        let store = extract_cs(cs);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert_eq!(store.schemas.len(), 5, "{:?}", store.schemas);
+
+        // `builder.Property(x => x.Signature).HasMaxLength(256)` resolves same-file `byte[]` -> Binary
+        // and `AuthCredential` table corroboration -> High.
+        let cred_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "AuthCredential" && s.column_name == "Signature")
+            .expect("AuthCredential.Signature fluent fact");
+        assert_eq!(cred_sig.source, SchemaSource::EfCore);
+        assert_eq!(cred_sig.storage, ColumnStorage::Binary);
+        assert_eq!(cred_sig.confidence, ArtifactConfidence::High);
+        assert_eq!(cred_sig.max_length, Some(256));
+
+        // Chained `.HasColumnName("user_public_key")` after `.HasMaxLength(512)`.
+        let cred_pk = store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "user_public_key")
+            .expect("user_public_key fluent fact");
+        assert_eq!(cred_pk.storage, ColumnStorage::Text);
+        assert_eq!(cred_pk.max_length, Some(512));
+
+        // `PlainDoc` with `ToTable("plain_docs")` stays Ambiguous.
+        let plain_sig = store
+            .schemas
+            .iter()
+            .find(|s| s.table_name == "plain_docs" && s.column_name == "Signature")
+            .expect("plain_docs.Signature fluent fact");
+        assert_eq!(plain_sig.storage, ColumnStorage::Text);
+        assert_eq!(plain_sig.confidence, ArtifactConfidence::Ambiguous);
+
+        // Generic `Property<byte[]>("Certificate").HasMaxLength(1024)` -> Binary.
+        let cert = store
+            .schemas
+            .iter()
+            .find(|s| s.column_name == "Certificate")
+            .expect("Certificate fluent fact");
+        assert_eq!(cert.storage, ColumnStorage::Binary);
+        assert_eq!(cert.max_length, Some(1024));
+
+        // End-to-end blast_radius check: LPQC012 emits SizeOverflow for High and SizeAdvisory for Ambiguous.
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let findings = blast_radius::evaluate(&store, &LookapqcConfig::default(), &scope);
+        let overflow_count = findings
+            .iter()
+            .filter(|f| {
+                f.rule == "LPQC012"
+                    && f.size_budget
+                        .as_ref()
+                        .is_some_and(|b| b.status == SizeBudgetStatus::SizeOverflow)
+            })
+            .count();
+        let advisory_count = findings
+            .iter()
+            .filter(|f| {
+                f.rule == "LPQC012"
+                    && f.size_budget
+                        .as_ref()
+                        .is_some_and(|b| b.status == SizeBudgetStatus::SizeAdvisory)
+            })
+            .count();
+        assert_eq!(overflow_count, 4);
+        assert_eq!(advisory_count, 1);
     }
 }
