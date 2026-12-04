@@ -5,7 +5,7 @@ This file defines the working contract for AI coding agents and human contributo
 ## 1. Project Overview & Lifecycle Status
 
 - **Product:** LookAPQC — a local-first, deterministic Rust **Pre-flight & Blast-Radius Guardrail** for Post-Quantum Cryptography (PQC) readiness (Open-Core, Apache-2.0 core).
-- **Current Status:** Phase 1 implemented (`lookapqc-core` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, 5 synthetic fixture repositories, verified with `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`). Ready for Phase 2 planning per `ROADMAP.md`.
+- **Current Status:** Phase 2 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, migration planner, runtime-gated codemods, minimal-token AST/block slicer, 6 synthetic fixture repositories). Ready for Phase 3 (`lookapqc-mcp`) planning per `ROADMAP.md`.
 - **Language Policy:** All source code, documentation, comments, identifiers, fixtures, and commit messages MUST be in **English**. Never add `Co-Authored-By` or AI/agent attribution trailers.
 
 ## 2. Workspace Layout
@@ -15,7 +15,8 @@ LookAPQC/
 ├── Cargo.toml                  # Workspace root (edition = "2024", rust-version = "1.89")
 ├── Cargo.lock                  # Committed for deterministic CLI builds
 ├── crates/
-│   ├── lookapqc-core/          # Pure analysis engine (no terminal I/O, no exit codes)
+│   ├── lookapqc-core/          # Pure read-only analysis engine (no terminal I/O, no exit codes)
+│   ├── lookapqc-codemod/       # Migration planner, runtime-gated codemod engine, and AST slicer
 │   └── lookapqc-cli/           # clap CLI binary (`lookapqc`)
 ├── fixtures/                   # Synthetic test repositories & golden contract files
 └── docs/superpowers/specs/     # Approved design specifications
@@ -70,11 +71,17 @@ Before committing code or configuration changes, also run the required code revi
 2. Guarantee deterministic ordering and verify zero private-key leakage.
 3. Wire the format into `lookapqc-cli` (`--format` or `--out-*` flag) and add contract + parallel-determinism tests.
 
-## 6. CLI Contract Reference (Phase 1)
+## 6. CLI Contract Reference (Phases 1–2)
 
-- Subcommands: `lookapqc scan [PATH]` (default `.`), `lookapqc init`.
-- Key flags: `--format <terminal|agent-json|cyclonedx|sarif>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
-- Exit codes: `0` (pass), `1` (`--fail-on` threshold violated), `2` (CLI/config/IO error).
+- Subcommands:
+  - `lookapqc scan [PATH]` (default `.`) — pre-flight analysis and CBOM/SARIF/JSON reporting.
+  - `lookapqc init` — scaffold starter `lookapqc.toml`.
+  - `lookapqc plan [PATH]` — bucketized PQC migration plan (`--format <terminal|json>`).
+  - `lookapqc codemod [PATH]` — runtime-gated surgical PQC remediation (dry-run by default; `--apply`, `--verify-tools`, `--id <FINDING_ID>`).
+  - `lookapqc slice [PATH] --id <FINDING_ID>` / `--all-agent` — extract minimal-token refactor context slices (`--format <terminal|json>`).
+- Key flags (`scan` / shared): `--format <terminal|agent-json|cyclonedx|sarif>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
+- Exit codes: `0` (pass), `1` (`--fail-on` threshold violated, or `codemod` verification/safety refusal), `2` (CLI/config/IO error).
+- Phase 2 invariants: `lookapqc-core` remains 100% read-only; `lookapqc-codemod` uses atomic anti-symlink writes, in-memory `scan_repo_with_overrides` Layer-1 verification before touching disk, and never auto-edits SQL/ORM schema findings (`LPQC012`).
 
 ## 7. Documentation Maintenance
 

@@ -2,7 +2,7 @@
 
 **Local-first, deterministic Rust Pre-flight & Blast-Radius Guardrail for Post-Quantum Cryptography (PQC) migrations.**
 
-> **Project Status:** Phase 1 implemented (`lookapqc-core` + `lookapqc-cli`). See [`ROADMAP.md`](./ROADMAP.md) for Phase 2–3 milestones.
+> **Project Status:** Phases 1–2 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-cli`). See [`ROADMAP.md`](./ROADMAP.md) for Phase 3 (`lookapqc-mcp`) milestones.
 
 ---
 
@@ -37,7 +37,7 @@ LookAPQC correlates your codebase, `Dockerfile`/lockfiles, reverse-proxy configs
   - **Agent Compact JSON `1.0`** (`--format agent-json` / `--out-json`)
   - **SARIF 2.1.0** (`--format sarif` / `--out-sarif`) for GitHub Code Scanning
 
-## CLI Quickstart (Phase 1)
+## CLI Quickstart (Phases 1–2)
 
 ```bash
 # Build from source (MSRV 1.89+)
@@ -55,11 +55,21 @@ lookapqc scan . \
   --out-json agent-summary.json \
   --fail-on blocker
 
+# Generate a bucketized PQC migration plan (Phase 2)
+lookapqc plan . --format json
+
+# Preview safe runtime-gated infrastructure codemods (dry-run by default; pass --apply to write)
+lookapqc codemod .
+lookapqc codemod . --apply
+
+# Extract minimal-token AST/schema refactor slices for AI agents (never auto-edits SQL/ORMs)
+lookapqc slice . --all-agent --format json
+
 # Generate optional lookapqc.toml overrides
 lookapqc init
 ```
 
-Exit codes: `0` (clean / below threshold), `1` (`--fail-on` threshold triggered), `2` (invalid CLI arguments, malformed config, or unreadable path).
+Exit codes: `0` (clean / below threshold), `1` (`--fail-on` threshold triggered, or `codemod` safety/verification refusal), `2` (invalid CLI arguments, malformed config, or unreadable path).
 
 ## Documentation
 

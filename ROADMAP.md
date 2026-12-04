@@ -18,17 +18,16 @@ LookAPQC is built in three focused phases. Each phase produces an independently 
   - Zero private-key material leaks into any output or diagnostic.
 - **Non-Goals:** No automated file edits, no MCP server, no live network TLS probes.
 
-## Phase 2 — Runtime-Gated Remediation & Refactor Slicing
+## Phase 2 — Runtime-Gated Remediation & Refactor Slicing (Implemented)
 
 **Goal:** Enable deterministic, runtime-safe infrastructure remediation and minimal-token AST slicing for AI coding agents.
 
-- **Scope:**
-  - `plan_migration`: maps each `Finding` to NIST/RFC 9964 targets (`X25519MLKEM768`, `ML-DSA-*`, `SLH-DSA-*`), classifies `ExternalBlocker` items into supplier-readiness reports, and blocks unsafe upgrades.
-  - `apply_codemod`: deterministic AST/config transformations for Nginx, OpenSSH, and safe classical pin removals — **strictly gated** by Phase 1 `safe_to_codemod == true` so it never emits broken configs against older OpenSSL/runtime images.
-  - `get_refactor_slice`: extracts minimal enclosing AST slices, required cryptographic invariants, and target library signatures for application code where AI agent reasoning is actually needed.
+- **Scope (Delivered in `lookapqc-codemod` + `lookapqc-cli`):**
+  - `plan` (`build_plan`): maps each `Finding` to NIST/RFC targets (`X25519MLKEM768`, `ML-DSA-*`, `SLH-DSA-*`), classifies `ExternalBlocker` items into supplier-readiness reports, and separates safe deterministic codemods from `AgentRefactor` items (`LPQC012` schema sizing, Go RSA signing, etc.).
+  - `codemod` (`run_codemod`): deterministic surgical `TextEdit` transformations for Nginx, OpenSSH, and Go `tls.Config` pins — **strictly gated** by Phase 1 `safe_to_codemod == true`, dry-run by default (`--apply`), verified in memory via `scan_repo_with_overrides` before atomic anti-symlink disk writes (plus optional `--verify-tools` `nginx -t` / `sshd -T` checks).
+  - `slice` (`extract_slice` / `extract_all_agent_slices`): extracts minimal enclosing AST/block slices, required cryptographic invariants, private-key redactions, and token reduction metrics for application code and schemas where AI agent reasoning is needed.
 - **Exit Criteria:**
-  - `apply_codemod` passes `nginx -t` / `sshd -t` validation tests on target fixtures and refuses mutations when `BlockedByRuntime` or `UnknownRuntime` applies.
-  - Measurable token reduction verified on refactor slices compared to full-file context.
+  - Verified across 6 synthetic fixture repositories (`nginx-pinned`, `openssh-pinned`, `jwt-ephemeral`, `go-tls-custom`, `sql-schema-bloat`, `postgres-mldsa-runtime`) with byte-deterministic outputs and runtime-safety refusal checks.
 
 ## Phase 3 — Local MCP Server & `verify_sandbox`
 

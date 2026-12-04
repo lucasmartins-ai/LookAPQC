@@ -1,6 +1,6 @@
 # LookAPQC Architecture
 
-This document describes the technical architecture of LookAPQC Phase 1 (Pre-flight & Blast-Radius Guardrail) and its clean extension boundaries for Phases 2–3.
+This document describes the technical architecture of LookAPQC Phases 1–2 (Pre-flight Guardrail, Runtime-Gated Codemods, and Minimal-Token Refactor Slicing) and its clean extension boundaries for Phase 3 (`mcp`).
 
 ## 1. High-Level Data Flow
 
@@ -30,7 +30,7 @@ flowchart TD
 
 ## 2. Crate & Module Responsibilities
 
-Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-core` (`renderers` -> `engines` -> `extractors` -> `model`).
+Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-codemod` -> `lookapqc-core` (`renderers` -> `engines` -> `extractors` -> `model`). `lookapqc-core` remains 100% read-only (`scan_repo` / `scan_repo_with_overrides`); `lookapqc-codemod` owns `planner` (migration buckets & supplier blockers), `codemod` (surgical `TextEdit` patches, atomic anti-symlink writes, Layer-1 in-memory re-scan verification, optional Layer-2 `nginx -t`/`sshd -T` checks), and `slicer` (minimal AST/block context extraction with private-key redaction).
 
 | Layer | Module | Responsibility | Forbidden |
 | --- | --- | --- | --- |
@@ -64,4 +64,4 @@ Dependency direction is strictly unidirectional: `lookapqc-cli` -> `lookapqc-cor
 - **ADR-003 — Zero C/C++ cryptographic dependencies in Phase 1:** Deferring `aws-lc-rs` and live TLS probing to Phase 3 keeps Phase 1 pure Rust (`x509-parser` + `tree-sitter`), eliminating CMake/OpenSSL build friction across developer machines and CI runners.
 - **ADR-004 — Opt-in Mosca rule (`x + y > z`):** Static source inspection cannot observe data confidentiality lifetimes (`x`). Computing Mosca only when `data_retention_years` is declared in `lookapqc.toml` prevents fabricated risk scores.
 - **ADR-005 — Deterministic report identifiers and omitted timestamps by default:** CycloneDX `serialNumber` uses UUIDv5 over the canonical report digest and timestamps require `--timestamp`, ensuring byte-for-byte reproducible outputs across parallel `rayon` runs.
-- **ADR-006 — Workspace split (`core` + `cli`) ready for `mcp`:** Isolating `lookapqc-core` from terminal I/O lets Phase 2 (`codemod`) and Phase 3 (`mcp` server) reuse the exact same analysis and policy engine without architectural refactoring.
+- **ADR-006 — Workspace split (`core` + `codemod` + `cli`) ready for `mcp`:** Keeping `lookapqc-core` read-only and isolating planning, patching, and slicing in `lookapqc-codemod` lets `lookapqc-cli` and Phase 3 (`lookapqc-mcp`) share the exact same deterministic analysis and remediation pipelines without architectural refactoring.

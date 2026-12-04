@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Phase 2 remediation & slicing workspace extensions (`crates/lookapqc-codemod`, `lookapqc scan_repo_with_overrides`, CLI subcommands `plan`, `codemod`, `slice`):
+  - Bucketized migration planner (`build_plan`, terminal & JSON output) separating deterministic codemods, agent refactor items, and external blockers.
+  - Runtime-gated surgical codemods for Nginx (`nginx.conf` KEX pins + `large_client_header_buffers`), OpenSSH (`sshd_config`), and Go `tls.Config` (`CurvePreferences` with `go.mod >= 1.24`), verified in memory before atomic anti-symlink writes (dry-run by default, optional `--verify-tools`).
+  - Minimal-token AST and schema block slicer (`extract_slice`, `extract_all_agent_slices`) with private-key redaction and token-reduction reporting.
+  - `openssh-pinned` synthetic fixture repository and end-to-end remediation/determinism integration suite.
 - Phase 1 core workspace (`crates/lookapqc-core`, `crates/lookapqc-cli`, `Cargo.lock`) targeting Rust Edition 2024 and MSRV 1.89.
 - Deterministic safe repository walker (`walker.rs`) with `.gitignore`/`.lookapqcignore`/config glob filtering, `follow_links(false)`, 8 KiB NUL-byte binary sniff (preserving DER `.crt`/`.cer`), size caps, and UTF-8 diagnostics.
 - Extractors for `Dockerfile` (multi-stage, `ARG`, `RUN` OpenSSL hints), `go.mod`, `package.json`/`package-lock.json`/`pnpm-lock.yaml`, `pyproject.toml`/`requirements.txt`/`Cargo.toml`, `nginx.conf` (relative `include` with cycle/depth-16 guard and `http -> server -> location` inheritance), `sshd_config` (first-match + `Match`), secret-safe PEM/X.509/SSH inspection (`x509-parser`, header-only private-key redaction), SQL/Prisma schemas, and `tree-sitter` 0.25 ASTs (TypeScript/JavaScript + Drizzle, Go, Python).
