@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod error;
+pub mod extractors;
 pub mod model;
 pub mod walker;
 
