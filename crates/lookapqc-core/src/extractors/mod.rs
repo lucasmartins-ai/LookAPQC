@@ -82,12 +82,11 @@ pub fn extract_file_with_overrides(
         FileKind::Python => {
             ast::python::extract(&file.rel_path, bytes, &mut store);
         }
-        FileKind::AppConfig
-        | FileKind::Java
-        | FileKind::Kotlin
-        | FileKind::Scala
-        | FileKind::CSharp => {
-            // No-op stubs until Phases B and C land the wave-1 extractors.
+        FileKind::Java => {
+            ast::jvm::java::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::AppConfig | FileKind::Kotlin | FileKind::Scala | FileKind::CSharp => {
+            // No-op stubs until the remaining Phase B and C extractors land.
         }
     }
     store
@@ -103,7 +102,6 @@ mod tests {
         let root = Path::new(".");
         for (rel, kind) in [
             ("application.properties", FileKind::AppConfig),
-            ("Auth.java", FileKind::Java),
             ("Auth.kt", FileKind::Kotlin),
             ("Auth.scala", FileKind::Scala),
             ("Auth.cs", FileKind::CSharp),

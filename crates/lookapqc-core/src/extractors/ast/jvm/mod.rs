@@ -1,6 +1,8 @@
 //! Shared JCA/JSSE/JWT classifier tables, import tracking, and constant-resolution helpers
 //! used by the Java, Kotlin, and Scala AST extractors.
 
+pub mod java;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -613,6 +615,14 @@ impl JvmImports {
                     && expected_packages.contains(&fp)
                 {
                     return true;
+                }
+            }
+            if !pkg.contains('.') && cls == expected_class {
+                for wc in &self.wildcards {
+                    let candidate = format!("{wc}.{pkg}");
+                    if expected_packages.contains(&candidate.as_str()) {
+                        return true;
+                    }
                 }
             }
             return false;
