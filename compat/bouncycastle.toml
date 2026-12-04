@@ -1,0 +1,6 @@
+schema = 1
+db_version = "2026.12.04"
+
+# No entry yet: no primary source (Bouncy Castle release notes) confirmed the first BCJSSE
+# release that offers X25519MLKEM768 by default. Secondary sources disagree (1.81 adds support,
+# 1.86/1.87 change defaults), so bctls ownership resolves Unknown until this is confirmed.

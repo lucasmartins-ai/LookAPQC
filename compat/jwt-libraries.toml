@@ -1,0 +1,32 @@
+schema = 1
+db_version = "2026.12.04"
+
+# ML-DSA (FIPS 204) JWS support per library, read from each project's changelog.
+# nimbus-jose-jwt is omitted: its published CHANGELOG.txt stops at 9.40 (2024) and could not
+# confirm the status of current releases, so it resolves Unknown.
+
+[[entry]]
+id = "jwt-microsoft-identitymodel-ml-dsa"
+owner = "jwt_library"
+component = "Microsoft.IdentityModel.Tokens"
+compatible_from = "8.19"
+default_behavior = "IdentityModel 8.19.0 adds ML-DSA (FIPS 204) post-quantum signature support; 8.23.0 also resolves ML-DSA AKP keys from JsonWebKeySet"
+exceptions = ["Packages in this repository (System.IdentityModel.Tokens.Jwt, Microsoft.IdentityModel.*) ship with one version number", "Runtime support also needs .NET 10 MLDsa and OpenSSL 3.5+ or Windows CNG with PQC"]
+source = "https://github.com/AzureAD/azure-activedirectory-identitymodel-extensions-for-dotnet/blob/dev/CHANGELOG.md"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "jwt-jjwt-ml-dsa"
+owner = "jwt_library"
+component = "io.jsonwebtoken:jjwt-api"
+default_behavior = "No ML-DSA JWS algorithm in the changelog up to 0.14.0"
+source = "https://github.com/jwtk/jjwt/blob/master/CHANGELOG.md"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "jwt-auth0-java-jwt-ml-dsa"
+owner = "jwt_library"
+component = "com.auth0:java-jwt"
+default_behavior = "No ML-DSA algorithm in the changelog up to 4.6.2 (2026-10-13)"
+source = "https://github.com/auth0/java-jwt/blob/master/CHANGELOG.md"
+last_verified = "2026-12-04"

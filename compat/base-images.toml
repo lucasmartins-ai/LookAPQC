@@ -141,3 +141,58 @@ os_family = "alpine"
 openssl = "3.3"
 source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.21"
 last_verified = "2026-12-04"
+
+# --- Wave 1: JVM runtime images (JDK version comes from the tag; OpenSSL is irrelevant to JSSE)
+
+[[image]]
+id = "eclipse-temurin"
+patterns = ["eclipse-temurin:"]
+os_family = "ubuntu"
+provides = "jdk"
+source = "https://github.com/docker-library/docs/blob/master/eclipse-temurin/README.md"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "amazoncorretto"
+patterns = ["amazoncorretto:"]
+os_family = "amazonlinux"
+provides = "jdk"
+exceptions = ["Default tags are Amazon Linux 2023 (al2023); -alpine and -al2 variants exist"]
+source = "https://github.com/docker-library/docs/blob/master/amazoncorretto/README.md"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "openjdk"
+patterns = ["openjdk:"]
+os_family = "oraclelinux"
+provides = "jdk"
+exceptions = ["The official openjdk image is deprecated; openjdk:12+ defaults to Oracle Linux 8"]
+source = "https://github.com/docker-library/docs/blob/master/openjdk/README.md"
+last_verified = "2026-12-04"
+
+# --- Wave 1: .NET images. Exact full references only (default tags float between OS
+# releases); only aspnet tags listed in the dotnet-docker README are mapped. Patch tags
+# (10.0.x), runtime/runtime-deps/sdk and alpine/azurelinux variants are not mapped and resolve
+# Unknown.
+
+[[image]]
+id = "mcr-dotnet-aspnet-10.0-noble"
+patterns = ["mcr.microsoft.com/dotnet/aspnet:10.0", "mcr.microsoft.com/dotnet/aspnet:10.0-noble"]
+exact = true
+os_family = "ubuntu"
+openssl = "3.0"
+provides = "dotnet"
+exceptions = ["Ubuntu 24.04 ships OpenSSL 3.0.x"]
+source = "https://github.com/dotnet/dotnet-docker/blob/main/README.aspnet.md"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "mcr-dotnet-aspnet-resolute"
+patterns = ["mcr.microsoft.com/dotnet/aspnet:10.0-resolute", "mcr.microsoft.com/dotnet/aspnet:11.0", "mcr.microsoft.com/dotnet/aspnet:11.0-resolute", "mcr.microsoft.com/dotnet/aspnet:latest"]
+exact = true
+os_family = "ubuntu"
+openssl = "3.5"
+provides = "dotnet"
+exceptions = ["Ubuntu 26.04 ships OpenSSL 3.5.x", "latest floats to the newest .NET major"]
+source = "https://github.com/dotnet/dotnet-docker/blob/main/README.aspnet.md"
+last_verified = "2026-12-04"

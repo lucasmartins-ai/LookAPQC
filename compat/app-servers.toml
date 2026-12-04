@@ -1,0 +1,29 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "spring-boot-max-http-request-header-size"
+owner = "spring_boot"
+component = "server.max-http-request-header-size"
+default_value = 8192
+default_behavior = "Spring Boot ServerProperties defaults maxHttpRequestHeaderSize to DataSize.ofKilobytes(8) (8192 bytes) and applies it to the embedded server"
+source = "https://raw.githubusercontent.com/spring-projects/spring-boot/v3.5.0/spring-boot-project/spring-boot-autoconfigure/src/main/java/org/springframework/boot/autoconfigure/web/ServerProperties.java"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "tomcat-max-http-request-header-size"
+owner = "tomcat"
+component = "maxHttpRequestHeaderSize"
+default_value = 8192
+default_behavior = "Tomcat maxHttpRequestHeaderSize defaults to maxHttpHeaderSize, which defaults to 8192 bytes (request line plus headers)"
+source = "https://tomcat.apache.org/tomcat-10.1-doc/config/http.html"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "kestrel-max-request-headers-total-size"
+owner = "kestrel"
+component = "MaxRequestHeadersTotalSize"
+default_value = 32768
+default_behavior = "KestrelServerLimits.MaxRequestHeadersTotalSize defaults to 32,768 bytes (32 KB)"
+source = "https://learn.microsoft.com/en-us/dotnet/api/microsoft.aspnetcore.server.kestrel.core.kestrelserverlimits.maxrequestheaderstotalsize"
+last_verified = "2026-12-04"

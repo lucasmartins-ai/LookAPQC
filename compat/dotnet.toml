@@ -1,0 +1,19 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "dotnet-crypto-os-delegated"
+owner = "dotnet_os"
+default_behavior = ".NET performs cryptographic operations through operating-system libraries (OpenSSL on Linux), so hybrid key exchange follows the OpenSSL boundary of the container"
+exceptions = ["Windows uses Schannel/CNG; its TLS group configuration is outside the repository"]
+source = "https://learn.microsoft.com/en-us/dotnet/standard/security/cross-platform-cryptography"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "dotnet-pqc-apis"
+owner = "dotnet_runtime"
+compatible_from = "10.0"
+default_behavior = ".NET 10 adds MLKem, MLDsa, SlhDsa and CompositeMLDsa; they work only where the system crypto library is OpenSSL 3.5+ or Windows CNG with PQC"
+exceptions = ["MLDsa, SlhDsa and CompositeMLDsa are [Experimental] (SYSLIB5006); some MLKem members are experimental too"]
+source = "https://learn.microsoft.com/en-us/dotnet/core/whats-new/dotnet-10/libraries"
+last_verified = "2026-12-04"

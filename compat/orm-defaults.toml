@@ -1,0 +1,23 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "jpa-column-length-default"
+owner = "jpa"
+component = "Column.length"
+default_value = 255
+default_behavior = "@Column.length defaults to 255 and applies only to string-valued columns"
+exceptions = [
+  "@Lob columns have no length limit",
+  "Source is the javax.persistence Column javadoc; the jakarta.persistence page could not be fetched for this verification",
+]
+source = "https://docs.oracle.com/javaee/7/api/javax/persistence/Column.html"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "ef-core-string-max-length"
+owner = "ef_core"
+component = "string max length"
+default_behavior = "EF Core sets no conventional maximum length; the provider picks the column type (SQL Server maps string to nvarchar(max), or nvarchar(450) for keys), so an unconstrained string yields no LPQC012 claim"
+source = "https://learn.microsoft.com/en-us/ef/core/modeling/entity-properties"
+last_verified = "2026-12-04"

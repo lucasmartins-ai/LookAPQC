@@ -17,14 +17,31 @@ use crate::error::CoreError;
 /// Embedded database files, in a fixed order so loading is deterministic.
 const EMBEDDED_FILES: &[(&str, &str)] = &[
     (
+        "app-servers.toml",
+        include_str!("../../../../compat/app-servers.toml"),
+    ),
+    (
         "base-images.toml",
         include_str!("../../../../compat/base-images.toml"),
     ),
+    (
+        "bouncycastle.toml",
+        include_str!("../../../../compat/bouncycastle.toml"),
+    ),
     ("caddy.toml", include_str!("../../../../compat/caddy.toml")),
+    (
+        "dotnet.toml",
+        include_str!("../../../../compat/dotnet.toml"),
+    ),
     ("envoy.toml", include_str!("../../../../compat/envoy.toml")),
     (
         "golang.toml",
         include_str!("../../../../compat/golang.toml"),
+    ),
+    ("jdk.toml", include_str!("../../../../compat/jdk.toml")),
+    (
+        "jwt-libraries.toml",
+        include_str!("../../../../compat/jwt-libraries.toml"),
     ),
     (
         "openssh.toml",
@@ -33,6 +50,10 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
     (
         "openssl.toml",
         include_str!("../../../../compat/openssl.toml"),
+    ),
+    (
+        "orm-defaults.toml",
+        include_str!("../../../../compat/orm-defaults.toml"),
     ),
 ];
 
@@ -93,6 +114,29 @@ pub enum CompatOwner {
     Envoy,
     #[serde(rename = "caddy")]
     Caddy,
+    #[serde(rename = "dotnet_runtime")]
+    DotNetRuntime,
+    #[serde(rename = "spring_boot")]
+    SpringBoot,
+    #[serde(rename = "tomcat")]
+    Tomcat,
+    #[serde(rename = "kestrel")]
+    Kestrel,
+    #[serde(rename = "jpa")]
+    Jpa,
+    #[serde(rename = "ef_core")]
+    EfCore,
+    #[serde(rename = "jwt_library")]
+    JwtLibrary,
+}
+
+/// What a base image ships besides its OS (used to recognize runtime images).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
+pub enum ImageProvides {
+    #[serde(rename = "jdk")]
+    Jdk,
+    #[serde(rename = "dotnet")]
+    DotNet,
 }
 
 /// `major.minor` version boundary (`"27"` parses as `27.0`).
@@ -139,7 +183,12 @@ fn parse_number(raw: &str) -> Option<u32> {
 pub struct CompatEntry {
     pub id: String,
     pub owner: CompatOwner,
+    /// Library, package or setting the entry is about when an owner has several
+    /// (`io.jsonwebtoken:jjwt-api`, `server.max-http-request-header-size`).
+    pub component: Option<String>,
     pub compatible_from: Option<CompatVersion>,
+    /// Numeric default the entry documents (bytes for header limits, characters for columns).
+    pub default_value: Option<u64>,
     pub default_behavior: String,
     pub exceptions: Vec<String>,
     pub source: String,
@@ -151,8 +200,12 @@ pub struct CompatEntry {
 pub struct BaseImageEntry {
     pub id: String,
     pub patterns: Vec<String>,
+    /// When true, a pattern must equal the full lowercase image reference (registry, path and
+    /// tag) instead of being a substring of it; used for floating vendor tags.
+    pub exact: bool,
     pub os_family: String,
     pub openssl: Option<CompatVersion>,
+    pub provides: Option<ImageProvides>,
     pub exceptions: Vec<String>,
     pub source: String,
     pub last_verified: String,
@@ -174,7 +227,9 @@ struct RawFile {
 struct RawEntry {
     id: String,
     owner: CompatOwner,
+    component: Option<String>,
     compatible_from: Option<String>,
+    default_value: Option<u64>,
     default_behavior: String,
     #[serde(default)]
     exceptions: Vec<String>,
@@ -187,8 +242,11 @@ struct RawEntry {
 struct RawImage {
     id: String,
     patterns: Vec<String>,
+    #[serde(default)]
+    exact: bool,
     os_family: String,
     openssl: Option<String>,
+    provides: Option<ImageProvides>,
     #[serde(default)]
     exceptions: Vec<String>,
     source: String,
@@ -250,10 +308,18 @@ fn parse_file(file: &str, text: &str) -> Result<ParsedFile, CoreError> {
             })?),
             None => None,
         };
+        if e.component.as_deref().is_some_and(|c| c.trim().is_empty()) {
+            return Err(invalid(
+                file,
+                format!("entry `{}` has empty component", e.id),
+            ));
+        }
         entries.push(CompatEntry {
             id: e.id,
             owner: e.owner,
+            component: e.component,
             compatible_from,
+            default_value: e.default_value,
             default_behavior: e.default_behavior,
             exceptions: e.exceptions,
             source: e.source,
@@ -279,6 +345,18 @@ fn parse_file(file: &str, text: &str) -> Result<ParsedFile, CoreError> {
                 format!("image `{}` patterns must be lowercase", i.id),
             ));
         }
+        if i.exact && i.patterns.iter().any(|p| !p.contains(':')) {
+            return Err(invalid(
+                file,
+                format!("image `{}` exact patterns must include a tag", i.id),
+            ));
+        }
+        if i.openssl.is_none() && i.provides.is_none() {
+            return Err(invalid(
+                file,
+                format!("image `{}` needs openssl or provides", i.id),
+            ));
+        }
         let openssl = match i.openssl.as_deref() {
             Some(raw_version) => Some(CompatVersion::parse(raw_version).ok_or_else(|| {
                 invalid(
@@ -291,8 +369,10 @@ fn parse_file(file: &str, text: &str) -> Result<ParsedFile, CoreError> {
         images.push(BaseImageEntry {
             id: i.id,
             patterns: i.patterns,
+            exact: i.exact,
             os_family: i.os_family,
             openssl,
+            provides: i.provides,
             exceptions: i.exceptions,
             source: i.source,
             last_verified: i.last_verified,
@@ -493,12 +573,14 @@ impl CompatDb {
         Ok(db)
     }
 
-    /// Each owner may declare at most one version boundary, so `boundary()` is unambiguous.
+    /// Each `(owner, component)` may declare at most one version boundary, so `boundary()`
+    /// and `component_entry()` are unambiguous.
     fn check_unique_boundaries(&self) -> Result<(), CoreError> {
         let mut owners = BTreeMap::new();
         for entry in self.entries.values() {
             if entry.compatible_from.is_some()
-                && let Some(previous) = owners.insert(entry.owner, entry.id.clone())
+                && let Some(previous) =
+                    owners.insert((entry.owner, entry.component.clone()), entry.id.clone())
             {
                 return Err(invalid(
                     "<merged>",
@@ -537,11 +619,19 @@ impl CompatDb {
         self.boundary_version(owner).map(CompatVersion::as_tuple)
     }
 
+    /// Owner-wide boundary (an entry without `component`).
     pub fn boundary_version(&self, owner: CompatOwner) -> Option<CompatVersion> {
         self.entries
             .values()
-            .find(|e| e.owner == owner)
+            .find(|e| e.owner == owner && e.component.is_none() && e.compatible_from.is_some())
             .and_then(|e| e.compatible_from)
+    }
+
+    /// The entry of `owner` for one `component` (for example one JWT library).
+    pub fn component_entry(&self, owner: CompatOwner, component: &str) -> Option<&CompatEntry> {
+        self.entries
+            .values()
+            .find(|e| e.owner == owner && e.component.as_deref() == Some(component))
     }
 
     /// Classifies a lowercase container image reference by its OpenSSL version against the
@@ -550,10 +640,13 @@ impl CompatDb {
     pub fn openssl_image_is_modern(&self, image_lower: &str) -> Option<bool> {
         let boundary = self.boundary_version(CompatOwner::OpenSsl)?;
         let matches = |entry: &&BaseImageEntry| {
-            entry
-                .patterns
-                .iter()
-                .any(|p| image_lower.contains(p.as_str()))
+            entry.patterns.iter().any(|p| {
+                if entry.exact {
+                    image_lower == p
+                } else {
+                    image_lower.contains(p.as_str())
+                }
+            })
         };
         let with_openssl = || {
             self.images
@@ -670,7 +763,7 @@ last_verified = "2026-12-04"
         let mut db_patterns: Vec<&str> = db
             .images()
             .iter()
-            .filter(|i| i.openssl.is_some())
+            .filter(|i| i.openssl.is_some() && !i.exact)
             .flat_map(|i| i.patterns.iter().map(String::as_str))
             .collect();
         db_patterns.sort_unstable();
@@ -684,6 +777,92 @@ last_verified = "2026-12-04"
 
         assert_eq!(db.openssl_image_is_modern("scratch"), None);
         assert_eq!(db.openssl_image_is_modern("node:22-alpine3.22"), Some(true));
+    }
+
+    #[test]
+    fn wave1_entries_resolve_from_the_embedded_db() {
+        let db = CompatDb::load_embedded().unwrap();
+        assert_eq!(db.boundary(CompatOwner::Jsse), Some((27, 0)));
+        // No primary source confirms the first BCJSSE release with X25519MLKEM768 by default.
+        assert_eq!(db.boundary(CompatOwner::BouncyCastle), None);
+        assert_eq!(db.boundary(CompatOwner::DotNetRuntime), Some((10, 0)));
+        let value = |owner, component: &str| {
+            db.component_entry(owner, component)
+                .and_then(|e| e.default_value)
+        };
+        assert_eq!(
+            value(
+                CompatOwner::SpringBoot,
+                "server.max-http-request-header-size"
+            ),
+            Some(8192)
+        );
+        assert_eq!(
+            value(CompatOwner::Tomcat, "maxHttpRequestHeaderSize"),
+            Some(8192)
+        );
+        assert_eq!(
+            value(CompatOwner::Kestrel, "MaxRequestHeadersTotalSize"),
+            Some(32_768)
+        );
+        assert_eq!(value(CompatOwner::Jpa, "Column.length"), Some(255));
+        assert!(
+            db.component_entry(CompatOwner::EfCore, "string max length")
+                .is_some()
+        );
+        assert_eq!(value(CompatOwner::EfCore, "string max length"), None);
+        let jwt = |component: &str| {
+            db.component_entry(CompatOwner::JwtLibrary, component)
+                .map(|e| e.compatible_from.map(CompatVersion::as_tuple))
+        };
+        assert_eq!(jwt("Microsoft.IdentityModel.Tokens"), Some(Some((8, 19))));
+        assert_eq!(jwt("io.jsonwebtoken:jjwt-api"), Some(None));
+        assert_eq!(jwt("com.auth0:java-jwt"), Some(None));
+        // Its changelog could not be confirmed for current releases: omitted, resolves Unknown.
+        assert_eq!(jwt("com.nimbusds:nimbus-jose-jwt"), None);
+
+        for entry in db.entries() {
+            assert_eq!(entry.last_verified, "2026-12-04", "{}", entry.id);
+        }
+    }
+
+    #[test]
+    fn exact_mcr_rows_match_only_full_references() {
+        let db = CompatDb::load_embedded().unwrap();
+        assert_eq!(
+            db.openssl_image_is_modern("mcr.microsoft.com/dotnet/aspnet:10.0"),
+            Some(false)
+        );
+        assert_eq!(
+            db.openssl_image_is_modern("mcr.microsoft.com/dotnet/aspnet:11.0"),
+            Some(true)
+        );
+        // Unverified variants and the registry-stripped name used by today's engine stay unknown.
+        assert_eq!(
+            db.openssl_image_is_modern("mcr.microsoft.com/dotnet/aspnet:10.0-alpine"),
+            None
+        );
+        assert_eq!(db.openssl_image_is_modern("aspnet:10.0"), None);
+        assert!(
+            db.images()
+                .iter()
+                .any(|i| i.provides == Some(ImageProvides::Jdk) && i.openssl.is_none())
+        );
+    }
+
+    #[test]
+    fn rejects_image_without_openssl_or_provides_and_untagged_exact_patterns() {
+        let base = "schema = 1\ndb_version = \"t\"\n[[image]]\nid = \"x\"\nos_family = \"debian\"\nsource = \"https://example.org\"\nlast_verified = \"2026-12-04\"\n";
+        let none = format!("{base}patterns = [\"x\"]\n");
+        assert!(
+            err_message(CompatDb::from_files([("t.toml", none.as_str())]))
+                .contains("openssl or provides")
+        );
+        let untagged = format!("{base}patterns = [\"x\"]\nexact = true\nopenssl = \"3.0\"\n");
+        assert!(
+            err_message(CompatDb::from_files([("t.toml", untagged.as_str())]))
+                .contains("include a tag")
+        );
     }
 
     #[test]
