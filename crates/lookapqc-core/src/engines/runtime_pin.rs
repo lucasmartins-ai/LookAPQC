@@ -1077,7 +1077,7 @@ fn evaluate_crypto_fact(
                 let tok = raw_tok.trim();
                 matches!(
                     tok,
-                    "ssl" | "sslv2" | "sslv2hello" | "sslv3" | "tlsv1" | "tlsv1.0" | "tlsv1.1"
+                    "sslv2" | "sslv2hello" | "sslv3" | "tlsv1" | "tlsv1.0" | "tlsv1.1"
                 ) || tok.contains("10")
                     || tok.contains("11")
                     || tok.contains("tlsv1.0")

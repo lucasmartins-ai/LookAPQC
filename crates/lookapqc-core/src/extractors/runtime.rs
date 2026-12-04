@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::extractors::ast::detect_obsolete_draft;
 use crate::model::{
@@ -28,16 +28,18 @@ pub fn extract(rel_path: &str, bytes: &[u8], kind: FileKind, store: &mut FactSto
 
 fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
     // Global ARGs (declared before the first `FROM`) govern `FROM` lines; stage-local ARGs
-    // reset on each `FROM` and govern in-stage `ENV` / shell-form `ENTRYPOINT` / `CMD`.
+    // are stored per stage and resolved along the `stage_parent` lineage without cloning.
     let mut global_args: HashMap<String, String> = HashMap::new();
-    let mut stage_args: HashMap<String, String> = HashMap::new();
+    let mut stage_args_by_stage: HashMap<u32, HashMap<String, String>> = HashMap::new();
     let mut stage_aliases: HashMap<String, u32> = HashMap::new();
+    let mut stage_parent: HashMap<u32, u32> = HashMap::new();
     let mut stage_facts: Vec<RuntimeFact> = Vec::new();
     let mut openssl_hints: Vec<RuntimeFact> = Vec::new();
     let mut godebug_disabled_by_stage: HashMap<u32, SourceSpan> = HashMap::new();
     let mut jvm_env_pins: BTreeMap<(u32, String), (String, SourceSpan)> = BTreeMap::new();
     let mut jvm_entrypoint_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
-    let mut jvm_cmd_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
+    // Value: (groups, span, is_inherited_from_parent_stage)
+    let mut jvm_cmd_pins: BTreeMap<u32, (String, SourceSpan, bool)> = BTreeMap::new();
     let mut entrypoint_blocks_cmd: HashMap<u32, bool> = HashMap::new();
     let mut current_stage: u32 = 0;
 
@@ -60,17 +62,22 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                 if current_stage == 0 {
                     global_args.insert(key, val);
                 } else {
-                    stage_args.insert(key, val);
+                    stage_args_by_stage
+                        .entry(current_stage)
+                        .or_default()
+                        .insert(key, val);
                 }
             } else if current_stage > 0 {
                 let key = rest.trim();
                 if let Some(global_val) = global_args.get(key) {
-                    stage_args.insert(key.to_string(), global_val.clone());
+                    stage_args_by_stage
+                        .entry(current_stage)
+                        .or_default()
+                        .insert(key.to_string(), global_val.clone());
                 }
             }
         } else if instr.eq_ignore_ascii_case("FROM") {
             current_stage = current_stage.saturating_add(1);
-            stage_args.clear();
             let mut image_token: Option<&str> = None;
             let mut stage_alias: Option<String> = None;
             let mut saw_as = false;
@@ -96,27 +103,9 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                 if let Some(&parent_stage) = stage_aliases.get(&resolved_lower)
                     && parent_stage < current_stage
                 {
-                    let inherited_facts: Vec<RuntimeFact> = stage_facts
-                        .iter()
-                        .filter(|f| f.stage_index == parent_stage)
-                        .cloned()
-                        .map(|mut f| {
-                            f.stage_index = current_stage;
-                            f
-                        })
-                        .collect();
-                    stage_facts.extend(inherited_facts);
-
-                    let inherited_hints: Vec<RuntimeFact> = openssl_hints
-                        .iter()
-                        .filter(|f| f.stage_index == parent_stage)
-                        .cloned()
-                        .map(|mut f| {
-                            f.stage_index = current_stage;
-                            f
-                        })
-                        .collect();
-                    openssl_hints.extend(inherited_hints);
+                    // Record parent lineage without duplicating `stage_facts` or `openssl_hints`,
+                    // preventing O(S^2) growth across chained derived stages.
+                    stage_parent.insert(current_stage, parent_stage);
 
                     if let Some(gd_span) = godebug_disabled_by_stage.get(&parent_stage).cloned() {
                         godebug_disabled_by_stage.insert(current_stage, gd_span);
@@ -135,8 +124,8 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                     if let Some(blocks) = entrypoint_blocks_cmd.get(&parent_stage).copied() {
                         entrypoint_blocks_cmd.insert(current_stage, blocks);
                     }
-                    if let Some(cmd) = jvm_cmd_pins.get(&parent_stage).cloned() {
-                        jvm_cmd_pins.insert(current_stage, cmd);
+                    if let Some((g, sp, _)) = jvm_cmd_pins.get(&parent_stage).cloned() {
+                        jvm_cmd_pins.insert(current_stage, (g, sp, true));
                     }
                     continue;
                 }
@@ -204,8 +193,11 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
         } else if instr.eq_ignore_ascii_case("ENV") && current_stage > 0 {
             let env_rest = trimmed[instr.len()..].trim();
             let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
+            let lookup_arg = |key: &str| {
+                lookup_stage_arg(key, current_stage, &stage_args_by_stage, &stage_parent)
+            };
             if let Some(raw_godebug) = extract_env_godebug(env_rest) {
-                let resolved_godebug = substitute_args(&raw_godebug, &stage_args);
+                let resolved_godebug = substitute_args_with(&raw_godebug, &lookup_arg);
                 let mut disabled = false;
                 for setting in resolved_godebug.split(',').map(str::trim) {
                     if setting.eq_ignore_ascii_case("tlsmlkem=0") {
@@ -228,7 +220,7 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                     k.as_str(),
                     "JAVA_TOOL_OPTIONS" | "JAVA_OPTS" | "JDK_JAVA_OPTIONS"
                 ) {
-                    let resolved = substitute_args(&raw_v, &stage_args);
+                    let resolved = substitute_args_with(&raw_v, &lookup_arg);
                     let tokens = split_docker_env_tokens(&resolved);
                     if let Some(groups) = extract_jdk_named_groups(&tokens) {
                         jvm_env_pins.insert((current_stage, k), (groups, span.clone()));
@@ -241,31 +233,53 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             && current_stage > 0
         {
             let rest = trimmed[instr.len()..].trim();
-            let (tokens, is_exec) = parse_docker_exec_or_shell_tokens(rest, &stage_args);
+            let lookup_arg = |key: &str| {
+                lookup_stage_arg(key, current_stage, &stage_args_by_stage, &stage_parent)
+            };
+            let (tokens, is_exec) = parse_docker_exec_or_shell_tokens(rest, &lookup_arg);
             let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
             let (groups, reached_app_args) = extract_jvm_cmd_named_groups(&tokens);
             if instr.eq_ignore_ascii_case("ENTRYPOINT") {
                 entrypoint_blocks_cmd.insert(current_stage, !is_exec || reached_app_args);
-                // Per Dockerfile semantics, setting `ENTRYPOINT` clears any inherited `CMD`.
-                jvm_cmd_pins.remove(&current_stage);
+                // Per Dockerfile semantics, `ENTRYPOINT` clears a `CMD` inherited from a parent
+                // stage, while preserving a `CMD` explicitly declared in the same stage.
+                if jvm_cmd_pins
+                    .get(&current_stage)
+                    .is_some_and(|(_, _, inherited)| *inherited)
+                {
+                    jvm_cmd_pins.remove(&current_stage);
+                }
                 if let Some(g) = groups {
                     jvm_entrypoint_pins.insert(current_stage, (g, span));
                 } else {
                     jvm_entrypoint_pins.remove(&current_stage);
                 }
             } else if let Some(g) = groups {
-                jvm_cmd_pins.insert(current_stage, (g, span));
+                jvm_cmd_pins.insert(current_stage, (g, span, false));
             } else {
                 jvm_cmd_pins.remove(&current_stage);
             }
         }
     }
 
+    // Compute the exact lineage of the final stage (current_stage + any `FROM <alias>` ancestors).
+    let mut final_lineage: HashSet<u32> = HashSet::new();
+    if current_stage > 0 {
+        let mut cursor_stage = current_stage;
+        while final_lineage.insert(cursor_stage) {
+            if let Some(&parent) = stage_parent.get(&cursor_stage) {
+                cursor_stage = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
     for fact in &mut stage_facts {
-        fact.is_final_stage = current_stage > 0 && fact.stage_index == current_stage;
+        fact.is_final_stage = final_lineage.contains(&fact.stage_index);
     }
     for fact in &mut openssl_hints {
-        fact.is_final_stage = current_stage > 0 && fact.stage_index == current_stage;
+        fact.is_final_stage = final_lineage.contains(&fact.stage_index);
     }
 
     for (stage_index, span) in godebug_disabled_by_stage {
@@ -300,7 +314,7 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
         .copied()
         .unwrap_or(false);
     if !cmd_blocked {
-        for (stage_index, (groups, span)) in jvm_cmd_pins {
+        for (stage_index, (groups, span, _)) in jvm_cmd_pins {
             if current_stage > 0 && stage_index == current_stage {
                 push_dockerfile_jsse_kex_pin("CMD (-Djdk.tls.namedGroups)", groups, span, store);
             }
@@ -343,12 +357,82 @@ fn logical_lines_with_continuation(text: &str) -> Vec<(u32, String)> {
     out
 }
 
+fn lookup_stage_arg<'a>(
+    key: &str,
+    stage: u32,
+    stage_args_by_stage: &'a HashMap<u32, HashMap<String, String>>,
+    stage_parent: &HashMap<u32, u32>,
+) -> Option<&'a str> {
+    let mut cur = stage;
+    let mut visited = 0usize;
+    while visited <= stage_parent.len() {
+        if let Some(val) = stage_args_by_stage.get(&cur).and_then(|m| m.get(key)) {
+            return Some(val.as_str());
+        }
+        match stage_parent.get(&cur) {
+            Some(&parent) if parent < cur => {
+                cur = parent;
+                visited += 1;
+            }
+            _ => break,
+        }
+    }
+    None
+}
+
 fn substitute_args(input: &str, args: &HashMap<String, String>) -> String {
-    let mut out = input.to_string();
-    for (k, v) in args {
-        let braced = format!("${{{k}}}");
-        let plain = format!("${k}");
-        out = out.replace(&braced, v).replace(&plain, v);
+    substitute_args_with(input, &|k| args.get(k).map(String::as_str))
+}
+
+/// Single-pass Dockerfile variable substitution supporting `$VAR`, `${VAR}`, and `\$` escapes.
+fn substitute_args_with<'a, F>(input: &str, lookup: &F) -> String
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'$' {
+            // Escaped `\$` yields a literal `$` without variable expansion.
+            out.push('$');
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'{' {
+                if let Some(rel_end) = input[i + 2..].find('}') {
+                    let key = &input[i + 2..i + 2 + rel_end];
+                    if let Some(val) = lookup(key) {
+                        out.push_str(val);
+                    } else {
+                        out.push_str(&input[i..i + 2 + rel_end + 1]);
+                    }
+                    i += 2 + rel_end + 1;
+                    continue;
+                }
+            } else if bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                let key = &input[start..end];
+                if let Some(val) = lookup(key) {
+                    out.push_str(val);
+                } else {
+                    out.push_str(&input[i..end]);
+                }
+                i = end;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
     }
     out
 }
@@ -636,10 +720,10 @@ fn extract_env_pairs(rest: &str) -> Vec<(String, String)> {
     }
 }
 
-fn parse_docker_exec_or_shell_tokens(
-    rest: &str,
-    stage_args: &HashMap<String, String>,
-) -> (Vec<String>, bool) {
+fn parse_docker_exec_or_shell_tokens<'a, F>(rest: &str, lookup_arg: &F) -> (Vec<String>, bool)
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
     let trimmed = rest.trim();
     // Exec-form JSON arrays do NOT invoke a shell and therefore do NOT expand `$ARG` variables.
     if trimmed.starts_with('[')
@@ -647,7 +731,7 @@ fn parse_docker_exec_or_shell_tokens(
     {
         return (arr, true);
     }
-    let resolved = substitute_args(trimmed, stage_args);
+    let resolved = substitute_args_with(trimmed, lookup_arg);
     let tokens = split_docker_env_tokens(&resolved)
         .into_iter()
         .map(|t| unquote_env_value(&t))
@@ -713,6 +797,7 @@ fn extract_jvm_cmd_named_groups(tokens: &[String]) -> (Option<String>, bool) {
                 | "--add-reads"
                 | "--limit-modules"
                 | "--patch-module"
+                | "--source"
                 | "-splash"
         ) {
             i += 2;
@@ -728,7 +813,11 @@ fn extract_jvm_cmd_named_groups(tokens: &[String]) -> (Option<String>, bool) {
             i += 1;
             continue;
         }
-        if is_java_launcher && !cleaned.starts_with('-') && !cleaned.is_empty() {
+        if is_java_launcher
+            && !cleaned.starts_with('-')
+            && !cleaned.starts_with('@')
+            && !cleaned.is_empty()
+        {
             // Main class reached; remaining tokens are application arguments, not JVM options.
             reached_app_args = true;
             break;
@@ -778,13 +867,21 @@ fn split_docker_env_tokens(input: &str) -> Vec<String> {
             }
             Some('"') if ch == '\\' => {
                 if let Some(next) = chars.next() {
+                    if next == '$' {
+                        // Keep `\$` intact so `substitute_args_with` treats it as a literal `$`.
+                        current.push('\\');
+                    }
                     current.push(next);
                 }
             }
             Some(_) => current.push(ch),
             None if ch == '\\' => {
-                // Respect backslash-escaped spaces/chars in `ENV KEY=val\ val2`.
+                // Respect backslash-escaped spaces/chars in `ENV KEY=val\ val2`, while keeping
+                // `\$` intact for `substitute_args_with`.
                 if let Some(next) = chars.next() {
+                    if next == '$' {
+                        current.push('\\');
+                    }
                     current.push(next);
                 }
             }
@@ -1187,5 +1284,81 @@ CMD ["-Djdk.tls.namedGroups=secp256r1"]
             &mut s_clear,
         );
         assert!(s_clear.cryptos.is_empty(), "{:?}", s_clear.cryptos);
+
+        // 5. Delta regressions: linear lineage (no quadratic hint copying), inherited stage ARG,
+        //    same-stage CMD before ENTRYPOINT, escaped `\$VAR` in ENV, `--source`, and `@argfile`.
+        let df_delta = r#"
+FROM eclipse-temurin:27-jre AS s1
+ARG DEBUG=tlsmlkem=0
+RUN apt-get install -y openssl=3.5.0-1
+
+FROM s1 AS s2
+RUN apt-get install -y openssl=3.5.1-1
+
+FROM s2 AS s3
+ENV GODEBUG=$DEBUG
+CMD ["-Djdk.tls.namedGroups=x25519", "-jar", "app.jar"]
+ENTRYPOINT ["java"]
+"#;
+        let mut s_delta = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_delta.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_delta,
+        );
+        // Exactly 2 OpenSSL hints (1 from s1 + 1 from s2), both marked final-stage, zero duplicates.
+        let ossl_hints: Vec<&RuntimeFact> = s_delta
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::OpenSslHint)
+            .collect();
+        assert_eq!(ossl_hints.len(), 2, "{ossl_hints:?}");
+        assert!(ossl_hints.iter().all(|h| h.is_final_stage));
+        // Inherited ARG DEBUG=tlsmlkem=0 propagated through s1 -> s2 -> s3.
+        assert!(
+            s_delta
+                .runtimes
+                .iter()
+                .any(|r| { r.kind == RuntimeKind::GoDebugDisableMlKem && r.is_final_stage })
+        );
+        // Same-stage CMD before ENTRYPOINT ["java"] is preserved.
+        assert_eq!(s_delta.cryptos.len(), 1, "{:?}", s_delta.cryptos);
+        assert_eq!(s_delta.cryptos[0].algorithm, "x25519");
+
+        // Escaped `\$DEBUG` stays literal (does not disable ML-KEM).
+        let df_esc = r#"
+FROM golang:1.24
+ARG DEBUG=tlsmlkem=0
+ENV GODEBUG="\$DEBUG"
+"#;
+        let mut s_esc = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_esc.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_esc,
+        );
+        assert!(
+            !s_esc
+                .runtimes
+                .iter()
+                .any(|r| r.kind == RuntimeKind::GoDebugDisableMlKem)
+        );
+
+        // `java --source 21` and `java @jvm.options` do not prematurely terminate JVM flag scanning.
+        let df_flags = r#"
+FROM eclipse-temurin:27-jre
+ENTRYPOINT ["java", "--source", "21", "@jvm.options", "-Djdk.tls.namedGroups=secp256r1", "App.java"]
+"#;
+        let mut s_flags = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_flags.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_flags,
+        );
+        assert_eq!(s_flags.cryptos.len(), 1, "{:?}", s_flags.cryptos);
+        assert_eq!(s_flags.cryptos[0].algorithm, "secp256r1");
     }
 }

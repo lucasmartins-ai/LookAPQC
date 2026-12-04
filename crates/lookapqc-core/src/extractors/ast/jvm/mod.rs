@@ -405,7 +405,9 @@ fn classify_cipher(alg: &str) -> Option<JcaClassification> {
 
 fn classify_ssl_context(alg: &str) -> Option<JcaClassification> {
     match alg.to_ascii_uppercase().as_str() {
-        "TLS" | "DEFAULT" => Some(JcaClassification {
+        // In SunJSSE, `"SSL"` is a standard alias for the generic TLSContext (supports TLS 1.2 +
+        // TLS 1.3 by default), NOT deprecated SSLv3.
+        "TLS" | "SSL" | "DEFAULT" => Some(JcaClassification {
             purpose: CryptoPurpose::KeyExchange,
             algorithm: "default".to_string(),
             is_explicit_pin: false,
@@ -435,7 +437,7 @@ fn classify_ssl_context(alg: &str) -> Option<JcaClassification> {
             is_explicit_pin: true,
             is_quantum_safe: false,
         }),
-        "SSL" | "SSLV3" => Some(JcaClassification {
+        "SSLV3" => Some(JcaClassification {
             purpose: CryptoPurpose::ProtocolConfig,
             algorithm: "SSLv3".to_string(),
             is_explicit_pin: true,
@@ -505,7 +507,7 @@ pub fn classify_protocol_pin(protocols: &[String]) -> Option<String> {
 
     for proto in &cleaned {
         match proto.to_ascii_lowercase().as_str() {
-            "sslv2" | "sslv2hello" | "sslv3" | "ssl" | "tlsv1" | "tlsv1.0" | "tlsv1.1" => {
+            "sslv2" | "sslv2hello" | "sslv3" | "tlsv1" | "tlsv1.0" | "tlsv1.1" => {
                 has_deprecated = true;
             }
             "tlsv1.2" => has_tls12 = true,
@@ -961,6 +963,15 @@ mod tests {
         let tls_default = classify_jca("SSLContext", "TLS").unwrap();
         assert_eq!(tls_default.purpose, CryptoPurpose::KeyExchange);
         assert!(!tls_default.is_explicit_pin);
+
+        // `"SSL"` in SunJSSE is an alias for generic TLSContext, not deprecated SSLv3.
+        let ssl_alias = classify_jca("SSLContext", "SSL").unwrap();
+        assert_eq!(ssl_alias.purpose, CryptoPurpose::KeyExchange);
+        assert!(!ssl_alias.is_explicit_pin);
+
+        let sslv3 = classify_jca("SSLContext", "SSLv3").unwrap();
+        assert_eq!(sslv3.purpose, CryptoPurpose::ProtocolConfig);
+        assert_eq!(sslv3.algorithm, "SSLv3");
 
         let tls12 = classify_jca("SSLContext", "TLSv1.2").unwrap();
         assert_eq!(tls12.purpose, CryptoPurpose::ProtocolConfig);
