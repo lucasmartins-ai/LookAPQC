@@ -1,8 +1,9 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::extractors::ast::detect_obsolete_draft;
 use crate::model::{
-    DiagnosticKind, FactStore, RuntimeConfidence, RuntimeFact, RuntimeKind, ScanDiagnostic,
-    SourceSpan,
+    CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, Language, RuntimeConfidence, RuntimeFact,
+    RuntimeKind, ScanDiagnostic, SourceSpan,
 };
 use crate::walker::FileKind;
 
@@ -30,6 +31,9 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
     let mut stage_facts: Vec<RuntimeFact> = Vec::new();
     let mut openssl_hints: Vec<RuntimeFact> = Vec::new();
     let mut godebug_disabled_by_stage: HashMap<u32, SourceSpan> = HashMap::new();
+    let mut jvm_env_pins: BTreeMap<(u32, String), (String, SourceSpan)> = BTreeMap::new();
+    let mut jvm_entrypoint_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
+    let mut jvm_cmd_pins: BTreeMap<u32, (String, SourceSpan)> = BTreeMap::new();
     let mut current_stage: u32 = 0;
 
     for (line_num, joined) in logical_lines_with_continuation(text) {
@@ -87,6 +91,17 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                         span: span.clone(),
                     });
                 }
+                if let Some((jdk_ver, confidence)) = detect_jdk_image_runtime(&normalized) {
+                    stage_facts.push(RuntimeFact {
+                        kind: RuntimeKind::JdkRuntime,
+                        name: normalized.clone(),
+                        version_raw: jdk_ver,
+                        confidence,
+                        is_final_stage: false,
+                        stage_index: current_stage,
+                        span: span.clone(),
+                    });
+                }
                 stage_facts.push(RuntimeFact {
                     kind: RuntimeKind::OsBaseImage,
                     name: normalized.clone(),
@@ -109,25 +124,57 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                 stage_index: current_stage,
                 span: SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32),
             });
-        } else if instr.eq_ignore_ascii_case("ENV")
-            && current_stage > 0
-            && let Some(raw_godebug) = extract_env_godebug(trimmed[instr.len()..].trim())
-        {
-            let resolved_godebug = substitute_args(&raw_godebug, &args);
+        } else if instr.eq_ignore_ascii_case("ENV") && current_stage > 0 {
+            let env_rest = trimmed[instr.len()..].trim();
             let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
-            let mut disabled = false;
-            for setting in resolved_godebug.split(',').map(str::trim) {
-                if setting.eq_ignore_ascii_case("tlsmlkem=0") {
-                    disabled = true;
-                } else if setting.eq_ignore_ascii_case("tlsmlkem=1") {
-                    disabled = false;
+            if let Some(raw_godebug) = extract_env_godebug(env_rest) {
+                let resolved_godebug = substitute_args(&raw_godebug, &args);
+                let mut disabled = false;
+                for setting in resolved_godebug.split(',').map(str::trim) {
+                    if setting.eq_ignore_ascii_case("tlsmlkem=0") {
+                        disabled = true;
+                    } else if setting.eq_ignore_ascii_case("tlsmlkem=1") {
+                        disabled = false;
+                    }
+                }
+                // In Docker, each `ENV GODEBUG=...` assignment replaces the variable cleanly.
+                if disabled {
+                    godebug_disabled_by_stage.insert(current_stage, span.clone());
+                } else {
+                    godebug_disabled_by_stage.remove(&current_stage);
                 }
             }
-            // In Docker, each `ENV GODEBUG=...` assignment replaces the variable cleanly.
-            if disabled {
-                godebug_disabled_by_stage.insert(current_stage, span);
+            for (k, raw_v) in extract_env_pairs(env_rest) {
+                let k_upper = k.to_ascii_uppercase();
+                if matches!(
+                    k_upper.as_str(),
+                    "JAVA_TOOL_OPTIONS" | "JAVA_OPTS" | "JDK_JAVA_OPTIONS"
+                ) {
+                    let resolved = substitute_args(&raw_v, &args);
+                    let tokens = split_docker_env_tokens(&resolved);
+                    if let Some(groups) = extract_jdk_named_groups(&tokens) {
+                        jvm_env_pins.insert((current_stage, k_upper), (groups, span.clone()));
+                    } else {
+                        jvm_env_pins.remove(&(current_stage, k_upper));
+                    }
+                }
+            }
+        } else if (instr.eq_ignore_ascii_case("ENTRYPOINT") || instr.eq_ignore_ascii_case("CMD"))
+            && current_stage > 0
+        {
+            let rest = trimmed[instr.len()..].trim();
+            let resolved = substitute_args(rest, &args);
+            let tokens = parse_docker_exec_or_shell_tokens(&resolved);
+            let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
+            let target_map = if instr.eq_ignore_ascii_case("ENTRYPOINT") {
+                &mut jvm_entrypoint_pins
             } else {
-                godebug_disabled_by_stage.remove(&current_stage);
+                &mut jvm_cmd_pins
+            };
+            if let Some(groups) = extract_jdk_named_groups(&tokens) {
+                target_map.insert(current_stage, (groups, span));
+            } else {
+                target_map.remove(&current_stage);
             }
         }
     }
@@ -149,6 +196,27 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             stage_index,
             span,
         });
+    }
+
+    for ((stage_index, var_name), (groups, span)) in jvm_env_pins {
+        if current_stage > 0 && stage_index == current_stage {
+            push_dockerfile_jsse_kex_pin(
+                &format!("ENV {var_name} (-Djdk.tls.namedGroups)"),
+                groups,
+                span,
+                store,
+            );
+        }
+    }
+    for (stage_index, (groups, span)) in jvm_entrypoint_pins {
+        if current_stage > 0 && stage_index == current_stage {
+            push_dockerfile_jsse_kex_pin("ENTRYPOINT (-Djdk.tls.namedGroups)", groups, span, store);
+        }
+    }
+    for (stage_index, (groups, span)) in jvm_cmd_pins {
+        if current_stage > 0 && stage_index == current_stage {
+            push_dockerfile_jsse_kex_pin("CMD (-Djdk.tls.namedGroups)", groups, span, store);
+        }
     }
 
     store.runtimes.extend(stage_facts);
@@ -224,6 +292,178 @@ fn extract_golang_image_version(normalized_image: &str) -> Option<&str> {
     } else {
         None
     }
+}
+
+fn detect_jdk_image_runtime(normalized_image: &str) -> Option<(String, RuntimeConfidence)> {
+    let (base, tag_opt) = match normalized_image.split_once(':') {
+        Some((b, t)) => (b, Some(t)),
+        None => (normalized_image, None),
+    };
+
+    if matches!(base, "eclipse-temurin" | "openjdk" | "amazoncorretto") {
+        let Some(tag) = tag_opt.filter(|t| !t.is_empty()) else {
+            return Some((
+                "latest".to_string(),
+                RuntimeConfidence::InferredFromBaseImage,
+            ));
+        };
+        if has_prerelease_jdk_tag(tag) {
+            return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
+        }
+        if let Some(ver) = extract_leading_jdk_version(tag) {
+            return Some((ver, RuntimeConfidence::Exact));
+        }
+        return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
+    }
+
+    if matches!(base, "maven" | "gradle") {
+        let tag = tag_opt.filter(|t| !t.is_empty())?;
+        if has_prerelease_jdk_tag(tag) {
+            return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
+        }
+        if let Some(ver) = extract_builder_jdk_version(base, tag) {
+            return Some((ver, RuntimeConfidence::InferredFromBaseImage));
+        }
+    }
+
+    None
+}
+
+fn has_prerelease_jdk_tag(tag: &str) -> bool {
+    let lower = tag.to_ascii_lowercase();
+    lower.split(['-', '_', '+', '.']).any(|seg| {
+        if matches!(
+            seg,
+            "ea" | "internal" | "alpha" | "beta" | "rc" | "snapshot" | "nightly" | "dev"
+        ) {
+            return true;
+        }
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        seg.strip_prefix("ea").is_some_and(digits)
+            || seg.strip_prefix("rc").is_some_and(digits)
+            || seg.strip_prefix("alpha").is_some_and(digits)
+            || seg.strip_prefix("beta").is_some_and(digits)
+    })
+}
+
+fn extract_leading_jdk_version(tag: &str) -> Option<String> {
+    let head = tag.split(['-', '_', '+']).next()?;
+    if head.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && head.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        Some(head.to_string())
+    } else {
+        None
+    }
+}
+
+fn extract_builder_jdk_version(base: &str, tag: &str) -> Option<String> {
+    let segs: Vec<&str> = tag.split('-').collect();
+    if base == "gradle" {
+        for (idx, seg) in segs.iter().enumerate() {
+            if let Some(rest) = seg.strip_prefix("jdk") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(rest.to_string());
+                }
+                if rest.is_empty()
+                    && let Some(next) = segs.get(idx + 1)
+                    && let Some(ver) = extract_leading_jdk_version(next)
+                {
+                    return Some(ver);
+                }
+            }
+        }
+        return None;
+    }
+
+    // Maven tags like `3-eclipse-temurin-27`, `3.9.9-amazoncorretto-21-al2023`, `3-openjdk-17`.
+    for (idx, seg) in segs.iter().enumerate() {
+        if matches!(
+            *seg,
+            "temurin" | "openjdk" | "amazoncorretto" | "corretto" | "semeru" | "sapmachine" | "jdk"
+        ) && let Some(next) = segs.get(idx + 1)
+            && let Some(ver) = extract_leading_jdk_version(next)
+        {
+            return Some(ver);
+        }
+        if let Some(rest) = seg.strip_prefix("jdk")
+            && !rest.is_empty()
+            && rest.bytes().all(|b| b.is_ascii_digit())
+        {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn push_dockerfile_jsse_kex_pin(
+    api_symbol: &str,
+    groups: String,
+    span: SourceSpan,
+    store: &mut FactStore,
+) {
+    let is_draft = detect_obsolete_draft(&groups).is_some();
+    store.cryptos.push(CryptoFact {
+        language: Language::Java,
+        library: "javax.net.ssl".to_string(),
+        api_symbol: api_symbol.to_string(),
+        algorithm: groups,
+        purpose: CryptoPurpose::KeyExchange,
+        is_explicit_pin: true,
+        is_obsolete_draft: is_draft,
+        enclosing_symbol: None,
+        span,
+    });
+}
+
+fn extract_env_pairs(rest: &str) -> Vec<(String, String)> {
+    let tokens = split_docker_env_tokens(rest);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    if tokens[0].contains('=') {
+        tokens
+            .into_iter()
+            .filter_map(|tok| {
+                let (k, v) = tok.split_once('=')?;
+                Some((k.trim().to_string(), unquote_env_value(v)))
+            })
+            .collect()
+    } else if tokens.len() >= 2 {
+        vec![(
+            tokens[0].trim().to_string(),
+            unquote_env_value(&tokens[1..].join(" ")),
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+fn parse_docker_exec_or_shell_tokens(rest: &str) -> Vec<String> {
+    let trimmed = rest.trim();
+    if trimmed.starts_with('[')
+        && let Ok(arr) = serde_json::from_str::<Vec<String>>(trimmed)
+    {
+        return arr;
+    }
+    split_docker_env_tokens(trimmed)
+        .into_iter()
+        .map(|t| unquote_env_value(&t))
+        .collect()
+}
+
+fn extract_jdk_named_groups(tokens: &[String]) -> Option<String> {
+    let mut last_groups: Option<String> = None;
+    for tok in tokens {
+        let cleaned = unquote_env_value(tok);
+        if let Some(raw_val) = cleaned.strip_prefix("-Djdk.tls.namedGroups=") {
+            let val = unquote_env_value(raw_val);
+            if !val.is_empty() {
+                last_groups = Some(val);
+            }
+        }
+    }
+    last_groups
 }
 
 fn extract_env_godebug(rest: &str) -> Option<String> {
@@ -446,5 +686,122 @@ ENV GODEBUG=tlsmlkem=1
                 .iter()
                 .any(|r| r.kind == RuntimeKind::GoDebugDisableMlKem)
         );
+    }
+
+    #[test]
+    fn parses_multistage_jvm_dockerfile_and_arg_substitution() {
+        let df = r#"
+ARG JDK_TAG=21-jre
+FROM maven:3-eclipse-temurin-27 AS builder
+ENV JAVA_TOOL_OPTIONS="-Djdk.tls.namedGroups=secp256r1"
+RUN mvn package
+
+FROM eclipse-temurin:${JDK_TAG} AS runtime
+ARG TLS_GROUPS=secp256r1,x25519
+ENV JAVA_TOOL_OPTIONS="-Xmx512m -Djdk.tls.namedGroups=${TLS_GROUPS}"
+ENTRYPOINT ["java", "-Djdk.tls.namedGroups=secp256r1,x25519", "-jar", "/app.jar"]
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "Dockerfile",
+            df.as_bytes(),
+            FileKind::Dockerfile,
+            &mut store,
+        );
+
+        let jdks: Vec<_> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::JdkRuntime)
+            .collect();
+        assert_eq!(jdks.len(), 2, "{jdks:?}");
+
+        let builder = jdks.iter().find(|r| r.stage_index == 1).unwrap();
+        assert_eq!(builder.version_raw, "27");
+        assert_eq!(builder.confidence, RuntimeConfidence::InferredFromBaseImage);
+        assert!(!builder.is_final_stage);
+
+        let runner = jdks.iter().find(|r| r.stage_index == 2).unwrap();
+        assert_eq!(runner.version_raw, "21");
+        assert_eq!(runner.confidence, RuntimeConfidence::Exact);
+        assert!(runner.is_final_stage);
+
+        // Only final-stage `-Djdk.tls.namedGroups=` pins emit JSSE KEX CryptoFacts (ENV + ENTRYPOINT).
+        assert_eq!(store.cryptos.len(), 2, "{:?}", store.cryptos);
+        for fact in &store.cryptos {
+            assert_eq!(fact.language, crate::model::Language::Java);
+            assert_eq!(fact.library, "javax.net.ssl");
+            assert_eq!(fact.purpose, crate::model::CryptoPurpose::KeyExchange);
+            assert!(fact.is_explicit_pin);
+            assert_eq!(fact.algorithm, "secp256r1,x25519");
+            assert_eq!(fact.kex_owner(), crate::model::KexOwner::Jsse);
+        }
+    }
+
+    #[test]
+    fn recognizes_jvm_base_images_prerelease_tags_and_env_cmd_variants() {
+        let df_gradle = r#"
+FROM gradle:8.10-jdk21-alpine AS build
+FROM amazoncorretto:27-al2023
+ENV JAVA_OPTS="-Djdk.tls.namedGroups=secp256r1"
+ENV JAVA_OPTS="-Xmx256m"
+ENV JDK_JAVA_OPTIONS -Djdk.tls.namedGroups=secp384r1
+CMD java -Djdk.tls.namedGroups=x25519 -jar app.jar
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_gradle.as_bytes(),
+            FileKind::Dockerfile,
+            &mut store,
+        );
+        let jdks: Vec<_> = store
+            .runtimes
+            .iter()
+            .filter(|r| r.kind == RuntimeKind::JdkRuntime)
+            .collect();
+        assert_eq!(jdks.len(), 2);
+        assert_eq!(jdks[0].version_raw, "21");
+        assert!(!jdks[0].is_final_stage);
+        assert_eq!(jdks[1].version_raw, "27");
+        assert_eq!(jdks[1].confidence, RuntimeConfidence::Exact);
+        assert!(jdks[1].is_final_stage);
+
+        // Overwritten JAVA_OPTS cleared; JDK_JAVA_OPTIONS + CMD remain.
+        let algs: Vec<&str> = store.cryptos.iter().map(|c| c.algorithm.as_str()).collect();
+        assert!(algs.contains(&"secp384r1"), "{algs:?}");
+        assert!(algs.contains(&"x25519"), "{algs:?}");
+        assert!(!algs.contains(&"secp256r1"), "{algs:?}");
+
+        // Pre-release and floating tags preserve their tag so runtime_pin resolves Unknown.
+        let df_ea = "FROM eclipse-temurin:27-ea-jre\n";
+        let mut s_ea = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_ea.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_ea,
+        );
+        let jdk_ea = s_ea
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::JdkRuntime)
+            .unwrap();
+        assert_eq!(jdk_ea.version_raw, "27-ea-jre");
+
+        let df_latest = "FROM openjdk:latest\n";
+        let mut s_latest = FactStore::default();
+        extract(
+            "Dockerfile",
+            df_latest.as_bytes(),
+            FileKind::Dockerfile,
+            &mut s_latest,
+        );
+        let jdk_latest = s_latest
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::JdkRuntime)
+            .unwrap();
+        assert_eq!(jdk_latest.version_raw, "latest");
     }
 }
