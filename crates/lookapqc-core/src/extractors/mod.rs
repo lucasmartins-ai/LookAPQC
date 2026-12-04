@@ -1,3 +1,6 @@
+pub mod nginx;
+pub mod openssh;
+pub mod pem;
 pub mod runtime;
 
 use std::path::Path;
@@ -9,11 +12,19 @@ use crate::walker::{FileKind, WalkedFile};
 ///
 /// Parallel callers merge per-file `FactStore` instances and sort canonically afterward.
 pub fn extract_file(repo_root: &Path, file: &WalkedFile) -> FactStore {
-    let _ = repo_root;
     let mut store = FactStore::default();
     match file.kind {
         FileKind::RuntimeManifest | FileKind::Dockerfile => {
             runtime::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+        }
+        FileKind::NginxConf => {
+            nginx::extract(repo_root, &file.rel_path, &file.bytes, &mut store);
+        }
+        FileKind::SshdConfig => {
+            openssh::extract(&file.rel_path, &file.bytes, &mut store);
+        }
+        FileKind::PemOrCert | FileKind::DerCert | FileKind::SshPublicKey => {
+            pem::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
         }
         _ => {}
     }

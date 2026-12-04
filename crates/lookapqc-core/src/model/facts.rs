@@ -194,8 +194,17 @@ impl FactStore {
     pub fn sort_canonical(&mut self) {
         self.runtimes
             .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
-        self.proxies
-            .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
+        self.proxies.sort_by(|a, b| {
+            a.span
+                .cmp(&b.span)
+                .then_with(|| a.system.cmp(&b.system))
+                .then_with(|| a.directive.cmp(&b.directive))
+                .then_with(|| b.scope_path.len().cmp(&a.scope_path.len()))
+                .then_with(|| a.cmp(b))
+        });
+        self.proxies.dedup_by(|a, b| {
+            a.system == b.system && a.directive == b.directive && a.span == b.span
+        });
         self.certs
             .sort_by(|a, b| a.span.cmp(&b.span).then_with(|| a.cmp(b)));
         self.schemas
