@@ -5,6 +5,7 @@ pub mod pem;
 pub mod runtime;
 pub mod schema;
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::model::FactStore;
@@ -14,31 +15,46 @@ use crate::walker::{FileKind, WalkedFile};
 ///
 /// Parallel callers merge per-file `FactStore` instances and sort canonically afterward.
 pub fn extract_file(repo_root: &Path, file: &WalkedFile) -> FactStore {
+    extract_file_with_overrides(repo_root, file, &BTreeMap::new())
+}
+
+/// Extracts typed facts from a single walked file, consulting `overrides` (keyed by
+/// repo-relative POSIX path) before reading file or included contents from disk.
+pub fn extract_file_with_overrides(
+    repo_root: &Path,
+    file: &WalkedFile,
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> FactStore {
     let mut store = FactStore::default();
+    let bytes = overrides
+        .get(&file.rel_path)
+        .map(Vec::as_slice)
+        .unwrap_or(&file.bytes);
+
     match file.kind {
         FileKind::RuntimeManifest | FileKind::Dockerfile => {
-            runtime::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+            runtime::extract(&file.rel_path, bytes, file.kind, &mut store);
         }
         FileKind::NginxConf => {
-            nginx::extract(repo_root, &file.rel_path, &file.bytes, &mut store);
+            nginx::extract_with_overrides(repo_root, &file.rel_path, bytes, overrides, &mut store);
         }
         FileKind::SshdConfig => {
-            openssh::extract(&file.rel_path, &file.bytes, &mut store);
+            openssh::extract(&file.rel_path, bytes, &mut store);
         }
         FileKind::PemOrCert | FileKind::DerCert | FileKind::SshPublicKey => {
-            pem::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+            pem::extract(&file.rel_path, bytes, file.kind, &mut store);
         }
         FileKind::SqlSchema | FileKind::PrismaSchema => {
-            schema::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+            schema::extract(&file.rel_path, bytes, file.kind, &mut store);
         }
         FileKind::TypeScript | FileKind::JavaScript => {
-            ast::ts_js::extract(&file.rel_path, &file.bytes, file.kind, &mut store);
+            ast::ts_js::extract(&file.rel_path, bytes, file.kind, &mut store);
         }
         FileKind::Go => {
-            ast::go::extract(&file.rel_path, &file.bytes, &mut store);
+            ast::go::extract(&file.rel_path, bytes, &mut store);
         }
         FileKind::Python => {
-            ast::python::extract(&file.rel_path, &file.bytes, &mut store);
+            ast::python::extract(&file.rel_path, bytes, &mut store);
         }
     }
     store

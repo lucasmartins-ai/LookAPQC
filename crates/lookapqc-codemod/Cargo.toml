@@ -1,0 +1,22 @@
+[package]
+name = "lookapqc-codemod"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Runtime-gated PQC remediation planner, surgical codemod engine, and AST refactor slicer"
+
+[dependencies]
+lookapqc-core = { path = "../lookapqc-core" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-typescript.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

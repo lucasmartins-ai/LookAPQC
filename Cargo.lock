@@ -497,6 +497,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "lookapqc-codemod"
+version = "0.1.0"
+dependencies = [
+ "lookapqc-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tree-sitter",
+ "tree-sitter-go",
+ "tree-sitter-javascript",
+ "tree-sitter-python",
+ "tree-sitter-typescript",
+]
+
+[[package]]
 name = "lookapqc-core"
 version = "0.1.0"
 dependencies = [

@@ -31,6 +31,16 @@ struct ScopeEnv {
 }
 
 pub fn extract(repo_root: &Path, rel_path: &str, bytes: &[u8], store: &mut FactStore) {
+    extract_with_overrides(repo_root, rel_path, bytes, &BTreeMap::new(), store);
+}
+
+pub fn extract_with_overrides(
+    repo_root: &Path,
+    rel_path: &str,
+    bytes: &[u8],
+    overrides: &BTreeMap<String, Vec<u8>>,
+    store: &mut FactStore,
+) {
     let Ok(text) = std::str::from_utf8(bytes) else {
         store.diagnostics.push(ScanDiagnostic {
             path: rel_path.to_string(),
@@ -63,6 +73,7 @@ pub fn extract(repo_root: &Path, rel_path: &str, bytes: &[u8], store: &mut FactS
         &mut env,
         &mut visited,
         0,
+        overrides,
         &mut collected,
         store,
     );
@@ -93,6 +104,7 @@ fn parse_nginx_source(
     env: &mut ScopeEnv,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
+    overrides: &BTreeMap<String, Vec<u8>>,
     collected: &mut Vec<ProxyFact>,
     store: &mut FactStore,
 ) {
@@ -101,7 +113,7 @@ fn parse_nginx_source(
 
     parse_block_tokens(
         canon_root, repo_root, rel_path, &tokens, &mut idx, scope_path, env, visited, depth,
-        collected, store, false,
+        overrides, collected, store, false,
     );
 }
 
@@ -116,6 +128,7 @@ fn parse_block_tokens(
     env: &mut ScopeEnv,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
+    overrides: &BTreeMap<String, Vec<u8>>,
     collected: &mut Vec<ProxyFact>,
     store: &mut FactStore,
     stop_on_close_brace: bool,
@@ -149,6 +162,7 @@ fn parse_block_tokens(
                     &mut child_env,
                     visited,
                     depth,
+                    overrides,
                     collected,
                     store,
                     true,
@@ -178,6 +192,7 @@ fn parse_block_tokens(
                 &mut child_env,
                 visited,
                 depth,
+                overrides,
                 collected,
                 store,
                 true,
@@ -204,7 +219,7 @@ fn parse_block_tokens(
             if !stmt.is_empty() {
                 handle_statement(
                     canon_root, repo_root, rel_path, &stmt, scope_path, env, visited, depth,
-                    collected, store,
+                    overrides, collected, store,
                 );
                 stmt.clear();
             }
@@ -227,6 +242,7 @@ fn handle_statement(
     env: &mut ScopeEnv,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
+    overrides: &BTreeMap<String, Vec<u8>>,
     collected: &mut Vec<ProxyFact>,
     store: &mut FactStore,
 ) {
@@ -248,7 +264,7 @@ fn handle_statement(
         if let Some(pattern) = args.first() {
             resolve_include(
                 canon_root, repo_root, rel_path, pattern, scope_path, env, visited, depth,
-                collected, store,
+                overrides, collected, store,
             );
         }
         return;
@@ -309,6 +325,7 @@ fn resolve_include(
     env: &mut ScopeEnv,
     visited: &mut HashSet<PathBuf>,
     depth: usize,
+    overrides: &BTreeMap<String, Vec<u8>>,
     collected: &mut Vec<ProxyFact>,
     store: &mut FactStore,
 ) {
@@ -386,7 +403,13 @@ fn resolve_include(
             continue;
         }
 
-        if let Ok(bytes) = fs::read(&abs_path)
+        let maybe_bytes = if let Some(ov) = overrides.get(&rel) {
+            Some(ov.clone())
+        } else {
+            fs::read(&abs_path).ok()
+        };
+
+        if let Some(bytes) = maybe_bytes
             && let Ok(text) = std::str::from_utf8(&bytes)
         {
             parse_nginx_source(
@@ -398,6 +421,7 @@ fn resolve_include(
                 env,
                 visited,
                 depth + 1,
+                overrides,
                 collected,
                 store,
             );
