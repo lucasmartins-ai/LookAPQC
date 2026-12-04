@@ -99,6 +99,23 @@ pub struct CompatConfig {
     /// Directory of `*.toml` files merged over the embedded database by `id` (relative paths
     /// resolve against the scanned repository root). Must be a real directory, not a symlink.
     pub db_dir: Option<String>,
+    /// Pre-validated database loaded once when the config is resolved so downstream scans
+    /// (including `verify` baseline snapshots and MCP tool invocations) never re-resolve
+    /// `db_dir` by path.
+    #[serde(skip)]
+    pub(crate) resolved_db: Option<crate::compat::CompatDb>,
+}
+
+impl CompatConfig {
+    /// Attaches an already-validated compatibility database loaded under caller confinement.
+    pub fn set_resolved_db(&mut self, db: crate::compat::CompatDb) {
+        self.resolved_db = Some(db);
+    }
+
+    /// Returns the pre-validated compatibility database, if already loaded.
+    pub fn resolved_db(&self) -> Option<&crate::compat::CompatDb> {
+        self.resolved_db.as_ref()
+    }
 }
 
 /// Complete resolved configuration for a LookAPQC scan.
@@ -126,7 +143,36 @@ pub struct CliOverrides {
 impl LookapqcConfig {
     /// Loads `lookapqc.toml` (explicit path or `<root>/lookapqc.toml` if present)
     /// and applies precedence: `built-in defaults < lookapqc.toml < CLI flags`.
+    /// Resolves and preloads `[compat] db_dir` when configured.
     pub fn load_and_merge(
+        root: &Path,
+        explicit_config: Option<&Path>,
+        overrides: &CliOverrides,
+    ) -> Result<Self, CoreError> {
+        let mut cfg = Self::load_and_merge_without_compat(root, explicit_config, overrides)?;
+
+        // Resolve and preload the override directory once so every scan made with this config
+        // (including `verify` baseline snapshots in a temp dir) uses the exact same validated DB.
+        if let Some(dir) = cfg.compat.db_dir.as_deref() {
+            let canonical = crate::compat::resolve_db_dir(root, dir)?;
+            let db = crate::compat::CompatDb::load_from_resolved_dir(&canonical)?;
+            let utf8 = canonical
+                .to_str()
+                .ok_or_else(|| CoreError::CompatDbInvalid {
+                    file: dir.to_string(),
+                    message: "db_dir must be valid UTF-8".to_string(),
+                })?;
+            cfg.compat.db_dir = Some(utf8.to_string());
+            cfg.compat.resolved_db = Some(db);
+        }
+
+        Ok(cfg)
+    }
+
+    /// Same as [`Self::load_and_merge`] except `[compat] db_dir` is left untouched on disk so
+    /// confined callers (such as `lookapqc-mcp`) can enforce their workspace boundary BEFORE any
+    /// filesystem metadata lookup on `db_dir`.
+    pub fn load_and_merge_without_compat(
         root: &Path,
         explicit_config: Option<&Path>,
         overrides: &CliOverrides,
@@ -203,19 +249,6 @@ impl LookapqcConfig {
         }
         if let Some(cbom_spec) = overrides.cbom_spec {
             cfg.policy.cbom_spec = cbom_spec;
-        }
-
-        // Pin the override directory to one canonical absolute path so every scan made with this
-        // config (including `verify` baseline snapshots in a temp dir) reads the same database.
-        if let Some(dir) = cfg.compat.db_dir.as_deref() {
-            let canonical = crate::compat::resolve_db_dir(root, dir)?;
-            let utf8 = canonical
-                .to_str()
-                .ok_or_else(|| CoreError::CompatDbInvalid {
-                    file: dir.to_string(),
-                    message: "db_dir must be valid UTF-8".to_string(),
-                })?;
-            cfg.compat.db_dir = Some(utf8.to_string());
         }
 
         Ok(cfg)
@@ -341,6 +374,11 @@ data_retention_years = 8
         let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("overrides")).unwrap();
         fs::write(
+            dir.path().join("overrides/openssl.toml"),
+            "schema = 1\n\n[[entry]]\nid = \"openssl-hybrid-kex-default\"\nowner = \"openssl\"\ncompatible_from = \"3.6\"\ndefault_behavior = \"pin\"\nsource = \"https://example.org/o\"\nlast_verified = \"2026-12-04\"\n",
+        )
+        .unwrap();
+        fs::write(
             dir.path().join("lookapqc.toml"),
             "[compat]\ndb_dir = \"overrides\"\n",
         )
@@ -349,6 +387,7 @@ data_retention_years = 8
             LookapqcConfig::load_and_merge(dir.path(), None, &CliOverrides::default()).unwrap();
         let expected = fs::canonicalize(dir.path().join("overrides")).unwrap();
         assert_eq!(cfg.compat.db_dir.as_deref(), expected.to_str());
+        assert!(cfg.compat.resolved_db().is_some());
 
         fs::write(
             dir.path().join("lookapqc.toml"),

@@ -460,11 +460,14 @@ fn load_scoped_config(
         cbom_spec,
     };
 
-    let cfg =
-        LookapqcConfig::load_and_merge(Path::new(&target_dir), config_file.as_deref(), &overrides)
-            .map_err(|e| ToolDispatchError::ToolExecutionError(e.to_string()))?;
+    let mut cfg = LookapqcConfig::load_and_merge_without_compat(
+        Path::new(&target_dir),
+        config_file.as_deref(),
+        &overrides,
+    )
+    .map_err(|e| ToolDispatchError::ToolExecutionError(e.to_string()))?;
     policy
-        .confine_compat_db_dir(&cfg)
+        .confine_and_load_compat_db(&target_dir, &mut cfg)
         .map_err(|e| ToolDispatchError::ToolExecutionError(e.to_string()))?;
 
     Ok((target_dir, cfg))

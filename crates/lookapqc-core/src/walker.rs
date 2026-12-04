@@ -1,6 +1,8 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use ignore::WalkBuilder;
@@ -78,7 +80,8 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
     }
 
     let ignore_globs = compile_ignore_globs(&config.scan.ignore)?;
-    let skip_vendor_dirs = !lookapqcignore_has_negation(root);
+    let root_owned = root.to_path_buf();
+    let negation_cache: Mutex<HashMap<PathBuf, Vec<String>>> = Mutex::new(HashMap::new());
     let mut output = WalkOutput::default();
 
     let mut builder = WalkBuilder::new(root);
@@ -99,19 +102,12 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
             if matches!(name, ".git" | ".terraform") {
                 return false;
             }
-            if skip_vendor_dirs
-                && matches!(
+            if is_default_skip_dir(name)
+                && !is_dir_negated_by_lookapqcignore(
+                    &root_owned,
+                    entry.path(),
                     name,
-                    "node_modules"
-                        | ".venv"
-                        | "__pycache__"
-                        | ".next"
-                        | ".nuxt"
-                        | "target"
-                        | ".gradle"
-                        | "build"
-                        | "bin"
-                        | "obj"
+                    &negation_cache,
                 )
             {
                 return false;
@@ -242,18 +238,123 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
     Ok(output)
 }
 
-fn lookapqcignore_has_negation(root: &Path) -> bool {
-    let path = root.join(".lookapqcignore");
+fn is_default_skip_dir(name: &str) -> bool {
+    matches!(
+        name,
+        "node_modules"
+            | ".venv"
+            | "__pycache__"
+            | ".next"
+            | ".nuxt"
+            | "target"
+            | ".gradle"
+            | "build"
+            | "bin"
+            | "obj"
+    )
+}
+
+/// Checks `.lookapqcignore` files in every ancestor directory from `dir_path.parent()` up to
+/// `root` and returns `true` only when a `!` negation pattern actually targets `dir_path`.
+fn is_dir_negated_by_lookapqcignore(
+    root: &Path,
+    dir_path: &Path,
+    dir_name: &str,
+    cache: &Mutex<HashMap<PathBuf, Vec<String>>>,
+) -> bool {
+    let mut anc = dir_path.parent();
+    while let Some(cur_anc) = anc {
+        if !cur_anc.starts_with(root) {
+            break;
+        }
+        let negations = {
+            let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+            map.entry(cur_anc.to_path_buf())
+                .or_insert_with(|| read_lookapqcignore_negations(cur_anc))
+                .clone()
+        };
+        if !negations.is_empty() {
+            let rel_dir = normalize_posix_path(cur_anc, dir_path);
+            if negations
+                .iter()
+                .any(|pat| negation_matches_dir(pat, &rel_dir, dir_name))
+            {
+                return true;
+            }
+        }
+        if cur_anc == root {
+            break;
+        }
+        anc = cur_anc.parent();
+    }
+    false
+}
+
+fn read_lookapqcignore_negations(dir: &Path) -> Vec<String> {
+    let path = dir.join(".lookapqcignore");
     let Ok(Some(bytes)) = read_bounded(&path, 65_536) else {
-        return false;
+        return Vec::new();
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
-        return false;
+        return Vec::new();
     };
-    text.lines().any(|line| {
-        let trimmed = line.trim_start();
-        trimmed.starts_with('!')
-    })
+    text.lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed.strip_prefix('!').map(|p| p.trim().to_string())
+        })
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn negation_matches_dir(pattern: &str, rel_dir: &str, dir_name: &str) -> bool {
+    let raw = pattern.trim().trim_end_matches('/');
+    if raw.is_empty() {
+        return false;
+    }
+    let anchored = raw.starts_with('/');
+    let pat = raw.trim_start_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+
+    // Unanchored single-segment pattern (e.g. `!build/`): matches directories by name.
+    if !anchored && !pat.contains('/') {
+        return pat == dir_name
+            || (pat.contains(['*', '?', '['])
+                && Glob::new(pat).is_ok_and(|g| g.compile_matcher().is_match(dir_name)));
+    }
+
+    // Path-bearing or anchored pattern (e.g. `!fixtures/node_modules/`, `!target/kept.java`,
+    // `!service/**`, `!**/build/`): match exact dir, parent wildcard covering `rel_dir`, or a
+    // deeper target path that requires descending through `rel_dir`.
+    if pat == rel_dir || pat.starts_with(&format!("{rel_dir}/")) {
+        return true;
+    }
+    let base = pat.trim_end_matches("/**").trim_end_matches("/*");
+    if base == rel_dir || (!base.is_empty() && rel_dir.starts_with(&format!("{base}/"))) {
+        return true;
+    }
+    if pat.contains(['*', '?', '[']) {
+        if Glob::new(pat).is_ok_and(|g| g.compile_matcher().is_match(rel_dir))
+            || (!base.is_empty()
+                && base != pat
+                && Glob::new(base).is_ok_and(|g| g.compile_matcher().is_match(rel_dir)))
+        {
+            return true;
+        }
+        // Check a concrete-length prefix of a deeper glob pattern (e.g. `!*/build/sub/**`
+        // while deciding on `service/build`), avoiding a degenerate `**`-only prefix.
+        let rel_depth = rel_dir.split('/').count();
+        let pat_parts: Vec<&str> = pat.split('/').collect();
+        if pat_parts.len() > rel_depth && !pat_parts[..rel_depth].iter().all(|p| *p == "**") {
+            let prefix = pat_parts[..rel_depth].join("/");
+            if Glob::new(&prefix).is_ok_and(|g| g.compile_matcher().is_match(rel_dir)) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn compile_ignore_globs(patterns: &[String]) -> Result<GlobSet, CoreError> {
@@ -338,6 +439,9 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
     {
         return Some(FileKind::SshdConfig);
     }
+    if is_spring_app_config(&lower_name) || is_appsettings_json(&lower_name) {
+        return Some(FileKind::AppConfig);
+    }
     if lower_name == "envoy.yaml"
         || lower_name == "envoy.yml"
         || ((lower_path.contains("/envoy/") || lower_path.starts_with("envoy/"))
@@ -381,9 +485,6 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
         || (lower_name.ends_with(".csproj") && lower_name.len() > ".csproj".len())
     {
         return Some(FileKind::RuntimeManifest);
-    }
-    if is_spring_app_config(&lower_name) || is_appsettings_json(&lower_name) {
-        return Some(FileKind::AppConfig);
     }
     if lower_name.ends_with(".sql") {
         return Some(FileKind::SqlSchema);
@@ -648,6 +749,13 @@ mod tests {
             ),
             ("appsettings.json", Some(FileKind::AppConfig)),
             ("appsettings.Production.json", Some(FileKind::AppConfig)),
+            // Spring config under a service named `envoy` must NOT fall into EnvoyConf.
+            (
+                "services/envoy/src/main/resources/application-prod.yml",
+                Some(FileKind::AppConfig),
+            ),
+            // Real Envoy YAML still classifies as EnvoyConf.
+            ("services/envoy/cluster.yaml", Some(FileKind::EnvoyConf)),
             // Negatives
             ("deploy/applications.yaml", None),
             ("README.md", None),
@@ -713,5 +821,52 @@ mod tests {
                 "target/generated/Foo.java",
             ]
         );
+    }
+
+    #[test]
+    fn nested_lookapqcignore_negation_is_scoped_and_unrelated_root_negation_keeps_pruning() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "build/\ntarget/\ndocs/\n").unwrap();
+        // Unrelated root negation must NOT unprune `target/` or `other/build/`.
+        fs::write(dir.path().join(".lookapqcignore"), "!docs/\n!docs/**\n").unwrap();
+        // Nested `service/.lookapqcignore` unprunes ONLY `service/build/`.
+        fs::create_dir_all(dir.path().join("service")).unwrap();
+        fs::write(
+            dir.path().join("service/.lookapqcignore"),
+            "!build/\n!build/**\n",
+        )
+        .unwrap();
+
+        for rel in [
+            "docs/Sample.java",
+            "target/Out.java",
+            "other/build/Drop.java",
+            "service/build/Keep.java",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "class X {}\n").unwrap();
+        }
+
+        let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
+        let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["docs/Sample.java", "service/build/Keep.java"]);
+
+        // Even WITHOUT a .gitignore, an unrelated root negation must NOT disable default pruning.
+        let dir2 = tempdir().unwrap();
+        fs::write(dir2.path().join(".lookapqcignore"), "!docs/Sample.java\n").unwrap();
+        for rel in [
+            "docs/Sample.java",
+            "target/Out.java",
+            "other/build/Drop.java",
+        ] {
+            let path = dir2.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "class X {}\n").unwrap();
+        }
+        let out2 = walk_repo(dir2.path(), &LookapqcConfig::default()).unwrap();
+        let paths2: Vec<&str> = out2.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths2, vec!["docs/Sample.java"]);
     }
 }

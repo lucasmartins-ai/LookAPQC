@@ -239,8 +239,11 @@ fn resolve_kex_owner_status(
         }
         KexOwner::Jsse => {
             // `bctls` in the same `ServiceScope` replaces SunJSSE and takes precedence.
-            let bctls_runtimes =
-                scope.scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency);
+            let bctls_runtimes: Vec<&RuntimeFact> = scope
+                .scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency)
+                .into_iter()
+                .filter(|r| scope.same_service(target_path, &r.span.path, &store.runtimes))
+                .collect();
             if !bctls_runtimes.is_empty() {
                 return (
                     KexOwner::BouncyCastle,
@@ -265,8 +268,11 @@ fn resolve_kex_owner_status(
             )
         }
         KexOwner::BouncyCastle => {
-            let bctls_runtimes =
-                scope.scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency);
+            let bctls_runtimes: Vec<&RuntimeFact> = scope
+                .scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency)
+                .into_iter()
+                .filter(|r| scope.same_service(target_path, &r.span.path, &store.runtimes))
+                .collect();
             (
                 KexOwner::BouncyCastle,
                 resolve_bouncycastle_status(&bctls_runtimes, b),
@@ -289,21 +295,22 @@ fn resolve_openssl_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> Runt
 
     for rt in runtimes {
         if rt.kind == RuntimeKind::OsBaseImage && rt.is_final_stage {
-            let lower = rt.name.to_ascii_lowercase();
-            let mut verdict = b.db.openssl_image_is_modern(&lower);
-            if verdict.is_none() {
-                let full = rt
-                    .version_raw
-                    .split('@')
-                    .next()
-                    .unwrap_or(&rt.version_raw)
-                    .trim()
-                    .to_ascii_lowercase();
-                if full.contains('/') && full.rsplit('/').next() == Some(lower.as_str()) {
-                    verdict = b.db.openssl_image_is_modern(&full);
-                }
-            }
-            match verdict {
+            let short_lower = rt.name.to_ascii_lowercase();
+            let full_candidate = rt
+                .version_raw
+                .split('@')
+                .next()
+                .unwrap_or(&rt.version_raw)
+                .trim()
+                .to_ascii_lowercase();
+            let full_lower = if full_candidate == short_lower
+                || full_candidate.rsplit('/').next() == Some(short_lower.as_str())
+            {
+                full_candidate.as_str()
+            } else {
+                short_lower.as_str()
+            };
+            match b.db.openssl_image_is_modern_ref(full_lower, &short_lower) {
                 Some(true) => {
                     return RuntimeStatus::Compatible {
                         span: rt.span.clone(),
@@ -324,18 +331,22 @@ fn resolve_jsse_status(
     build_targets: &[&RuntimeFact],
     b: &Boundaries<'_>,
 ) -> RuntimeStatus {
-    // Precedence: final-stage image (`Exact`, then `InferredFromBaseImage`) beats any build target.
-    for want in [
-        RuntimeConfidence::Exact,
-        RuntimeConfidence::InferredFromBaseImage,
-    ] {
-        for rt in final_images {
-            if rt.confidence == want
-                && let Some(version) = parse_jdk_version(&rt.version_raw)
-            {
-                return classify(version, b.jsse, rt);
+    // Precedence: final-stage image (`Exact`, then `InferredFromBaseImage`) beats any build target,
+    // even when the declared final-stage image carries an unconfirmed tag like `latest` or `27-ea`.
+    if !final_images.is_empty() {
+        for want in [
+            RuntimeConfidence::Exact,
+            RuntimeConfidence::InferredFromBaseImage,
+        ] {
+            for rt in final_images {
+                if rt.confidence == want
+                    && let Some(version) = parse_jdk_version(&rt.version_raw)
+                {
+                    return classify(version, b.jsse, rt);
+                }
             }
         }
+        return RuntimeStatus::Unknown;
     }
 
     // Build target decides only when no final-stage image evidence exists.
@@ -441,11 +452,20 @@ fn resolve_caddy_status(
     go_status.clone()
 }
 
-/// Parses a JDK version (`"27"`, `"21-jre"`, `"27.0.1_4"`, `"1.8"`, `"8u412"`).
+/// Parses a GA JDK version (`"27"`, `"21-jre"`, `"27.0.1_4"`, `"1.8"`, `"8u412"`).
+/// Rejects pre-release / early-access tags (`27-ea`, `27-rc1`, `27-beta`, `27-alpha`,
+/// `27-snapshot`) so unconfirmed builds never resolve Compatible.
 fn parse_jdk_version(raw: &str) -> Option<(u32, u32)> {
     let cleaned = raw
         .trim()
         .trim_start_matches(['v', '=', '>', '<', '~', '^']);
+    let lower = cleaned.to_ascii_lowercase();
+    if lower
+        .split(['-', '_', '+', '.', ' '])
+        .any(is_prerelease_jdk_segment)
+    {
+        return None;
+    }
     let token = cleaned
         .split(['-', '_', '+', ' '])
         .next()
@@ -468,6 +488,20 @@ fn parse_jdk_version(raw: &str) -> Option<(u32, u32)> {
         None => 0,
     };
     Some((maj, min))
+}
+
+fn is_prerelease_jdk_segment(seg: &str) -> bool {
+    if matches!(
+        seg,
+        "ea" | "internal" | "alpha" | "beta" | "rc" | "snapshot" | "nightly" | "dev"
+    ) {
+        return true;
+    }
+    let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    seg.strip_prefix("ea").is_some_and(all_digits)
+        || seg.strip_prefix("rc").is_some_and(all_digits)
+        || seg.strip_prefix("alpha").is_some_and(all_digits)
+        || seg.strip_prefix("beta").is_some_and(all_digits)
 }
 
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
@@ -2802,5 +2836,161 @@ last_verified = "2026-12-04"
         let out = evaluate(&py_store, TargetDsa::MlDsa65, &scope, &db);
         assert_eq!(out.findings[0].rule, "LPQC004");
         assert!(!out.findings[0].safe_to_codemod);
+    }
+
+    #[test]
+    fn exact_image_rule_never_matches_different_registry_via_short_name() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::from_files([(
+            "t.toml",
+            r#"
+schema = 1
+db_version = "t"
+
+[[entry]]
+id = "o"
+owner = "openssl"
+compatible_from = "3.5"
+default_behavior = "openssl"
+source = "https://example.org/o"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "short-exact"
+patterns = ["aspnet:11.0"]
+exact = true
+os_family = "ubuntu"
+openssl = "3.5"
+source = "https://example.org/img"
+last_verified = "2026-12-04"
+"#,
+        )])
+        .unwrap();
+
+        let mut s = FactStore::default();
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "aspnet:11.0".into(),
+            version_raw: "registry.example/team/aspnet:11.0".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 45),
+        });
+        s.cryptos.push(kex_fact(
+            Language::CSharp,
+            "System.Net.Security",
+            "Program.cs",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC006");
+        assert!(!out.findings[0].safe_to_codemod);
+    }
+
+    #[test]
+    fn unconfirmed_or_prerelease_final_jdk_image_stays_unknown_and_blocks_build_target_fallback() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::load_embedded().unwrap();
+
+        // Final-stage `latest` + build target 27 -> Unknown (must NOT fall back to build target).
+        for bad_tag in [
+            "latest",
+            "27-ea",
+            "27-ea-jre",
+            "27-internal",
+            "27-rc1",
+            "27-beta",
+            "27-snapshot",
+        ] {
+            let mut s = FactStore::default();
+            s.runtimes.push(jdk_rt(
+                "Dockerfile",
+                bad_tag,
+                RuntimeConfidence::InferredFromBaseImage,
+                true,
+            ));
+            s.runtimes.push(jdk_rt(
+                "pom.xml",
+                "27",
+                RuntimeConfidence::InferredFromBuildTarget,
+                true,
+            ));
+            s.cryptos.push(kex_fact(
+                Language::Java,
+                "javax.net.ssl",
+                "src/A.java",
+                true,
+            ));
+            let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+            assert_eq!(
+                out.findings[0].rule, "LPQC006",
+                "expected Unknown for JDK tag {bad_tag}"
+            );
+            assert!(!out.findings[0].safe_to_codemod);
+        }
+
+        // GA headless tags like `21-jre-headless` and `27-jre-headless` still parse normally.
+        assert_eq!(parse_jdk_version("21-jre-headless"), Some((21, 0)));
+        assert_eq!(parse_jdk_version("27-jre-headless"), Some((27, 0)));
+    }
+
+    #[test]
+    fn root_bctls_does_not_override_isolated_subdir_service_with_own_dockerfile() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let bc_db = CompatDb::from_files([(
+            "t.toml",
+            r#"
+schema = 1
+db_version = "t"
+
+[[entry]]
+id = "jdk"
+owner = "jsse"
+compatible_from = "27"
+default_behavior = "jdk"
+source = "https://openjdk.org/projects/jdk/27/"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "bc"
+owner = "bouncy_castle"
+compatible_from = "1.87"
+default_behavior = "bctls"
+source = "https://example.org/bc"
+last_verified = "2026-12-04"
+"#,
+        )])
+        .unwrap();
+
+        let mut s = FactStore::default();
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::PackageDependency,
+            name: "org.bouncycastle:bctls-jdk18on".into(),
+            version_raw: "1.78".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("pom.xml", 10, 10, 1, 40),
+        });
+        s.runtimes.push(jdk_rt(
+            "services/api/Dockerfile",
+            "27",
+            RuntimeConfidence::Exact,
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "services/api/src/Tls.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &bc_db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+        assert_eq!(out.findings[0].related[0].path, "services/api/Dockerfile");
     }
 }

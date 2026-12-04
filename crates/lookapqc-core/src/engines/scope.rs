@@ -105,14 +105,21 @@ impl ServiceScopeResolver {
         let best = runtimes
             .iter()
             .filter(|r| {
-                matches!(
+                (matches!(
                     r.kind,
                     crate::model::RuntimeKind::OsBaseImage
                         | crate::model::RuntimeKind::OpenSslHint
                         | crate::model::RuntimeKind::EnvoyRuntime
                         | crate::model::RuntimeKind::CaddyRuntime
                         | crate::model::RuntimeKind::OpenSshRuntime
-                ) && self.explicit_service_index(&r.span.path).is_none()
+                ) || (r.kind == crate::model::RuntimeKind::JdkRuntime
+                    && r.is_final_stage
+                    && matches!(
+                        r.confidence,
+                        crate::model::RuntimeConfidence::Exact
+                            | crate::model::RuntimeConfidence::InferredFromBaseImage
+                    )))
+                    && self.explicit_service_index(&r.span.path).is_none()
             })
             .map(|r| dir_of(&r.span.path))
             .filter(|rt_dir| is_ancestor_dir(rt_dir, target_dir))

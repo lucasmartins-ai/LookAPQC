@@ -6,8 +6,9 @@
 //! URL and a `last_verified` date.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::fs::{self, OpenOptions};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -62,21 +63,57 @@ const SUPPORTED_SCHEMA: u32 = 1;
 /// Largest override file accepted; the embedded files are a few KB each.
 const MAX_OVERRIDE_FILE_BYTES: u64 = 1_048_576;
 
-/// Resolves `[compat] db_dir` against `root` and canonicalizes it. Refuses a symlink or
-/// anything that is not a directory.
+/// Resolves `[compat] db_dir` against `root` and canonicalizes it. Refuses any symlink
+/// (final or intermediate) and anything that is not a directory.
 pub fn resolve_db_dir(root: &Path, db_dir: &str) -> Result<PathBuf, CoreError> {
     let raw = db_dir.trim();
     if raw.is_empty() || raw.contains('\0') {
         return Err(invalid(db_dir, "db_dir must be a non-empty path"));
     }
     let candidate = Path::new(raw);
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
+    let mut cur = if candidate.is_absolute() {
+        PathBuf::new()
     } else {
-        root.join(candidate)
+        let root_meta = fs::symlink_metadata(root).map_err(|source| CoreError::IoError {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() {
+            return Err(invalid(raw, "scan root must not be a symlink"));
+        }
+        fs::canonicalize(root).map_err(|source| CoreError::IoError {
+            path: root.to_path_buf(),
+            source,
+        })?
     };
-    let meta = fs::symlink_metadata(&joined).map_err(|source| CoreError::IoError {
-        path: joined.clone(),
+
+    for comp in candidate.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                let meta = fs::symlink_metadata(&cur).map_err(|source| CoreError::IoError {
+                    path: cur.clone(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    if let Some(expanded) = expand_macos_system_root_alias(&cur) {
+                        cur = expanded;
+                    } else {
+                        return Err(invalid(raw, "db_dir must not be or traverse a symlink"));
+                    }
+                }
+            }
+        }
+    }
+
+    let meta = fs::symlink_metadata(&cur).map_err(|source| CoreError::IoError {
+        path: cur.clone(),
         source,
     })?;
     if meta.file_type().is_symlink() {
@@ -85,10 +122,183 @@ pub fn resolve_db_dir(root: &Path, db_dir: &str) -> Result<PathBuf, CoreError> {
     if !meta.is_dir() {
         return Err(invalid(raw, "db_dir must be a directory"));
     }
-    fs::canonicalize(&joined).map_err(|source| CoreError::IoError {
-        path: joined,
+    fs::canonicalize(&cur).map_err(|source| CoreError::IoError { path: cur, source })
+}
+
+/// On macOS, `/var`, `/tmp` and `/etc` are OS-managed symlinks into `/private/*`. Expanding
+/// only those top-level aliases in place lets `tempdir()` absolute paths work and keeps
+/// subsequent `..` traversal aligned with the real filesystem while still rejecting every
+/// user-created symlink below them.
+fn expand_macos_system_root_alias(path: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        match path.to_str() {
+            Some("/var") => Some(PathBuf::from("/private/var")),
+            Some("/tmp") => Some(PathBuf::from("/private/tmp")),
+            Some("/etc") => Some(PathBuf::from("/private/etc")),
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// Opens an override `.toml` file without following symlinks (enforced via `O_NOFOLLOW` where
+/// supported and post-open metadata/inode identity checks) and reads at most
+/// `MAX_OVERRIDE_FILE_BYTES` bytes.
+fn read_override_file_bounded(path: &Path, label: &str) -> Result<Vec<u8>, CoreError> {
+    let io_err = |source| CoreError::IoError {
+        path: path.to_path_buf(),
         source,
-    })
+    };
+    let pre_meta = fs::symlink_metadata(path).map_err(io_err)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+        return Err(invalid(
+            label,
+            "override file must be a regular file, not a symlink",
+        ));
+    }
+    if pre_meta.len() > MAX_OVERRIDE_FILE_BYTES {
+        return Err(invalid(
+            label,
+            format!("override file exceeds {MAX_OVERRIDE_FILE_BYTES} bytes"),
+        ));
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Some(flag) = o_nofollow_flag() {
+            opts.custom_flags(flag);
+        }
+    }
+
+    let file = opts.open(path).map_err(|err| {
+        if is_eloop(&err) {
+            invalid(label, "override file must be a regular file, not a symlink")
+        } else {
+            io_err(err)
+        }
+    })?;
+
+    let fd_meta = file.metadata().map_err(io_err)?;
+    if !fd_meta.is_file() {
+        return Err(invalid(
+            label,
+            "override file must be a regular file, not a symlink",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if fd_meta.dev() != pre_meta.dev() || fd_meta.ino() != pre_meta.ino() {
+            return Err(invalid(
+                label,
+                "override file changed while opening (possible symlink race)",
+            ));
+        }
+    }
+
+    let mut buf = Vec::new();
+    let limit = MAX_OVERRIDE_FILE_BYTES.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(io_err)?;
+    if buf.len() as u64 > MAX_OVERRIDE_FILE_BYTES {
+        return Err(invalid(
+            label,
+            format!("override file exceeds {MAX_OVERRIDE_FILE_BYTES} bytes"),
+        ));
+    }
+    Ok(buf)
+}
+
+#[cfg(unix)]
+fn o_nofollow_flag() -> Option<i32> {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        Some(0x0100)
+    }
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64")
+    ))]
+    {
+        Some(0x20000)
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        Some(0x10000)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86_64",
+                target_arch = "x86",
+                target_arch = "riscv64",
+                target_arch = "aarch64",
+                target_arch = "arm"
+            )
+        )
+    )))]
+    {
+        None
+    }
+}
+
+fn is_eloop(err: &std::io::Error) -> bool {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        err.raw_os_error() == Some(62)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        err.raw_os_error() == Some(40)
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "linux"
+    )))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+/// True when the final path segment of an image pattern carries a non-empty `:tag`
+/// (rejecting registry `host:port/repo` without a tag and `@digest` refs that are stripped
+/// before matching).
+fn has_explicit_image_tag(pattern: &str) -> bool {
+    if pattern.contains('@') {
+        return false;
+    }
+    let last = pattern.rsplit('/').next().unwrap_or(pattern);
+    matches!(last.split_once(':'), Some((name, tag)) if !name.is_empty() && !tag.is_empty())
 }
 
 /// Component whose behavior a database entry describes.
@@ -345,7 +555,7 @@ fn parse_file(file: &str, text: &str) -> Result<ParsedFile, CoreError> {
                 format!("image `{}` patterns must be lowercase", i.id),
             ));
         }
-        if i.exact && i.patterns.iter().any(|p| !p.contains(':')) {
+        if i.exact && i.patterns.iter().any(|p| !has_explicit_image_tag(p)) {
             return Err(invalid(
                 file,
                 format!("image `{}` exact patterns must include a tag", i.id),
@@ -428,12 +638,26 @@ fn is_iso_date(raw: &str) -> bool {
 
 impl CompatDb {
     /// Loads the embedded database and applies the `[compat] db_dir` override, if configured.
+    /// Returns the preloaded database directly when config loading already resolved and
+    /// validated it (e.g. under MCP workspace confinement).
     pub fn load(root: &Path, config: &CompatConfig) -> Result<Self, CoreError> {
+        if let Some(ref preloaded) = config.resolved_db {
+            return Ok(preloaded.clone());
+        }
         let mut db = Self::load_embedded()?;
         if let Some(dir) = config.db_dir.as_deref() {
             let dir = resolve_db_dir(root, dir)?;
             db.apply_override_dir(&dir)?;
         }
+        Ok(db)
+    }
+
+    /// Loads the embedded database and merges an already-resolved, canonicalized override
+    /// directory. Used by config loaders and MCP confinement so the directory is validated
+    /// and read in one step without later path re-resolution.
+    pub fn load_from_resolved_dir(dir: &Path) -> Result<Self, CoreError> {
+        let mut db = Self::load_embedded()?;
+        db.apply_override_dir(dir)?;
         Ok(db)
     }
 
@@ -444,6 +668,13 @@ impl CompatDb {
             path: path.to_path_buf(),
             source,
         };
+        let dir_meta = fs::symlink_metadata(dir).map_err(|e| io_err(dir, e))?;
+        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+            return Err(invalid(
+                &dir.display().to_string(),
+                "db_dir must be a regular directory, not a symlink",
+            ));
+        }
         let mut files = Vec::new();
         for item in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
             let item = item.map_err(|e| io_err(dir, e))?;
@@ -464,20 +695,7 @@ impl CompatDb {
         let mut override_ids = BTreeSet::new();
         for path in files {
             let label = path.display().to_string();
-            let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(invalid(
-                    &label,
-                    "override file must be a regular file, not a symlink",
-                ));
-            }
-            if meta.len() > MAX_OVERRIDE_FILE_BYTES {
-                return Err(invalid(
-                    &label,
-                    format!("override file exceeds {MAX_OVERRIDE_FILE_BYTES} bytes"),
-                ));
-            }
-            let bytes = fs::read(&path).map_err(|e| io_err(&path, e))?;
+            let bytes = read_override_file_bounded(&path, &label)?;
             let text = String::from_utf8(bytes)
                 .map_err(|_| invalid(&label, "override file is not valid UTF-8"))?;
             let parsed = parse_file(&label, &text)?;
@@ -573,14 +791,28 @@ impl CompatDb {
         Ok(db)
     }
 
-    /// Each `(owner, component)` may declare at most one version boundary, so `boundary()`
-    /// and `component_entry()` are unambiguous.
+    /// Guarantees unambiguous lookups:
+    /// - Each owner may declare at most one owner-wide (`component = None`) version boundary.
+    /// - Each `(owner, component)` pair may appear at most once, even without `compatible_from`,
+    ///   so `component_entry()` never depends on `id` sort order.
     fn check_unique_boundaries(&self) -> Result<(), CoreError> {
-        let mut owners = BTreeMap::new();
+        let mut owner_boundaries = BTreeMap::new();
+        let mut components = BTreeMap::new();
         for entry in self.entries.values() {
-            if entry.compatible_from.is_some()
-                && let Some(previous) =
-                    owners.insert((entry.owner, entry.component.clone()), entry.id.clone())
+            if let Some(ref comp) = entry.component {
+                if let Some(previous) =
+                    components.insert((entry.owner, comp.clone()), entry.id.clone())
+                {
+                    return Err(invalid(
+                        "<merged>",
+                        format!(
+                            "owner {:?} component `{comp}` has two entries (`{previous}`, `{}`)",
+                            entry.owner, entry.id
+                        ),
+                    ));
+                }
+            } else if entry.compatible_from.is_some()
+                && let Some(previous) = owner_boundaries.insert(entry.owner, entry.id.clone())
             {
                 return Err(invalid(
                     "<merged>",
@@ -638,13 +870,26 @@ impl CompatDb {
     /// OpenSSL boundary: `Some(true)` modern, `Some(false)` legacy, `None` unknown.
     /// Modern mappings are checked before legacy ones, so an image matching both is modern.
     pub fn openssl_image_is_modern(&self, image_lower: &str) -> Option<bool> {
+        self.openssl_image_is_modern_ref(image_lower, image_lower)
+    }
+
+    /// Classifies a container image using `full_ref_lower` (registry + repo + tag, digest
+    /// stripped) for `exact` entries and either `full_ref_lower` or `short_name_lower` for
+    /// substring entries. Keeping `exact` pinned to `full_ref_lower` prevents an `exact` rule for
+    /// `aspnet:11.0` from matching `registry.example/team/aspnet:11.0`, while non-exact patterns
+    /// with a registry or namespace (`registry.corp/base:`) still match the full reference.
+    pub fn openssl_image_is_modern_ref(
+        &self,
+        full_ref_lower: &str,
+        short_name_lower: &str,
+    ) -> Option<bool> {
         let boundary = self.boundary_version(CompatOwner::OpenSsl)?;
         let matches = |entry: &&BaseImageEntry| {
             entry.patterns.iter().any(|p| {
                 if entry.exact {
-                    image_lower == p
+                    full_ref_lower == p
                 } else {
-                    image_lower.contains(p.as_str())
+                    full_ref_lower.contains(p.as_str()) || short_name_lower.contains(p.as_str())
                 }
             })
         };
@@ -960,6 +1205,7 @@ last_verified = "2026-12-04"
     fn cfg(dir: &str) -> CompatConfig {
         CompatConfig {
             db_dir: Some(dir.to_string()),
+            resolved_db: None,
         }
     }
 
@@ -1042,6 +1288,15 @@ last_verified = "2026-12-04"
         .unwrap();
         let msg = err_message(CompatDb::load(root2.path(), &cfg("compat-overrides")));
         assert!(msg.contains("symlink"), "{msg}");
+
+        // Intermediate symlink in db_dir must also be refused.
+        let outside = tempfile::tempdir().unwrap();
+        fs::create_dir(outside.path().join("nested")).unwrap();
+        fs::write(outside.path().join("nested/a.toml"), VALID_ENTRY).unwrap();
+        let root3 = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root3.path().join("via")).unwrap();
+        let msg = err_message(CompatDb::load(root3.path(), &cfg("via/nested")));
+        assert!(msg.contains("symlink"), "{msg}");
     }
 
     #[test]
@@ -1069,6 +1324,73 @@ last_verified = "2026-12-04"
         fs::write(file_root.path().join("f"), "").unwrap();
         let msg = err_message(CompatDb::load(file_root.path(), &cfg("f")));
         assert!(msg.contains("directory"), "{msg}");
+
+        // Duplicate (owner, component) with a new id and no compatible_from must be rejected.
+        let dup_comp = r#"
+schema = 1
+
+[[entry]]
+id = "corp-jjwt-override"
+owner = "jwt_library"
+component = "io.jsonwebtoken:jjwt-api"
+default_behavior = "custom note"
+source = "https://example.org/jjwt"
+last_verified = "2026-12-04"
+"#;
+        let root = override_dir(&[("dup.toml", dup_comp)]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("has two entries"), "{msg}");
+
+        // Registry host:port without an image tag must fail exact tag validation.
+        let port_no_tag = r#"
+schema = 1
+
+[[image]]
+id = "corp-port"
+patterns = ["registry.example:5000/team/aspnet"]
+exact = true
+os_family = "ubuntu"
+openssl = "3.5"
+source = "https://example.org/img"
+last_verified = "2026-12-04"
+"#;
+        let root = override_dir(&[("port.toml", port_no_tag)]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("include a tag"), "{msg}");
+
+        // Digest-only refs (`@sha256:...`) must also be rejected for exact patterns.
+        let digest_no_tag = port_no_tag.replace(
+            "registry.example:5000/team/aspnet",
+            "registry.example/team/aspnet@sha256:deadbeef",
+        );
+        let root = override_dir(&[("digest.toml", digest_no_tag.as_str())]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("include a tag"), "{msg}");
+
+        // Non-exact pattern with a registry prefix still matches via openssl_image_is_modern_ref.
+        let non_exact = r#"
+schema = 1
+
+[[image]]
+id = "corp-ns"
+patterns = ["registry.example/team/pqc-base:"]
+os_family = "ubuntu"
+openssl = "3.5"
+source = "https://example.org/img"
+last_verified = "2026-12-04"
+"#;
+        let root = override_dir(&[("ns.toml", non_exact)]);
+        let db = CompatDb::load(root.path(), &cfg("compat-overrides")).unwrap();
+        assert_eq!(
+            db.openssl_image_is_modern_ref("registry.example/team/pqc-base:1", "pqc-base:1"),
+            Some(true)
+        );
+
+        // Oversized override file is rejected.
+        let big = "a".repeat((MAX_OVERRIDE_FILE_BYTES as usize) + 16);
+        let root = override_dir(&[("big.toml", big.as_str())]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("exceeds"), "{msg}");
     }
 
     #[test]
