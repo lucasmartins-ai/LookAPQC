@@ -1,0 +1,81 @@
+# AGENTS.md — Operational Contract for LookAPQC
+
+This file defines the working contract for AI coding agents and human contributors working in `LookAPQC`.
+
+## 1. Project Overview & Lifecycle Status
+
+- **Product:** LookAPQC — a local-first, deterministic Rust **Pre-flight & Blast-Radius Guardrail** for Post-Quantum Cryptography (PQC) readiness (Open-Core, Apache-2.0 core).
+- **Current Status:** Phase 1 design specification approved for review at `docs/superpowers/specs/2026-12-04-lookapqc-phase1-design.md`. **No Rust workspace or `.rs` code exists yet** — wait for explicit implementation plan approval before scaffolding `Cargo.toml` or writing source code.
+- **Language Policy:** All source code, documentation, comments, identifiers, fixtures, and commit messages MUST be in **English**. Never add `Co-Authored-By` or AI/agent attribution trailers.
+
+## 2. Planned Workspace Layout
+
+```text
+LookAPQC/
+├── Cargo.toml                  # Workspace root (edition = "2024", rust-version = "1.87")
+├── Cargo.lock                  # Committed for deterministic CLI builds
+├── crates/
+│   ├── lookapqc-core/          # Pure analysis engine (no terminal I/O, no exit codes)
+│   └── lookapqc-cli/           # clap CLI binary (`lookapqc`)
+├── fixtures/                   # Synthetic test repositories & golden contract files
+└── docs/superpowers/specs/     # Approved design specifications
+```
+
+## 3. Standard Verification Commands
+
+Once the Rust workspace is scaffolded, every code change MUST pass all three checks cleanly before claiming completion:
+
+```bash
+cargo fmt --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Before committing code or configuration changes, also run the required code review workflow if applicable to the active harness.
+
+## 4. Non-Negotiable Engineering Invariants
+
+1. **Pure Core Separation:** `lookapqc-core` MUST NEVER print to stdout/stderr or call `std::process::exit`. All I/O framing and exit codes (`0` clean, `1` fail-on gate triggered, `2` usage/config/IO error) belong strictly to `lookapqc-cli`.
+2. **Secret Handling:** Files matching `.key` or PEM blocks matching `BEGIN * PRIVATE KEY` MUST NEVER have raw key bytes, base64 bodies, or PEM payload snippets copied into `FactStore`, `ScanDiagnostic`, logs, or any rendered report. Record metadata only (algorithm, key bits, `SourceSpan`).
+3. **Byte-for-Byte Determinism:**
+   - Extract in parallel (`rayon`), then sort all facts, findings, and diagnostics canonically by `(path_posix, start_line, end_line, rule_id, id)`.
+   - Normalize all emitted paths to repo-relative POSIX `/` separators.
+   - Omit wall-clock timestamps by default (enabled only with `--timestamp`) and derive CycloneDX `serialNumber` as a deterministic UUIDv5 over the canonical report digest.
+4. **Zero Panics on Untrusted Inputs:** Never use `.unwrap()` or `.expect()` on repository files, non-UTF-8 paths, malformed SQL/AST, corrupt PEM/DER, or invalid proxy configs. Isolate per-file errors into `ScanDiagnostic`.
+5. **Safe Traversal:** Keep `follow_links(false)` enabled by default, skip binary files (NUL byte check), and enforce `--max-file-bytes` (default `2_097_152` B; `524_288` B for PEM/cert).
+6. **Zero C/C++ Crypto Toolchain in Phase 1:** Do not introduce `aws-lc-rs`, CMake, or system OpenSSL dependencies in Phase 1. Keep Phase 1 pure Rust plus embedded `tree-sitter` grammars.
+7. **Honest Classification & Mosca Policy:**
+   - Never inflate ephemeral token signing (`ForgeLaterEphemeral`) as `HndlConfidentiality`.
+   - Never compute Mosca (`x + y > z`) unless `data_retention_years` is explicitly declared in `lookapqc.toml`.
+   - Set `safe_to_codemod = true` ONLY for `BlockedByPin` with positively confirmed compatible runtime (`Exact` or `InferredFromBaseImage`).
+
+## 5. Extension Checklists
+
+### Adding a New Extractor
+1. Define or reuse typed facts in `crates/lookapqc-core/src/model/` anchored to `SourceSpan`. Never emit raw `Finding`s from an extractor.
+2. Implement the extractor under `crates/lookapqc-core/src/extractors/` and wire it into `extractors/mod.rs`.
+3. Enforce size limits, NUL-byte/encoding safety, and private-key redaction invariants.
+4. Add unit tests covering positive matches, zero-false-positive negative cases, and malformed input isolation (`ScanDiagnostic`).
+5. Update `ARCHITECTURE.md` and `CHANGELOG.md` (`[Unreleased]`).
+
+### Adding a New Rule (`LPQC0xx`)
+1. Assign the next sequential stable ID (`LPQC013+`; never renumber `LPQC001`–`LPQC012`).
+2. Implement the correlation logic in the appropriate engine (`runtime_pin.rs`, `blast_radius.rs`, or `policy_risk.rs`).
+3. Map `ThreatClass`, `ReadinessStatus`, and per-profile severity (`ncsc-2028`, `dora`, `nist-8547`).
+4. Register the rule metadata in SARIF 2.1.0 (`renderers/sarif.rs`) and verify `agent-json`, `cyclonedx`, and `terminal` rendering.
+5. Add an integration test or fixture assertion and document the rule in `CHANGELOG.md`.
+
+### Adding a New Output Renderer
+1. Implement `Renderer` under `crates/lookapqc-core/src/renderers/`.
+2. Guarantee deterministic ordering and verify zero private-key leakage.
+3. Wire the format into `lookapqc-cli` (`--format` or `--out-*` flag) and add contract + parallel-determinism tests.
+
+## 6. CLI Contract Reference (Phase 1)
+
+- Subcommands: `lookapqc scan [PATH]` (default `.`), `lookapqc init`.
+- Key flags: `--format <terminal|agent-json|cyclonedx|sarif>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
+- Exit codes: `0` (pass), `1` (`--fail-on` threshold violated), `2` (CLI/config/IO error).
+
+## 7. Documentation Maintenance
+
+Keep `README.md`, `ARCHITECTURE.md`, `ROADMAP.md`, and `CHANGELOG.md` synchronized whenever public CLI flags, rule IDs, or phase milestones change.
