@@ -18,10 +18,10 @@ pub use error::CoreError;
 pub use model::{
     ArtifactConfidence, ArtifactHint, AssetRecord, CbomSpecVersion, CertFact, CertKind,
     ColumnStorage, CookieFact, CryptoFact, CryptoPurpose, DiagnosticKind, FactStore, FailOn,
-    Finding, Language, PolicyProfile, ProxyDirective, ProxyFact, ProxySystem, ReadinessStatus,
-    Report, ReportSummary, RuntimeConfidence, RuntimeFact, RuntimeKind, ScanDiagnostic, SchemaFact,
-    SchemaSource, Severity, SizeBudget, SizeBudgetKind, SizeBudgetStatus, SourceSpan, TargetDsa,
-    ThreatClass,
+    Finding, KexOwner, Language, PolicyProfile, ProxyDirective, ProxyFact, ProxySystem,
+    ReadinessStatus, Report, ReportSummary, RuntimeConfidence, RuntimeFact, RuntimeKind,
+    ScanDiagnostic, SchemaFact, SchemaSource, Severity, SizeBudget, SizeBudgetKind,
+    SizeBudgetStatus, SourceSpan, TargetDsa, ThreatClass,
 };
 pub use renderers::OutputFormat;
 

@@ -1,9 +1,9 @@
 use crate::compat::{CompatDb, CompatOwner, CompatVersion};
 use crate::engines::scope::ServiceScopeResolver;
 use crate::model::{
-    AssetRecord, CertFact, CertKind, CryptoFact, CryptoPurpose, FactStore, Finding, ProxyDirective,
-    ProxyFact, ProxySystem, ReadinessStatus, RuntimeConfidence, RuntimeFact, RuntimeKind, Severity,
-    SourceSpan, TargetDsa, ThreatClass,
+    AssetRecord, CertFact, CertKind, CryptoFact, CryptoPurpose, FactStore, Finding, KexOwner,
+    ProxyDirective, ProxyFact, ProxySystem, ReadinessStatus, RuntimeConfidence, RuntimeFact,
+    RuntimeKind, Severity, SourceSpan, TargetDsa, ThreatClass,
 };
 
 #[derive(Debug, Default)]
@@ -20,6 +20,8 @@ struct Boundaries<'a> {
     openssh: Option<CompatVersion>,
     envoy: Option<CompatVersion>,
     caddy: Option<CompatVersion>,
+    jsse: Option<CompatVersion>,
+    bouncycastle: Option<CompatVersion>,
 }
 
 impl<'a> Boundaries<'a> {
@@ -31,6 +33,8 @@ impl<'a> Boundaries<'a> {
             openssh: db.boundary_version(CompatOwner::OpenSsh),
             envoy: db.boundary_version(CompatOwner::Envoy),
             caddy: db.boundary_version(CompatOwner::Caddy),
+            jsse: db.boundary_version(CompatOwner::Jsse),
+            bouncycastle: db.boundary_version(CompatOwner::BouncyCastle),
         }
     }
 }
@@ -40,6 +44,15 @@ fn show(boundary: Option<CompatVersion>) -> String {
     boundary.map_or_else(|| "?".to_string(), |v| v.to_string())
 }
 
+/// Renders a JDK boundary (`"27"` when minor is zero), or `"?"` when absent.
+fn show_jdk(boundary: Option<CompatVersion>) -> String {
+    match boundary {
+        Some(v) if v.minor == 0 => v.major.to_string(),
+        Some(v) => v.to_string(),
+        None => "?".to_string(),
+    }
+}
+
 /// `Some(true)` when `version >= boundary`; `None` when the database declares no boundary.
 fn meets(version: (u32, u32), boundary: Option<CompatVersion>) -> Option<bool> {
     boundary.map(|b| version >= b.as_tuple())
@@ -47,9 +60,26 @@ fn meets(version: (u32, u32), boundary: Option<CompatVersion>) -> Option<bool> {
 
 #[derive(Debug, Clone)]
 enum RuntimeStatus {
-    Compatible(SourceSpan),
+    Compatible {
+        span: SourceSpan,
+        confidence: RuntimeConfidence,
+    },
     Legacy(SourceSpan),
     Unknown,
+}
+
+impl RuntimeStatus {
+    /// Only positively confirmed runtimes (`Exact` or `InferredFromBaseImage`) may authorize
+    /// an automated codemod; `InferredFromBuildTarget` never sets `safe_to_codemod`.
+    fn safe_to_codemod(&self) -> bool {
+        matches!(
+            self,
+            Self::Compatible {
+                confidence: RuntimeConfidence::Exact | RuntimeConfidence::InferredFromBaseImage,
+                ..
+            }
+        )
+    }
 }
 
 pub fn evaluate(
@@ -127,27 +157,25 @@ pub fn evaluate(
 
     for crypto in &store.cryptos {
         let target_path = crypto.span.path.as_str();
-        let openssl_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
-            matches!(r.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
-        });
-        let go_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
-            r.kind == RuntimeKind::GoToolchain
-        });
-        let godebug_disable = scope
-            .scoped_runtimes(target_path, &store.runtimes, |r| {
-                r.kind == RuntimeKind::GoDebugDisableMlKem && r.is_final_stage
-            })
-            .into_iter()
-            .next();
-        let openssl_status = resolve_openssl_status(&openssl_runtimes, &b);
-        let go_status = resolve_go_status(&go_runtimes, &b);
+        let (effective_owner, kex_status) =
+            resolve_kex_owner_status(crypto.kex_owner(), target_path, store, scope, &b);
+        let godebug_disable = if effective_owner == KexOwner::GoTls {
+            scope
+                .scoped_runtimes(target_path, &store.runtimes, |r| {
+                    r.kind == RuntimeKind::GoDebugDisableMlKem && r.is_final_stage
+                })
+                .into_iter()
+                .next()
+        } else {
+            None
+        };
 
         evaluate_crypto_fact(
             crypto,
             store,
             scope,
-            &openssl_status,
-            &go_status,
+            effective_owner,
+            &kex_status,
             godebug_disable,
             target_dsa,
             &b,
@@ -166,12 +194,85 @@ pub fn evaluate(
 fn classify(
     version: (u32, u32),
     boundary: Option<CompatVersion>,
-    span: &SourceSpan,
+    rt: &RuntimeFact,
 ) -> RuntimeStatus {
     match meets(version, boundary) {
-        Some(true) => RuntimeStatus::Compatible(span.clone()),
-        Some(false) => RuntimeStatus::Legacy(span.clone()),
+        Some(true) => RuntimeStatus::Compatible {
+            span: rt.span.clone(),
+            confidence: rt.confidence,
+        },
+        Some(false) => RuntimeStatus::Legacy(rt.span.clone()),
         None => RuntimeStatus::Unknown,
+    }
+}
+
+fn is_bctls_dependency(rt: &RuntimeFact) -> bool {
+    if rt.kind != RuntimeKind::PackageDependency {
+        return false;
+    }
+    let lower = rt.name.to_ascii_lowercase();
+    let artifact = lower.rsplit(':').next().unwrap_or(&lower);
+    artifact == "bctls" || artifact.starts_with("bctls-") || artifact == "bcjsse"
+}
+
+fn resolve_kex_owner_status(
+    owner: KexOwner,
+    target_path: &str,
+    store: &FactStore,
+    scope: &ServiceScopeResolver,
+    b: &Boundaries<'_>,
+) -> (KexOwner, RuntimeStatus) {
+    match owner {
+        KexOwner::GoTls => {
+            let go_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                r.kind == RuntimeKind::GoToolchain
+            });
+            (KexOwner::GoTls, resolve_go_status(&go_runtimes, b))
+        }
+        KexOwner::OpenSsl | KexOwner::DotNetOs => {
+            // For .NET, `<TargetFramework>` (`DotNetRuntime`) only gates API availability,
+            // never TLS KEX status; KEX follows the Linux container's OpenSSL or stays Unknown.
+            let openssl_runtimes = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                matches!(r.kind, RuntimeKind::OpenSslHint | RuntimeKind::OsBaseImage)
+            });
+            (owner, resolve_openssl_status(&openssl_runtimes, b))
+        }
+        KexOwner::Jsse => {
+            // `bctls` in the same `ServiceScope` replaces SunJSSE and takes precedence.
+            let bctls_runtimes =
+                scope.scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency);
+            if !bctls_runtimes.is_empty() {
+                return (
+                    KexOwner::BouncyCastle,
+                    resolve_bouncycastle_status(&bctls_runtimes, b),
+                );
+            }
+            let final_jdk_images = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                r.kind == RuntimeKind::JdkRuntime
+                    && r.is_final_stage
+                    && matches!(
+                        r.confidence,
+                        RuntimeConfidence::Exact | RuntimeConfidence::InferredFromBaseImage
+                    )
+            });
+            let build_jdk_targets = scope.scoped_runtimes(target_path, &store.runtimes, |r| {
+                r.kind == RuntimeKind::JdkRuntime
+                    && r.confidence == RuntimeConfidence::InferredFromBuildTarget
+            });
+            (
+                KexOwner::Jsse,
+                resolve_jsse_status(&final_jdk_images, &build_jdk_targets, b),
+            )
+        }
+        KexOwner::BouncyCastle => {
+            let bctls_runtimes =
+                scope.scoped_runtimes(target_path, &store.runtimes, is_bctls_dependency);
+            (
+                KexOwner::BouncyCastle,
+                resolve_bouncycastle_status(&bctls_runtimes, b),
+            )
+        }
+        KexOwner::RustlsAwsLc | KexOwner::RustlsRing => (owner, RuntimeStatus::Unknown),
     }
 }
 
@@ -182,21 +283,90 @@ fn resolve_openssl_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> Runt
             && rt.is_final_stage
             && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            return classify(version, b.openssl, &rt.span);
+            return classify(version, b.openssl, rt);
         }
     }
 
     for rt in runtimes {
         if rt.kind == RuntimeKind::OsBaseImage && rt.is_final_stage {
             let lower = rt.name.to_ascii_lowercase();
-            match b.db.openssl_image_is_modern(&lower) {
-                Some(true) => return RuntimeStatus::Compatible(rt.span.clone()),
+            let mut verdict = b.db.openssl_image_is_modern(&lower);
+            if verdict.is_none() {
+                let full = rt
+                    .version_raw
+                    .split('@')
+                    .next()
+                    .unwrap_or(&rt.version_raw)
+                    .trim()
+                    .to_ascii_lowercase();
+                if full.contains('/') && full.rsplit('/').next() == Some(lower.as_str()) {
+                    verdict = b.db.openssl_image_is_modern(&full);
+                }
+            }
+            match verdict {
+                Some(true) => {
+                    return RuntimeStatus::Compatible {
+                        span: rt.span.clone(),
+                        confidence: rt.confidence,
+                    };
+                }
                 Some(false) => return RuntimeStatus::Legacy(rt.span.clone()),
                 None => {}
             }
         }
     }
 
+    RuntimeStatus::Unknown
+}
+
+fn resolve_jsse_status(
+    final_images: &[&RuntimeFact],
+    build_targets: &[&RuntimeFact],
+    b: &Boundaries<'_>,
+) -> RuntimeStatus {
+    // Precedence: final-stage image (`Exact`, then `InferredFromBaseImage`) beats any build target.
+    for want in [
+        RuntimeConfidence::Exact,
+        RuntimeConfidence::InferredFromBaseImage,
+    ] {
+        for rt in final_images {
+            if rt.confidence == want
+                && let Some(version) = parse_jdk_version(&rt.version_raw)
+            {
+                return classify(version, b.jsse, rt);
+            }
+        }
+    }
+
+    // Build target decides only when no final-stage image evidence exists.
+    // A build target below the boundary is `Unknown` (never `Legacy`), because older bytecode may
+    // run on a newer JDK. A build target at or above the boundary reports `Compatible`, with
+    // `InferredFromBuildTarget` confidence so `safe_to_codemod` stays false.
+    let best_target = build_targets
+        .iter()
+        .filter_map(|rt| parse_jdk_version(&rt.version_raw).map(|v| (v, *rt)))
+        .max_by(|(va, _), (vb, _)| va.cmp(vb));
+    if let Some((version, rt)) = best_target
+        && meets(version, b.jsse) == Some(true)
+    {
+        return RuntimeStatus::Compatible {
+            span: rt.span.clone(),
+            confidence: RuntimeConfidence::InferredFromBuildTarget,
+        };
+    }
+
+    RuntimeStatus::Unknown
+}
+
+fn resolve_bouncycastle_status(
+    bctls_runtimes: &[&RuntimeFact],
+    b: &Boundaries<'_>,
+) -> RuntimeStatus {
+    for rt in bctls_runtimes {
+        if let Some(version) = parse_major_minor(&rt.version_raw) {
+            return classify(version, b.bouncycastle, rt);
+        }
+    }
     RuntimeStatus::Unknown
 }
 
@@ -207,7 +377,7 @@ fn resolve_go_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeSt
             && rt.confidence == RuntimeConfidence::Exact
             && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            return classify(version, b.go, &rt.span);
+            return classify(version, b.go, rt);
         }
     }
 
@@ -221,7 +391,7 @@ fn resolve_go_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> RuntimeSt
     builder_go.sort_by_key(|a| std::cmp::Reverse(a.stage_index));
     for rt in builder_go {
         if let Some(version) = parse_major_minor(&rt.version_raw) {
-            return classify(version, b.go, &rt.span);
+            return classify(version, b.go, rt);
         }
     }
 
@@ -237,7 +407,7 @@ fn resolve_openssh_status(
         if rt.kind == RuntimeKind::OpenSshRuntime
             && let Some(version) = parse_major_minor(&rt.version_raw)
         {
-            return classify(version, b.openssh, &rt.span);
+            return classify(version, b.openssh, rt);
         }
     }
     openssl_status.clone()
@@ -248,7 +418,7 @@ fn resolve_envoy_status(runtimes: &[&RuntimeFact], b: &Boundaries<'_>) -> Runtim
         if rt.kind == RuntimeKind::EnvoyRuntime && rt.is_final_stage {
             let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
             if let Some(version) = parse_major_minor(tag) {
-                return classify(version, b.envoy, &rt.span);
+                return classify(version, b.envoy, rt);
             }
         }
     }
@@ -264,11 +434,40 @@ fn resolve_caddy_status(
         if rt.kind == RuntimeKind::CaddyRuntime && rt.is_final_stage {
             let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
             if let Some(version) = parse_major_minor(tag) {
-                return classify(version, b.caddy, &rt.span);
+                return classify(version, b.caddy, rt);
             }
         }
     }
     go_status.clone()
+}
+
+/// Parses a JDK version (`"27"`, `"21-jre"`, `"27.0.1_4"`, `"1.8"`, `"8u412"`).
+fn parse_jdk_version(raw: &str) -> Option<(u32, u32)> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches(['v', '=', '>', '<', '~', '^']);
+    let token = cleaned
+        .split(['-', '_', '+', ' '])
+        .next()
+        .unwrap_or(cleaned);
+    let mut parts = token.split('.');
+    let maj_str: String = parts
+        .next()?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect();
+    let maj = maj_str.parse::<u32>().ok()?;
+    let min = match parts.next() {
+        Some(m) => {
+            let min_str: String = m.chars().take_while(|c| c.is_ascii_digit()).collect();
+            if min_str.is_empty() {
+                return None;
+            }
+            min_str.parse::<u32>().ok()?
+        }
+        None => 0,
+    };
+    Some((maj, min))
 }
 
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
@@ -341,8 +540,7 @@ fn evaluate_nginx_proxy(
                 );
             } else {
                 match openssl_status {
-                    RuntimeStatus::Compatible(rt_span) => {
-                        let _ = rt_span;
+                    RuntimeStatus::Compatible { .. } => {
                         out.assets.push(make_asset(
                             "nginx-tls-1.3",
                             "Nginx TLS 1.3",
@@ -726,7 +924,7 @@ fn evaluate_openssh_proxy(
                 // operator choice that needs a human edit.
                 _ if subtractive => (
                     match openssh_status {
-                        RuntimeStatus::Compatible(rt_span) => vec![rt_span.clone()],
+                        RuntimeStatus::Compatible { span: rt_span, .. } => vec![rt_span.clone()],
                         _ => vec![],
                     },
                     false,
@@ -734,9 +932,9 @@ fn evaluate_openssh_proxy(
                     "LPQC005",
                     "KexAlgorithms `-` list removes mlkem768x25519-sha256 from the OpenSSH defaults; drop that pattern from the exclusion list.".to_string(),
                 ),
-                RuntimeStatus::Compatible(rt_span) => (
+                RuntimeStatus::Compatible { span: rt_span, .. } => (
                     vec![rt_span.clone()],
-                    true,
+                    openssh_status.safe_to_codemod(),
                     ReadinessStatus::BlockedByPin,
                     "LPQC005",
                     format!("Remove classical KexAlgorithms pin or prepend mlkem768x25519-sha256 on OpenSSH {openssh}+."),
@@ -793,8 +991,8 @@ fn evaluate_crypto_fact(
     crypto: &CryptoFact,
     store: &FactStore,
     scope: &ServiceScopeResolver,
-    openssl_status: &RuntimeStatus,
-    go_status: &RuntimeStatus,
+    effective_owner: KexOwner,
+    rt_status: &RuntimeStatus,
     godebug_disable: Option<&RuntimeFact>,
     target_dsa: TargetDsa,
     b: &Boundaries<'_>,
@@ -853,18 +1051,14 @@ fn evaluate_crypto_fact(
                 || lower.contains("tlsv1_2"))
                 && (crypto.api_symbol.contains("Max") || crypto.api_symbol.contains("max"))
             {
-                let rt_status = if crypto.library == "crypto/tls" {
-                    go_status
-                } else {
-                    openssl_status
-                };
-                emit_tls_pin_or_runtime(
+                emit_tls_pin_or_runtime_with_owner(
                     crypto.span.clone(),
                     crypto.algorithm.clone(),
                     "TLS 1.3 (X25519MLKEM768)",
                     "Raise maximum TLS version to TLS 1.3 so hybrid PQC key exchange can negotiate.",
                     "Upgrade runtime toolchain and raise maximum TLS version to TLS 1.3.",
                     rt_status,
+                    Some(effective_owner),
                     b,
                     out,
                 );
@@ -890,15 +1084,9 @@ fn evaluate_crypto_fact(
                 return;
             }
 
-            let rt_status = if crypto.library == "crypto/tls" {
-                go_status
-            } else {
-                openssl_status
-            };
-
             if !crypto.is_explicit_pin {
-                if crypto.library == "crypto/tls"
-                    && matches!(rt_status, RuntimeStatus::Compatible(_))
+                if effective_owner == KexOwner::GoTls
+                    && matches!(rt_status, RuntimeStatus::Compatible { .. })
                     && let Some(gd) = godebug_disable
                 {
                     out.findings.push(Finding {
@@ -919,7 +1107,7 @@ fn evaluate_crypto_fact(
                     return;
                 }
                 match rt_status {
-                    RuntimeStatus::Compatible(_) => {
+                    RuntimeStatus::Compatible { .. } => {
                         out.assets.push(make_asset(
                             &format!("crypto-default-kex-{}", crypto.span.start_line),
                             &format!("{} default", crypto.library),
@@ -936,6 +1124,25 @@ fn evaluate_crypto_fact(
                         ));
                     }
                     RuntimeStatus::Legacy(rt_span) => {
+                        let action = match effective_owner {
+                            KexOwner::GoTls | KexOwner::OpenSsl => format!(
+                                "Upgrade Go (>= {go}) or OpenSSL (>= {openssl}) base runtime to enable default X25519MLKEM768."
+                            ),
+                            KexOwner::Jsse => format!(
+                                "Upgrade final-stage JDK runtime to JDK {}+ (JEP 527) to enable default X25519MLKEM768.",
+                                show_jdk(b.jsse)
+                            ),
+                            KexOwner::BouncyCastle => format!(
+                                "Upgrade Bouncy Castle TLS (`bctls` >= {}) to enable default X25519MLKEM768.",
+                                show(b.bouncycastle)
+                            ),
+                            KexOwner::DotNetOs => format!(
+                                "Upgrade Linux container base image to OpenSSL >= {openssl} so .NET delegates TLS 1.3 to hybrid X25519MLKEM768."
+                            ),
+                            KexOwner::RustlsAwsLc | KexOwner::RustlsRing => {
+                                "Upgrade TLS runtime to enable default X25519MLKEM768.".to_string()
+                            }
+                        };
                         out.findings.push(Finding {
                             id: String::new(),
                             rule: "LPQC004".to_string(),
@@ -949,10 +1156,30 @@ fn evaluate_crypto_fact(
                             size_budget: None,
                             safe_to_codemod: false,
                             mosca_urgent: false,
-                            action: format!("Upgrade Go (>= {go}) or OpenSSL (>= {openssl}) base runtime to enable default X25519MLKEM768."),
+                            action,
                         });
                     }
                     RuntimeStatus::Unknown => {
+                        let action = match effective_owner {
+                            KexOwner::GoTls | KexOwner::OpenSsl => {
+                                "Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX."
+                                    .to_string()
+                            }
+                            KexOwner::Jsse => format!(
+                                "Declare final-stage JDK runtime image (JDK {}+) in Dockerfile to verify default PQC KEX.",
+                                show_jdk(b.jsse)
+                            ),
+                            KexOwner::BouncyCastle => {
+                                "Confirm Bouncy Castle TLS (`bctls`) version and hybrid PQC compatibility boundary before relying on default PQC KEX."
+                                    .to_string()
+                            }
+                            KexOwner::DotNetOs => format!(
+                                "Declare a Linux container image with OpenSSL >= {openssl} in Dockerfile to verify .NET default PQC KEX (Windows Schannel is not verifiable from the repo)."
+                            ),
+                            KexOwner::RustlsAwsLc | KexOwner::RustlsRing => {
+                                "Declare TLS runtime version to verify default PQC KEX.".to_string()
+                            }
+                        };
                         out.findings.push(Finding {
                             id: String::new(),
                             rule: "LPQC006".to_string(),
@@ -966,23 +1193,40 @@ fn evaluate_crypto_fact(
                             size_budget: None,
                             safe_to_codemod: false,
                             mosca_urgent: false,
-                            action: "Declare Go/OpenSSL runtime version in go.mod or Dockerfile to verify default PQC KEX."
-                                .to_string(),
+                            action,
                         });
                     }
                 }
                 return;
             }
 
-            emit_tls_pin_or_runtime(
+            let runtime_action = match effective_owner {
+                KexOwner::GoTls | KexOwner::OpenSsl => format!(
+                    "Upgrade runtime (Go >= {go} / OpenSSL >= {openssl}) before removing classical curve pin."
+                ),
+                KexOwner::Jsse => format!(
+                    "Upgrade final-stage JDK runtime to JDK {}+ before removing classical named-groups pin.",
+                    show_jdk(b.jsse)
+                ),
+                KexOwner::BouncyCastle => format!(
+                    "Upgrade Bouncy Castle TLS (`bctls` >= {}) before removing classical curve pin.",
+                    show(b.bouncycastle)
+                ),
+                KexOwner::DotNetOs => format!(
+                    "Upgrade Linux container base image to OpenSSL >= {openssl} before removing classical TLS pin."
+                ),
+                KexOwner::RustlsAwsLc | KexOwner::RustlsRing => {
+                    "Upgrade TLS runtime before removing classical curve pin.".to_string()
+                }
+            };
+            emit_tls_pin_or_runtime_with_owner(
                 crypto.span.clone(),
                 crypto.algorithm.clone(),
                 "X25519MLKEM768",
                 "Remove classical curve pin so runtime defaults to X25519MLKEM768.",
-                &format!(
-                    "Upgrade runtime (Go >= {go} / OpenSSL >= {openssl}) before removing classical curve pin."
-                ),
+                &runtime_action,
                 rt_status,
+                Some(effective_owner),
                 b,
                 out,
             );
@@ -1252,8 +1496,33 @@ fn emit_tls_pin_or_runtime(
     b: &Boundaries<'_>,
     out: &mut RuntimePinOutput,
 ) {
+    emit_tls_pin_or_runtime_with_owner(
+        primary,
+        current_alg,
+        target_alg,
+        pin_action,
+        runtime_action,
+        rt_status,
+        None,
+        b,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_tls_pin_or_runtime_with_owner(
+    primary: SourceSpan,
+    current_alg: String,
+    target_alg: &str,
+    pin_action: &str,
+    runtime_action: &str,
+    rt_status: &RuntimeStatus,
+    owner: Option<KexOwner>,
+    b: &Boundaries<'_>,
+    out: &mut RuntimePinOutput,
+) {
     match rt_status {
-        RuntimeStatus::Compatible(rt_span) => {
+        RuntimeStatus::Compatible { span: rt_span, .. } => {
             out.findings.push(Finding {
                 id: String::new(),
                 rule: "LPQC003".to_string(),
@@ -1265,7 +1534,7 @@ fn emit_tls_pin_or_runtime(
                 current_alg,
                 target_alg: target_alg.to_string(),
                 size_budget: None,
-                safe_to_codemod: true,
+                safe_to_codemod: rt_status.safe_to_codemod(),
                 mosca_urgent: false,
                 action: pin_action.to_string(),
             });
@@ -1288,6 +1557,28 @@ fn emit_tls_pin_or_runtime(
             });
         }
         RuntimeStatus::Unknown => {
+            let action = match owner {
+                None | Some(KexOwner::GoTls | KexOwner::OpenSsl) => format!(
+                    "Runtime version could not be confirmed; verify OpenSSL >= {} or Go >= {} before modifying pin.",
+                    show(b.openssl),
+                    show(b.go)
+                ),
+                Some(KexOwner::Jsse) => format!(
+                    "Runtime JDK version could not be confirmed; verify final-stage JDK >= {} before modifying pin.",
+                    show_jdk(b.jsse)
+                ),
+                Some(KexOwner::BouncyCastle) => {
+                    "Bouncy Castle TLS (`bctls`) hybrid PQC compatibility could not be confirmed; verify bctls runtime before modifying pin."
+                        .to_string()
+                }
+                Some(KexOwner::DotNetOs) => format!(
+                    "Container OpenSSL runtime could not be confirmed; verify Linux container OpenSSL >= {} before modifying .NET TLS pin.",
+                    show(b.openssl)
+                ),
+                Some(KexOwner::RustlsAwsLc | KexOwner::RustlsRing) => {
+                    "Runtime version could not be confirmed before modifying pin.".to_string()
+                }
+            };
             out.findings.push(Finding {
                 id: String::new(),
                 rule: "LPQC006".to_string(),
@@ -1301,11 +1592,7 @@ fn emit_tls_pin_or_runtime(
                 size_budget: None,
                 safe_to_codemod: false,
                 mosca_urgent: false,
-                action: format!(
-                    "Runtime version could not be confirmed; verify OpenSSL >= {} or Go >= {} before modifying pin.",
-                    show(b.openssl),
-                    show(b.go)
-                ),
+                action,
             });
         }
     }
@@ -2055,5 +2342,465 @@ mod tests {
         let no_boundary = evaluate(&store, TargetDsa::MlDsa65, &scope, &openssl_db("", "3.5"));
         assert_eq!(no_boundary.findings[0].rule, "LPQC006");
         assert!(!no_boundary.findings[0].safe_to_codemod);
+    }
+
+    fn kex_fact(
+        language: crate::model::Language,
+        library: &str,
+        path: &str,
+        is_explicit_pin: bool,
+    ) -> CryptoFact {
+        CryptoFact {
+            language,
+            library: library.to_string(),
+            api_symbol: if is_explicit_pin {
+                "setNamedGroups".into()
+            } else {
+                "SSLContext.getDefault".into()
+            },
+            algorithm: if is_explicit_pin {
+                "secp256r1".into()
+            } else {
+                "TLS".into()
+            },
+            purpose: CryptoPurpose::KeyExchange,
+            is_explicit_pin,
+            is_obsolete_draft: false,
+            enclosing_symbol: None,
+            span: SourceSpan::new(path, 10, 10, 1, 30),
+        }
+    }
+
+    fn jdk_rt(
+        path: &str,
+        version: &str,
+        confidence: RuntimeConfidence,
+        is_final_stage: bool,
+    ) -> RuntimeFact {
+        RuntimeFact {
+            kind: RuntimeKind::JdkRuntime,
+            name: format!("jdk:{version}"),
+            version_raw: version.to_string(),
+            confidence,
+            is_final_stage,
+            stage_index: if is_final_stage { 1 } else { 0 },
+            span: SourceSpan::new(path, 1, 1, 1, 25),
+        }
+    }
+
+    #[test]
+    fn jsse_table_precedence_and_build_target_rules() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::load_embedded().unwrap();
+
+        // Final-stage JDK 27 image -> Compatible + safe_to_codemod = true.
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "27", RuntimeConfidence::Exact, true));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+
+        // Final-stage JDK 21 image -> Legacy (LPQC004), even if build target is 27.
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "21", RuntimeConfidence::Exact, true));
+        s.runtimes.push(jdk_rt(
+            "pom.xml",
+            "27",
+            RuntimeConfidence::InferredFromBuildTarget,
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC004");
+        assert!(!out.findings[0].safe_to_codemod);
+        assert_eq!(out.findings[0].related[0].path, "Dockerfile");
+
+        // Final-stage JDK 27 image beats build target 21 -> Compatible + safe_to_codemod = true.
+        let mut s = FactStore::default();
+        s.runtimes.push(jdk_rt(
+            "Dockerfile",
+            "27-jre",
+            RuntimeConfidence::InferredFromBaseImage,
+            true,
+        ));
+        s.runtimes.push(jdk_rt(
+            "build.gradle.kts",
+            "21",
+            RuntimeConfidence::InferredFromBuildTarget,
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::Kotlin,
+            "javax.net.ssl",
+            "src/A.kt",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+        assert_eq!(out.findings[0].related[0].path, "Dockerfile");
+
+        // Non-final builder stage JDK 27 is ignored when final stage is JDK 21.
+        let mut s = FactStore::default();
+        s.runtimes.push(jdk_rt(
+            "Dockerfile",
+            "27",
+            RuntimeConfidence::InferredFromBaseImage,
+            false,
+        ));
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "21", RuntimeConfidence::Exact, true));
+        s.cryptos.push(kex_fact(
+            Language::Scala,
+            "javax.net.ssl",
+            "src/A.scala",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC004");
+
+        // Build target >= 27 alone -> Compatible (LPQC003 / ReadyByDefault) but safe_to_codemod = false.
+        let mut s = FactStore::default();
+        s.runtimes.push(jdk_rt(
+            "pom.xml",
+            "27",
+            RuntimeConfidence::InferredFromBuildTarget,
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/B.java",
+            false,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(!out.findings[0].safe_to_codemod);
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].readiness, ReadinessStatus::ReadyByDefault);
+
+        // Build target < 27 alone -> Unknown (LPQC006), NEVER Legacy (LPQC004).
+        for is_pin in [true, false] {
+            let mut s = FactStore::default();
+            s.runtimes.push(jdk_rt(
+                "pom.xml",
+                "21",
+                RuntimeConfidence::InferredFromBuildTarget,
+                true,
+            ));
+            s.cryptos.push(kex_fact(
+                Language::Java,
+                "javax.net.ssl",
+                "src/A.java",
+                is_pin,
+            ));
+            let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+            assert_eq!(out.findings[0].rule, "LPQC006");
+            assert_eq!(out.findings[0].readiness, ReadinessStatus::UnknownRuntime);
+            assert!(!out.findings[0].safe_to_codemod);
+        }
+    }
+
+    #[test]
+    fn bouncycastle_bctls_takes_precedence_over_jsse_in_same_scope() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let bc_db = CompatDb::from_files([(
+            "t.toml",
+            r#"
+schema = 1
+db_version = "t"
+
+[[entry]]
+id = "jdk"
+owner = "jsse"
+compatible_from = "27"
+default_behavior = "jdk"
+source = "https://openjdk.org/projects/jdk/27/"
+last_verified = "2026-12-04"
+
+[[entry]]
+id = "bc"
+owner = "bouncy_castle"
+compatible_from = "1.87"
+default_behavior = "bctls"
+source = "https://example.org/bc"
+last_verified = "2026-12-04"
+"#,
+        )])
+        .unwrap();
+
+        let bctls = |path: &str, name: &str, ver: &str| RuntimeFact {
+            kind: RuntimeKind::PackageDependency,
+            name: name.to_string(),
+            version_raw: ver.to_string(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new(path, 5, 5, 1, 40),
+        };
+
+        // Compatible bctls beats legacy JDK 21 image.
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "21", RuntimeConfidence::Exact, true));
+        s.runtimes
+            .push(bctls("pom.xml", "org.bouncycastle:bctls-jdk18on", "1.87"));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &bc_db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+        assert_eq!(out.findings[0].related[0].path, "pom.xml");
+
+        // Legacy bctls beats compatible JDK 27 image.
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "27", RuntimeConfidence::Exact, true));
+        s.runtimes.push(bctls("pom.xml", "bctls-jdk18on", "1.78"));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &bc_db);
+        assert_eq!(out.findings[0].rule, "LPQC004");
+        assert!(!out.findings[0].safe_to_codemod);
+        assert_eq!(out.findings[0].related[0].path, "pom.xml");
+
+        // bcprov (non-TLS) does NOT take over JSSE ownership.
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "27", RuntimeConfidence::Exact, true));
+        s.runtimes
+            .push(bctls("pom.xml", "org.bouncycastle:bcprov-jdk18on", "1.78"));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &bc_db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert_eq!(out.findings[0].related[0].path, "Dockerfile");
+
+        // Embedded DB has no confirmed BCJSSE boundary -> bctls still beats JSSE and resolves Unknown.
+        let embedded = CompatDb::load_embedded().unwrap();
+        let mut s = FactStore::default();
+        s.runtimes
+            .push(jdk_rt("Dockerfile", "27", RuntimeConfidence::Exact, true));
+        s.runtimes.push(bctls("pom.xml", "bctls-jdk18on", "1.87"));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &embedded);
+        assert_eq!(out.findings[0].rule, "LPQC006");
+        assert!(!out.findings[0].safe_to_codemod);
+
+        // Monorepo isolation: sibling service's bctls does not bleed into another service.
+        let mut s = FactStore::default();
+        s.runtimes.push(jdk_rt(
+            "services/api/Dockerfile",
+            "27",
+            RuntimeConfidence::Exact,
+            true,
+        ));
+        s.runtimes
+            .push(bctls("services/legacy/pom.xml", "bctls-jdk18on", "1.78"));
+        s.cryptos.push(kex_fact(
+            Language::Java,
+            "javax.net.ssl",
+            "services/api/src/A.java",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &bc_db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert_eq!(out.findings[0].related[0].path, "services/api/Dockerfile");
+    }
+
+    #[test]
+    fn dotnet_os_resolution_requires_container_and_ignores_target_framework() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::load_embedded().unwrap();
+
+        let tfm = RuntimeFact {
+            kind: RuntimeKind::DotNetRuntime,
+            name: "dotnet".into(),
+            version_raw: "10.0".into(),
+            confidence: RuntimeConfidence::InferredFromBuildTarget,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("App.csproj", 4, 4, 1, 35),
+        };
+
+        // No container evidence (even with net10.0 TargetFramework) -> LPQC006.
+        for is_pin in [true, false] {
+            let mut s = FactStore::default();
+            s.runtimes.push(tfm.clone());
+            s.cryptos.push(kex_fact(
+                Language::CSharp,
+                "System.Net.Security",
+                "Program.cs",
+                is_pin,
+            ));
+            let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+            assert_eq!(out.findings[0].rule, "LPQC006");
+            assert_eq!(out.findings[0].readiness, ReadinessStatus::UnknownRuntime);
+            assert!(!out.findings[0].safe_to_codemod);
+        }
+
+        // Linux container mcr.microsoft.com/dotnet/aspnet:10.0 (Ubuntu 24.04 / OpenSSL 3.0) -> LPQC004.
+        let mut s = FactStore::default();
+        s.runtimes.push(tfm.clone());
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "aspnet:10.0".into(),
+            version_raw: "mcr.microsoft.com/dotnet/aspnet:10.0".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 42),
+        });
+        s.cryptos.push(kex_fact(
+            Language::CSharp,
+            "System.Net.Security",
+            "Program.cs",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC004");
+        assert!(!out.findings[0].safe_to_codemod);
+
+        // Linux container mcr.microsoft.com/dotnet/aspnet:11.0 (Ubuntu 26.04 / OpenSSL 3.5) -> LPQC003 + ReadyByDefault.
+        let mut s = FactStore::default();
+        s.runtimes.push(tfm.clone());
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "aspnet:11.0".into(),
+            version_raw: "mcr.microsoft.com/dotnet/aspnet:11.0".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 42),
+        });
+        s.cryptos.push(kex_fact(
+            Language::CSharp,
+            "System.Net.Security",
+            "Program.cs",
+            true,
+        ));
+        s.cryptos.push(kex_fact(
+            Language::CSharp,
+            "System.Net.Http",
+            "Client.cs",
+            false,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].readiness, ReadinessStatus::ReadyByDefault);
+
+        // Explicit OpenSslHint >= 3.5 upgrades an aspnet:10.0 container to Compatible.
+        let mut s = FactStore::default();
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "aspnet:10.0".into(),
+            version_raw: "mcr.microsoft.com/dotnet/aspnet:10.0".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 42),
+        });
+        s.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OpenSslHint,
+            name: "openssl".into(),
+            version_raw: "3.5.0".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 2, 2, 1, 30),
+        });
+        s.cryptos.push(kex_fact(
+            Language::CSharp,
+            "System.Net.Security",
+            "Program.cs",
+            true,
+        ));
+        let out = evaluate(&s, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+    }
+
+    #[test]
+    fn go_tls_and_openssl_owners_keep_existing_resolution() {
+        use crate::model::Language;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = CompatDb::load_embedded().unwrap();
+
+        let mut go_store = FactStore::default();
+        go_store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::GoToolchain,
+            name: "go".into(),
+            version_raw: "1.24".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("go.mod", 3, 3, 1, 10),
+        });
+        go_store
+            .cryptos
+            .push(kex_fact(Language::Go, "crypto/tls", "server.go", true));
+        let out = evaluate(&go_store, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC003");
+        assert!(out.findings[0].safe_to_codemod);
+
+        let mut py_store = FactStore::default();
+        py_store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: "debian:bookworm".into(),
+            version_raw: "debian:bookworm".into(),
+            confidence: RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 20),
+        });
+        py_store
+            .cryptos
+            .push(kex_fact(Language::Python, "ssl", "tls.py", true));
+        let out = evaluate(&py_store, TargetDsa::MlDsa65, &scope, &db);
+        assert_eq!(out.findings[0].rule, "LPQC004");
+        assert!(!out.findings[0].safe_to_codemod);
     }
 }

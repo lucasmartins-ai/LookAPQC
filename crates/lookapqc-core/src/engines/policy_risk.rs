@@ -208,6 +208,72 @@ mod tests {
             .unwrap();
         assert_eq!(uf.readiness, ReadinessStatus::UnknownRuntime);
         assert!(!uf.safe_to_codemod);
+
+        // 4. InferredFromBuildTarget (>= boundary) -> BlockedByPin, NEVER safe_to_codemod
+        let mut build_target_store = FactStore::default();
+        build_target_store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::JdkRuntime,
+            name: "jdk".into(),
+            version_raw: "27".into(),
+            confidence: RuntimeConfidence::InferredFromBuildTarget,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new("pom.xml", 12, 12, 5, 50),
+        });
+        build_target_store.cryptos.push(CryptoFact {
+            language: Language::Java,
+            library: "javax.net.ssl".into(),
+            api_symbol: "SSLParameters.setNamedGroups".into(),
+            algorithm: "secp256r1,x25519".into(),
+            purpose: CryptoPurpose::KeyExchange,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            enclosing_symbol: None,
+            span: SourceSpan::new("src/Tls.java", 10, 10, 9, 45),
+        });
+        let bt_report = correlate(
+            &build_target_store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
+        let bf = bt_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC003")
+            .expect("build target >= 27 resolves Compatible for reporting");
+        assert_eq!(bf.readiness, ReadinessStatus::BlockedByPin);
+        assert!(
+            !bf.safe_to_codemod,
+            "InferredFromBuildTarget must never set safe_to_codemod"
+        );
+
+        // 5. Final-stage JDK image (Exact) >= 27 -> BlockedByPin, safe_to_codemod = true
+        let mut exact_jdk_store = build_target_store;
+        exact_jdk_store.runtimes.push(RuntimeFact {
+            kind: RuntimeKind::JdkRuntime,
+            name: "eclipse-temurin:27-jre".into(),
+            version_raw: "27".into(),
+            confidence: RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new("Dockerfile", 1, 1, 1, 30),
+        });
+        let exact_report = correlate(
+            &exact_jdk_store,
+            &LookapqcConfig::default(),
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+            None,
+        )
+        .unwrap();
+        let ef = exact_report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC003")
+            .expect("final-stage JDK 27 resolves Compatible");
+        assert_eq!(ef.readiness, ReadinessStatus::BlockedByPin);
+        assert!(ef.safe_to_codemod);
     }
 
     #[test]

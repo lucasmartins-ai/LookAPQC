@@ -190,6 +190,21 @@ pub enum CryptoPurpose {
     ProtocolConfig,
 }
 
+/// TLS / key-exchange stack responsible for default hybrid PQC negotiation of a `CryptoFact`.
+/// Derived from `(language, library)` rather than stored, so serialized fact schemas stay stable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KexOwner {
+    GoTls,
+    OpenSsl,
+    Jsse,
+    BouncyCastle,
+    DotNetOs,
+    /// Declared for wave 2 (Rust); unreachable in wave 1.
+    RustlsAwsLc,
+    /// Declared for wave 2 (Rust); unreachable in wave 1.
+    RustlsRing,
+}
+
 /// Cryptographic API or configuration usage extracted from source ASTs.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CryptoFact {
@@ -205,6 +220,36 @@ pub struct CryptoFact {
     /// when the extractor can name it; reserved for semantic fingerprints.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enclosing_symbol: Option<String>,
+}
+
+impl CryptoFact {
+    /// Returns the KEX stack that governs default hybrid key exchange for this fact.
+    pub fn kex_owner(&self) -> KexOwner {
+        let lib = self.library.to_ascii_lowercase();
+        if lib == "crypto/tls" {
+            return KexOwner::GoTls;
+        }
+        if lib == "bctls"
+            || lib == "bcjsse"
+            || lib.starts_with("org.bouncycastle.tls")
+            || lib.starts_with("org.bouncycastle.jsse")
+        {
+            return KexOwner::BouncyCastle;
+        }
+        match self.language {
+            Language::Java | Language::Kotlin | Language::Scala => {
+                if lib.contains("bctls") || lib.contains("bcjsse") || lib.contains("bouncycastle") {
+                    KexOwner::BouncyCastle
+                } else {
+                    KexOwner::Jsse
+                }
+            }
+            Language::CSharp => KexOwner::DotNetOs,
+            Language::Go | Language::Python | Language::TypeScript | Language::JavaScript => {
+                KexOwner::OpenSsl
+            }
+        }
+    }
 }
 
 /// HTTP response cookie setter detected in application code for RFC 6265 4 KB budget checks.
@@ -407,5 +452,64 @@ mod tests {
         assert_eq!(parsed.enclosing_symbol, None);
         let with = serde_json::to_value(sample_crypto(Language::Java, Some("a.B#c"))).unwrap();
         assert_eq!(with["enclosing_symbol"], "a.B#c");
+    }
+
+    #[test]
+    fn kex_owner_derives_from_language_and_library() {
+        let make = |language: Language, library: &str| CryptoFact {
+            language,
+            library: library.to_string(),
+            api_symbol: "tls".into(),
+            algorithm: "secp256r1".into(),
+            purpose: CryptoPurpose::KeyExchange,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("src/f", 1, 1, 1, 10),
+            enclosing_symbol: None,
+        };
+
+        assert_eq!(
+            make(Language::Go, "crypto/tls").kex_owner(),
+            KexOwner::GoTls
+        );
+        assert_eq!(make(Language::Go, "openssl").kex_owner(), KexOwner::OpenSsl);
+        assert_eq!(make(Language::Python, "ssl").kex_owner(), KexOwner::OpenSsl);
+        assert_eq!(
+            make(Language::TypeScript, "node:tls").kex_owner(),
+            KexOwner::OpenSsl
+        );
+        assert_eq!(
+            make(Language::JavaScript, "node:tls").kex_owner(),
+            KexOwner::OpenSsl
+        );
+        assert_eq!(
+            make(Language::Java, "javax.net.ssl").kex_owner(),
+            KexOwner::Jsse
+        );
+        assert_eq!(
+            make(Language::Kotlin, "javax.net.ssl").kex_owner(),
+            KexOwner::Jsse
+        );
+        assert_eq!(
+            make(Language::Scala, "java.net.http").kex_owner(),
+            KexOwner::Jsse
+        );
+        assert_eq!(
+            make(Language::Java, "org.bouncycastle.jsse").kex_owner(),
+            KexOwner::BouncyCastle
+        );
+        assert_eq!(
+            make(Language::Kotlin, "bctls").kex_owner(),
+            KexOwner::BouncyCastle
+        );
+        assert_eq!(
+            make(Language::CSharp, "System.Net.Security").kex_owner(),
+            KexOwner::DotNetOs
+        );
+        // .NET BouncyCastle package does not take over OS TLS (SslStream/Kestrel stay DotNetOs).
+        assert_eq!(
+            make(Language::CSharp, "BouncyCastle.Cryptography").kex_owner(),
+            KexOwner::DotNetOs
+        );
     }
 }
