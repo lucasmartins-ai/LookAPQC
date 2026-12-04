@@ -201,15 +201,23 @@ pub fn write_patched_atomic(
     let temp_name = format!(".{file_name}.lookapqc.tmp.{}.{seq}", std::process::id());
     let temp_path = parent.join(temp_name);
 
+    let mut open_opts = OpenOptions::new();
+    open_opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+
+    // Open temp file BEFORE attaching cleanup so `create_new` collision cannot unlink an existing file.
+    let mut temp_file = open_opts
+        .open(&temp_path)
+        .map_err(|source| RemediateError::Io {
+            path: temp_path.clone(),
+            source,
+        })?;
+
     let write_res: Result<(), RemediateError> = (|| {
-        let mut temp_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-            .map_err(|source| RemediateError::Io {
-                path: temp_path.clone(),
-                source,
-            })?;
         temp_file
             .write_all(patched.as_bytes())
             .map_err(|source| RemediateError::Io {
@@ -228,8 +236,36 @@ pub fn write_patched_atomic(
         })?;
         drop(temp_file);
 
-        fs::rename(&temp_path, &target).map_err(|source| RemediateError::Io {
-            path: target.clone(),
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, chown};
+            if let Err(err) = chown(&temp_path, Some(orig_meta.uid()), Some(orig_meta.gid())) {
+                if err.kind() == std::io::ErrorKind::PermissionDenied {
+                    let _ = chown(&temp_path, None, Some(orig_meta.gid()));
+                } else {
+                    return Err(RemediateError::Io {
+                        path: temp_path.clone(),
+                        source: err,
+                    });
+                }
+            }
+        }
+
+        // Re-validate immediately prior to atomic rename to narrow directory-swap windows.
+        let verified_target = validate_repo_relative_path(repo_root, rel_path)?;
+        let current_meta =
+            fs::symlink_metadata(&verified_target).map_err(|source| RemediateError::Io {
+                path: verified_target.clone(),
+                source,
+            })?;
+        if current_meta.file_type().is_symlink() || !current_meta.file_type().is_file() {
+            return Err(RemediateError::SymlinkRefused {
+                path: rel_path.to_string(),
+            });
+        }
+
+        fs::rename(&temp_path, &verified_target).map_err(|source| RemediateError::Io {
+            path: verified_target,
             source,
         })?;
         Ok(())

@@ -5,12 +5,16 @@ pub mod patch;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
-use lookapqc_core::{DiagnosticKind, Finding, LookapqcConfig, Report, scan_repo_with_overrides};
+use lookapqc_core::{
+    DiagnosticKind, Finding, LookapqcConfig, Report, scan_repo, scan_repo_with_overrides,
+};
 
 use crate::codemod::patch::{
     FilePatch, TextEdit, apply_edits_in_memory, read_repo_file_utf8, render_unified_diff,
@@ -69,12 +73,14 @@ pub fn run_codemod(
     config: &LookapqcConfig,
     opts: &CodemodOptions,
 ) -> Result<CodemodReport, RemediateError> {
+    let fresh_report = scan_repo(repo_root, config, None)?;
     let only_finding_ids = resolve_only_filter(report, config, &opts.only);
 
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
     let mut skipped_unsafe: Vec<SkippedUnsafe> = Vec::new();
     let mut cached_files: BTreeMap<String, String> = BTreeMap::new();
     let mut targeted_findings: Vec<&Finding> = Vec::new();
+    let mut stale_downgrade_detected = false;
 
     for finding in &report.findings {
         if let Some(ref filter) = only_finding_ids
@@ -85,6 +91,16 @@ pub fn run_codemod(
 
         match finding.rule.as_str() {
             "LPQC003" if finding.safe_to_codemod => {
+                if !is_still_safe_on_disk(&fresh_report, finding) {
+                    stale_downgrade_detected = true;
+                    skipped_unsafe.push(SkippedUnsafe {
+                        finding_id: finding.id.clone(),
+                        rule: finding.rule.clone(),
+                        location: finding.primary.compact_ref(),
+                        reason: "runtime compatibility on disk changed since initial scan; codemod refused".to_string(),
+                    });
+                    continue;
+                }
                 let path = finding.primary.path.clone();
                 let src = load_cached(repo_root, &path, &mut cached_files)?;
                 let edit_res = if is_nginx_file(&path) {
@@ -111,6 +127,16 @@ pub fn run_codemod(
                 }
             }
             "LPQC005" if finding.safe_to_codemod => {
+                if !is_still_safe_on_disk(&fresh_report, finding) {
+                    stale_downgrade_detected = true;
+                    skipped_unsafe.push(SkippedUnsafe {
+                        finding_id: finding.id.clone(),
+                        rule: finding.rule.clone(),
+                        location: finding.primary.compact_ref(),
+                        reason: "runtime compatibility on disk changed since initial scan; codemod refused".to_string(),
+                    });
+                    continue;
+                }
                 let path = finding.primary.path.clone();
                 let src = load_cached(repo_root, &path, &mut cached_files)?;
                 match openssh::plan_edit(&src, finding) {
@@ -180,14 +206,22 @@ pub fn run_codemod(
     let mut patched_contents: BTreeMap<String, String> = BTreeMap::new();
     let mut overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
 
-    for (rel_path, edits) in edits_by_file {
-        let original = cached_files.get(&rel_path).cloned().unwrap_or_default();
-        let patched = apply_edits_in_memory(&rel_path, &original, &edits)?;
+    if stale_downgrade_detected && opts.apply {
+        return Err(RemediateError::VerificationFailed {
+            path: ".".to_string(),
+            reason: "runtime compatibility changed on disk since initial scan; refusing `--apply`"
+                .to_string(),
+        });
+    }
+
+    for (rel_path, edits) in &edits_by_file {
+        let original = cached_files.get(rel_path).cloned().unwrap_or_default();
+        let patched = apply_edits_in_memory(rel_path, &original, edits)?;
         if patched == original {
             continue;
         }
 
-        let unified_diff = render_unified_diff(&rel_path, &original, &patched);
+        let unified_diff = render_unified_diff(rel_path, &original, &patched);
         let mut finding_ids: Vec<String> = edits.iter().map(|e| e.finding_id.clone()).collect();
         finding_ids.sort();
         finding_ids.dedup();
@@ -195,30 +229,67 @@ pub fn run_codemod(
         overrides.insert(rel_path.clone(), patched.as_bytes().to_vec());
         patched_contents.insert(rel_path.clone(), patched);
         patches.push(FilePatch {
-            path: rel_path,
+            path: rel_path.clone(),
             finding_ids,
-            edits,
+            edits: edits.clone(),
             unified_diff,
         });
     }
 
     // Layer-1 Mandatory In-Memory Verification BEFORE any disk write.
     if !overrides.is_empty() {
-        verify_in_memory(repo_root, report, config, &overrides, &targeted_findings)?;
+        verify_in_memory_with_edits(
+            repo_root,
+            &fresh_report,
+            config,
+            &overrides,
+            &targeted_findings,
+            &cached_files,
+            &edits_by_file,
+        )?;
     }
 
-    // Atomic disk writes ONLY when `--apply` is explicitly enabled.
-    if opts.apply {
-        for (rel_path, content) in &patched_contents {
-            write_patched_atomic(repo_root, rel_path, content)?;
+    // Layer-2 Staging Tool Verification BEFORE touching disk (`--apply --verify-tools`).
+    let tool_checks = if opts.verify_tools && opts.apply && !patched_contents.is_empty() {
+        let checks = run_staged_tool_checks(repo_root, &patched_contents, &patches)?;
+        if let Some(failed) = checks.iter().find(|c| c.status == ToolCheckStatus::Failed) {
+            return Err(RemediateError::VerificationFailed {
+                path: failed.file.clone(),
+                reason: format!("{} check failed: {}", failed.tool, failed.detail),
+            });
         }
-    }
-
-    let tool_checks = if opts.verify_tools && opts.apply {
-        run_optional_tool_checks(repo_root, &patches)
+        checks
     } else {
         Vec::new()
     };
+
+    // Refuse concurrent edits + atomic disk writes with multi-file rollback ONLY when `--apply`.
+    if opts.apply && !patched_contents.is_empty() {
+        for rel_path in patched_contents.keys() {
+            let current = read_repo_file_utf8(repo_root, rel_path)?;
+            if Some(&current) != cached_files.get(rel_path) {
+                return Err(RemediateError::VerificationFailed {
+                    path: rel_path.clone(),
+                    reason:
+                        "file modified concurrently on disk after planning; refusing to overwrite"
+                            .to_string(),
+                });
+            }
+        }
+
+        let mut written: Vec<(&str, &str)> = Vec::new();
+        for (rel_path, content) in &patched_contents {
+            if let Err(err) = write_patched_atomic(repo_root, rel_path, content) {
+                for (prev_path, prev_orig) in written.into_iter().rev() {
+                    let _ = write_patched_atomic(repo_root, prev_path, prev_orig);
+                }
+                return Err(err);
+            }
+            if let Some(orig) = cached_files.get(rel_path) {
+                written.push((rel_path.as_str(), orig.as_str()));
+            }
+        }
+    }
 
     skipped_unsafe.sort_by(|a, b| {
         a.location
@@ -238,12 +309,42 @@ pub fn run_codemod(
     })
 }
 
+fn is_still_safe_on_disk(fresh_report: &Report, old_finding: &Finding) -> bool {
+    fresh_report.findings.iter().any(|f| {
+        f.rule == old_finding.rule
+            && f.primary.path == old_finding.primary.path
+            && f.primary.start_line == old_finding.primary.start_line
+            && f.safe_to_codemod
+    })
+}
+
+#[cfg(test)]
 fn verify_in_memory(
     repo_root: &Path,
     original_report: &Report,
     config: &LookapqcConfig,
     overrides: &BTreeMap<String, Vec<u8>>,
     targeted_findings: &[&Finding],
+) -> Result<(), RemediateError> {
+    verify_in_memory_with_edits(
+        repo_root,
+        original_report,
+        config,
+        overrides,
+        targeted_findings,
+        &BTreeMap::new(),
+        &BTreeMap::new(),
+    )
+}
+
+fn verify_in_memory_with_edits(
+    repo_root: &Path,
+    original_report: &Report,
+    config: &LookapqcConfig,
+    overrides: &BTreeMap<String, Vec<u8>>,
+    targeted_findings: &[&Finding],
+    cached_files: &BTreeMap<String, String>,
+    edits_by_file: &BTreeMap<String, Vec<TextEdit>>,
 ) -> Result<(), RemediateError> {
     let re_report = scan_repo_with_overrides(repo_root, config, overrides, None)?;
 
@@ -267,19 +368,57 @@ fn verify_in_memory(
         }
     }
 
-    // 2. Assert every targeted finding was resolved.
+    // 2. Assert per-(rule, path) finding counts decreased by at least the number of targeted findings,
+    // and check each target's post-patch shifted line span does not still trigger the same rule.
+    let mut targeted_counts: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for target in targeted_findings {
-        let still_failing = re_report.findings.iter().any(|f| {
+        *targeted_counts
+            .entry((target.rule.as_str(), target.primary.path.as_str()))
+            .or_insert(0) += 1;
+    }
+
+    for ((rule, path), target_count) in targeted_counts {
+        let before_count = original_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == rule && f.primary.path == path)
+            .count();
+        let after_count = re_report
+            .findings
+            .iter()
+            .filter(|f| f.rule == rule && f.primary.path == path)
+            .count();
+        let expected_max = before_count.saturating_sub(target_count);
+        if after_count > expected_max {
+            return Err(RemediateError::VerificationFailed {
+                path: path.to_string(),
+                reason: format!(
+                    "expected `{rule}` count in `{path}` to drop from {before_count} to <= {expected_max}, remained {after_count}"
+                ),
+            });
+        }
+    }
+
+    for target in targeted_findings {
+        let shifted_start = shifted_start_line(
+            target.primary.start_line,
+            cached_files.get(&target.primary.path).map(String::as_str),
+            edits_by_file
+                .get(&target.primary.path)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+        );
+        let still_at_shifted_line = re_report.findings.iter().any(|f| {
             f.rule == target.rule
                 && f.primary.path == target.primary.path
-                && f.primary.start_line == target.primary.start_line
+                && f.primary.start_line == shifted_start
         });
-        if still_failing {
+        if still_at_shifted_line {
             return Err(RemediateError::VerificationFailed {
                 path: target.primary.path.clone(),
                 reason: format!(
-                    "finding `{}` ({}) remained unresolved after patch",
-                    target.id, target.rule
+                    "finding `{}` ({}) remained unresolved after patch at line {}",
+                    target.id, target.rule, shifted_start
                 ),
             });
         }
@@ -288,25 +427,226 @@ fn verify_in_memory(
     Ok(())
 }
 
-fn run_optional_tool_checks(repo_root: &Path, patches: &[FilePatch]) -> Vec<ToolCheckResult> {
-    let mut results = Vec::new();
-    for fp in patches {
-        let abs = repo_root.join(&fp.path);
-        if fp.path.ends_with(".go") {
-            results.push(run_tool_cmd("gofmt", &fp.path, "gofmt", &["-e"], &abs));
-        } else if fp.path.ends_with("sshd_config") || fp.path.contains("sshd_config.d/") {
-            results.push(run_tool_cmd("sshd", &fp.path, "sshd", &["-t", "-f"], &abs));
-        } else if is_nginx_file(&fp.path) {
-            results.push(run_tool_cmd(
-                "nginx",
-                &fp.path,
-                "nginx",
-                &["-t", "-c"],
-                &abs,
-            ));
+fn shifted_start_line(orig_start_line: u32, original_src: Option<&str>, edits: &[TextEdit]) -> u32 {
+    let Some(src) = original_src else {
+        return orig_start_line;
+    };
+    let Some(target_offset) = line_start_byte_offset(src, orig_start_line) else {
+        return orig_start_line;
+    };
+    let mut delta: isize = 0;
+    for edit in edits {
+        if edit.end_byte <= target_offset
+            && let Some(replaced_slice) = src.get(edit.start_byte..edit.end_byte)
+        {
+            let old_newlines = replaced_slice.matches('\n').count() as isize;
+            let new_newlines = edit.replacement.matches('\n').count() as isize;
+            delta += new_newlines - old_newlines;
         }
     }
-    results
+    let adjusted = (orig_start_line as isize + delta).max(1);
+    u32::try_from(adjusted).unwrap_or(u32::MAX)
+}
+
+fn line_start_byte_offset(src: &str, one_based_line: u32) -> Option<usize> {
+    if one_based_line <= 1 {
+        return Some(0);
+    }
+    let mut cur_line = 1u32;
+    for (idx, b) in src.bytes().enumerate() {
+        if b == b'\n' {
+            cur_line += 1;
+            if cur_line == one_based_line {
+                return Some(idx + 1);
+            }
+        }
+    }
+    None
+}
+
+fn run_staged_tool_checks(
+    repo_root: &Path,
+    patched_contents: &BTreeMap<String, String>,
+    patches: &[FilePatch],
+) -> Result<Vec<ToolCheckResult>, RemediateError> {
+    let stage = TempDir::new().map_err(|source| RemediateError::Io {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    let canon_root = fs::canonicalize(repo_root).map_err(|source| RemediateError::Io {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    stage_relevant_configs(&canon_root, &canon_root, stage.path())?;
+
+    for (rel_path, content) in patched_contents {
+        let dest = stage.path().join(rel_path);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent).map_err(|source| RemediateError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(&dest, content.as_bytes())
+            .map_err(|source| RemediateError::Io { path: dest, source })?;
+    }
+
+    let canon_stage = fs::canonicalize(stage.path()).map_err(|source| RemediateError::Io {
+        path: stage.path().to_path_buf(),
+        source,
+    })?;
+    let stage_has_load_module = nginx_tree_has_load_module(&canon_stage);
+
+    let mut results = Vec::new();
+    for fp in patches {
+        let target_abs = canon_stage.join(&fp.path);
+        if fp.path.ends_with(".go") {
+            results.push(run_tool_cmd(
+                "gofmt",
+                &fp.path,
+                "gofmt",
+                &["-e"],
+                &target_abs,
+            ));
+        } else if fp.path.ends_with("sshd_config") || fp.path.contains("sshd_config.d/") {
+            results.push(run_tool_cmd(
+                "sshd",
+                &fp.path,
+                "sshd",
+                &["-t", "-f"],
+                &target_abs,
+            ));
+        } else if is_nginx_file(&fp.path) {
+            if stage_has_load_module {
+                results.push(ToolCheckResult {
+                    tool: "nginx".to_string(),
+                    file: fp.path.clone(),
+                    status: ToolCheckStatus::Failed,
+                    detail: "refused `nginx -t` because config contains `load_module` dynamic module directive"
+                        .to_string(),
+                });
+            } else {
+                let entrypoint = resolve_nginx_entrypoint(&canon_stage, &fp.path);
+                let stage_prefix = canon_stage.to_string_lossy().into_owned();
+                results.push(run_tool_cmd(
+                    "nginx",
+                    &fp.path,
+                    "nginx",
+                    &["-t", "-p", &stage_prefix, "-c"],
+                    &entrypoint,
+                ));
+            }
+        }
+    }
+    Ok(results)
+}
+
+fn stage_relevant_configs(
+    canon_root: &Path,
+    dir: &Path,
+    stage_root: &Path,
+) -> Result<(), RemediateError> {
+    let entries = fs::read_dir(dir).map_err(|source| RemediateError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    for entry in entries {
+        let entry = entry.map_err(|source| RemediateError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|source| RemediateError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if meta.is_dir() {
+            if matches!(name_str.as_ref(), ".git" | "target" | "node_modules") {
+                continue;
+            }
+            stage_relevant_configs(canon_root, &path, stage_root)?;
+        } else if meta.is_file() && meta.len() <= 2_097_152 {
+            let rel = path.strip_prefix(canon_root).unwrap_or(&path);
+            let rel_str = rel.to_string_lossy();
+            let relevant = is_nginx_file(&rel_str)
+                || rel_str.ends_with(".go")
+                || rel_str.ends_with("sshd_config")
+                || rel_str.contains("sshd_config.d/")
+                || rel_str.ends_with("mime.types");
+            if relevant {
+                let dest = stage_root.join(rel);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|source| RemediateError::Io {
+                        path: parent.to_path_buf(),
+                        source,
+                    })?;
+                }
+                fs::copy(&path, &dest)
+                    .map_err(|source| RemediateError::Io { path: dest, source })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn nginx_tree_has_load_module(root: &Path) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file()
+                && is_nginx_file(&path.to_string_lossy())
+                && let Ok(text) = fs::read_to_string(&path)
+                && nginx_contains_load_module(&text)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn nginx_contains_load_module(text: &str) -> bool {
+    for raw_line in text.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.starts_with("load_module")
+            && lower
+                .strip_prefix("load_module")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_nginx_entrypoint(canon_stage: &Path, rel_path: &str) -> PathBuf {
+    let root_conf = canon_stage.join("nginx.conf");
+    if rel_path != "nginx.conf" && root_conf.is_file() {
+        return root_conf;
+    }
+    let deploy_conf = canon_stage.join("deploy/nginx.conf");
+    if rel_path != "deploy/nginx.conf" && deploy_conf.is_file() {
+        return deploy_conf;
+    }
+    canon_stage.join(rel_path)
 }
 
 fn run_tool_cmd(
@@ -524,5 +864,83 @@ mod tests {
             fs::read_to_string(dir.path().join("nginx.conf")).unwrap(),
             orig_nginx
         );
+    }
+
+    #[test]
+    fn refuses_apply_when_runtime_downgraded_after_initial_scan() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+        let orig_nginx = "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve prime256v1;\n}\n";
+        fs::write(dir.path().join("nginx.conf"), orig_nginx).unwrap();
+
+        let cfg = LookapqcConfig::default();
+        let stale_report = scan_repo(dir.path(), &cfg, None).unwrap();
+        assert!(
+            stale_report
+                .findings
+                .iter()
+                .any(|f| f.rule == "LPQC003" && f.safe_to_codemod)
+        );
+
+        // Downgrade Dockerfile on disk AFTER initial scan.
+        fs::write(dir.path().join("Dockerfile"), "FROM debian:bookworm-slim\n").unwrap();
+
+        let err = run_codemod(
+            dir.path(),
+            &stale_report,
+            &cfg,
+            &CodemodOptions {
+                apply: true,
+                only: vec![],
+                verify_tools: false,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemediateError::VerificationFailed { .. }));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("nginx.conf")).unwrap(),
+            orig_nginx
+        );
+    }
+
+    #[test]
+    fn refuses_verify_tools_when_nginx_contains_load_module_without_touching_disk() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+        let orig_nginx = "load_module modules/evil.so;\nhttp {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve prime256v1;\n}\n";
+        fs::write(dir.path().join("nginx.conf"), orig_nginx).unwrap();
+
+        let cfg = LookapqcConfig::default();
+        let report = scan_repo(dir.path(), &cfg, None).unwrap();
+
+        let err = run_codemod(
+            dir.path(),
+            &report,
+            &cfg,
+            &CodemodOptions {
+                apply: true,
+                only: vec![],
+                verify_tools: true,
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RemediateError::VerificationFailed { .. }));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("nginx.conf")).unwrap(),
+            orig_nginx
+        );
+    }
+
+    #[test]
+    fn shifted_start_line_accounts_for_multiline_insertions() {
+        let src = "line1\nline2\nline3\nline4\n";
+        let edit = TextEdit {
+            start_byte: 0,
+            end_byte: 5,
+            replacement: "line1a\nline1b".to_string(),
+            finding_id: "f-1".to_string(),
+            description: "insert 1 newline before line 3".to_string(),
+        };
+        assert_eq!(shifted_start_line(3, Some(src), &[edit]), 4);
     }
 }

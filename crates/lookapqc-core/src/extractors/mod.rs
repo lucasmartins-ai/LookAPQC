@@ -26,10 +26,20 @@ pub fn extract_file_with_overrides(
     overrides: &BTreeMap<String, Vec<u8>>,
 ) -> FactStore {
     let mut store = FactStore::default();
-    let bytes = overrides
-        .get(&file.rel_path)
-        .map(Vec::as_slice)
-        .unwrap_or(&file.bytes);
+    let has_literal_backslash = file
+        .abs_path
+        .strip_prefix(repo_root)
+        .unwrap_or(&file.abs_path)
+        .components()
+        .any(|c| c.as_os_str().to_string_lossy().contains('\\'));
+    let bytes = if has_literal_backslash {
+        &file.bytes
+    } else {
+        overrides
+            .get(&file.rel_path)
+            .map(Vec::as_slice)
+            .unwrap_or(&file.bytes)
+    };
 
     match file.kind {
         FileKind::RuntimeManifest | FileKind::Dockerfile => {

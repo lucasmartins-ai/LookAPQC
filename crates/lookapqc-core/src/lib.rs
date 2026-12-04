@@ -47,19 +47,73 @@ pub fn scan_repo_with_overrides(
 ) -> Result<Report, CoreError> {
     let walk_output = walker::walk_repo(root, config)?;
 
-    let mut store = walk_output
+    if !overrides.is_empty() {
+        for file in &walk_output.files {
+            if has_backslash_component(root, &file.abs_path)
+                && overrides.contains_key(&file.rel_path)
+            {
+                return Err(CoreError::InvalidRootPath {
+                    path: file.abs_path.clone(),
+                    reason: format!(
+                        "ambiguous normalized path `{}` collides with literal backslash filename",
+                        file.rel_path
+                    ),
+                });
+            }
+        }
+    }
+
+    let results: Vec<(FactStore, Option<ScanDiagnostic>)> = walk_output
         .files
         .par_iter()
-        .map(|file| extractors::extract_file_with_overrides(root, file, overrides))
-        .reduce(FactStore::default, |mut acc, next| {
-            acc.extend(next);
-            acc
-        });
+        .map(|file| {
+            let max_bytes = if file.kind.is_cert_or_key() {
+                walker::MAX_CERT_FILE_BYTES
+            } else {
+                config.scan.max_file_bytes
+            };
+            if let Some(overridden) = overrides.get(&file.rel_path)
+                && overridden.len() > max_bytes
+            {
+                return (
+                    FactStore::default(),
+                    Some(ScanDiagnostic {
+                        path: file.rel_path.clone(),
+                        extractor: "walker".to_string(),
+                        kind: DiagnosticKind::FileTooLarge,
+                        message: format!(
+                            "override size {} bytes exceeds limit of {} bytes",
+                            overridden.len(),
+                            max_bytes
+                        ),
+                    }),
+                );
+            }
+            (
+                extractors::extract_file_with_overrides(root, file, overrides),
+                None,
+            )
+        })
+        .collect();
+
+    let mut store = FactStore::default();
+    for (file_store, diag) in results {
+        store.extend(file_store);
+        if let Some(d) = diag {
+            store.diagnostics.push(d);
+        }
+    }
 
     store.diagnostics.extend(walk_output.diagnostics);
     store.sort_canonical();
 
     engines::correlate(&store, config, timestamp)
+}
+
+fn has_backslash_component(root: &Path, abs_path: &Path) -> bool {
+    let rel = abs_path.strip_prefix(root).unwrap_or(abs_path);
+    rel.components()
+        .any(|c| c.as_os_str().to_string_lossy().contains('\\'))
 }
 
 #[cfg(test)]
@@ -99,5 +153,52 @@ mod tests {
         // Disk remains untouched
         let on_disk = fs::read_to_string(dir.path().join("conf.d/tls.conf")).unwrap();
         assert!(on_disk.contains("prime256v1;"));
+    }
+
+    #[test]
+    fn scan_repo_with_overrides_enforces_max_file_bytes_on_override() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+        fs::write(
+            dir.path().join("nginx.conf"),
+            "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve prime256v1;\n}\n",
+        )
+        .unwrap();
+
+        let mut cfg = LookapqcConfig::default();
+        cfg.scan.max_file_bytes = 128;
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert("nginx.conf".to_string(), vec![b' '; 256]);
+        let report = scan_repo_with_overrides(dir.path(), &cfg, &overrides, None).unwrap();
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.path == "nginx.conf" && d.kind == DiagnosticKind::FileTooLarge)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_repo_with_overrides_rejects_ambiguous_backslash_override() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+        fs::create_dir_all(dir.path().join("conf.d")).unwrap();
+        fs::write(
+            dir.path().join("conf.d\\tls.conf"),
+            "server {\n  ssl_protocols TLSv1.3;\n}\n",
+        )
+        .unwrap();
+
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "conf.d/tls.conf".to_string(),
+            b"server {\n  ssl_protocols TLSv1.3;\n}\n".to_vec(),
+        );
+        let err =
+            scan_repo_with_overrides(dir.path(), &LookapqcConfig::default(), &overrides, None)
+                .unwrap_err();
+        assert!(matches!(err, CoreError::InvalidRootPath { .. }));
     }
 }
