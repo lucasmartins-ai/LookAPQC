@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-04
+
+### Added
+- Repository release assets: root `LICENSE` (Apache-2.0), GitHub Actions CI workflow (`.github/workflows/ci.yml` covering `fmt`, `clippy`, `--no-default-features`, cross-OS tests, and MSRV 1.89), release packaging workflow (`.github/workflows/release.yml`), and updated `README.md` with measured dogfooding and live probe results.
+
+### Fixed
+- Classified 256-bit symmetric ciphers (`AES-256-GCM`, `AES-256-CBC`, `ChaCha20-Poly1305`) under `CryptoPurpose::DataEncryption` as `QuantumSafe` instead of false-positive `LPQC008`, flagged obsolete/ECB ciphers (`*-ECB`, `DES`/`3DES`, `RC4`) as `LPQC002`, and directed 128/192-bit ciphers to `AES-256-GCM` rather than `ML-DSA`.
+- Excluded `node_modules`, `.venv`, `__pycache__`, `.next`, and `.nuxt` directories by default in `walker.rs` even when repositories omit `.gitignore`.
+
 ### Added
 - Phase 3 MCP server, `verify_sandbox`, live hybrid TLS probe, and expanded extractor pack (`crates/lookapqc-verify`, `crates/lookapqc-mcp`, `lookapqc verify`, Envoy/Caddy/Terraform):
   - Pure-Rust extractors and block slicers for Envoy (`envoy.yaml` `ecdh_curves`, draft detection, `max_request_headers_kb`), Caddy (`Caddyfile` `tls { protocols ... curves ... }`), and Terraform/HCL (`*.tf` AWS ALB/CloudFront, Cloudflare, GCP SSL policies), plus Dockerfile version hints for Envoy and Caddy.
