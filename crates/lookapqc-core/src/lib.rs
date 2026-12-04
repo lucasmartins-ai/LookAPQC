@@ -20,3 +20,31 @@ pub use model::{
     ScanDiagnostic, SchemaFact, SchemaSource, Severity, SizeBudget, SizeBudgetKind,
     SizeBudgetStatus, SourceSpan, TargetDsa, ThreatClass,
 };
+pub use renderers::OutputFormat;
+
+use std::path::Path;
+
+use rayon::prelude::*;
+
+/// Scans `root` deterministically in parallel and returns a canonically sorted `Report`.
+pub fn scan_repo(
+    root: &Path,
+    config: &LookapqcConfig,
+    timestamp: Option<String>,
+) -> Result<Report, CoreError> {
+    let walk_output = walker::walk_repo(root, config)?;
+
+    let mut store = walk_output
+        .files
+        .par_iter()
+        .map(|file| extractors::extract_file(root, file))
+        .reduce(FactStore::default, |mut acc, next| {
+            acc.extend(next);
+            acc
+        });
+
+    store.diagnostics.extend(walk_output.diagnostics);
+    store.sort_canonical();
+
+    engines::correlate(&store, config, timestamp)
+}
