@@ -304,4 +304,57 @@ mod tests {
             Some(false)
         );
     }
+
+    /// Wave-1 grammar compatibility gate: every grammar must load into `tree-sitter = 0.25`
+    /// and parse a small sample without error nodes.
+    fn assert_parses_cleanly(language: tree_sitter::Language, sample: &str, name: &str) {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&language)
+            .unwrap_or_else(|err| panic!("{name} grammar is ABI-incompatible: {err}"));
+        let tree = parser
+            .parse(sample, None)
+            .unwrap_or_else(|| panic!("{name} grammar produced no tree"));
+        assert!(
+            !tree.root_node().has_error(),
+            "{name} sample has syntax errors: {}",
+            tree.root_node().to_sexp()
+        );
+    }
+
+    #[test]
+    fn wave1_java_grammar_is_compatible() {
+        assert_parses_cleanly(
+            tree_sitter_java::LANGUAGE.into(),
+            "import java.security.KeyPairGenerator;\nclass A {\n  void f() throws Exception {\n    KeyPairGenerator.getInstance(\"RSA\");\n  }\n}\n",
+            "java",
+        );
+    }
+
+    #[test]
+    fn wave1_kotlin_grammar_is_compatible() {
+        assert_parses_cleanly(
+            tree_sitter_kotlin_ng::LANGUAGE.into(),
+            "import java.security.KeyPairGenerator\nconst val ALG = \"RSA\"\nfun f() {\n  KeyPairGenerator.getInstance(ALG)\n}\n",
+            "kotlin",
+        );
+    }
+
+    #[test]
+    fn wave1_scala_grammar_is_compatible() {
+        assert_parses_cleanly(
+            tree_sitter_scala::LANGUAGE.into(),
+            "import java.security.KeyPairGenerator\nobject A {\n  final val Alg = \"RSA\"\n  def f(): Unit = KeyPairGenerator.getInstance(Alg)\n}\n",
+            "scala",
+        );
+    }
+
+    #[test]
+    fn wave1_csharp_grammar_is_compatible() {
+        assert_parses_cleanly(
+            tree_sitter_c_sharp::LANGUAGE.into(),
+            "using System.Security.Cryptography;\nclass A {\n  void F() {\n    using var rsa = RSA.Create(2048);\n  }\n}\n",
+            "csharp",
+        );
+    }
 }
