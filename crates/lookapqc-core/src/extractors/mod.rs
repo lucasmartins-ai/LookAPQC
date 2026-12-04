@@ -1,3 +1,4 @@
+pub mod app_config;
 pub mod ast;
 pub mod caddy;
 pub mod envoy;
@@ -91,8 +92,11 @@ pub fn extract_file_with_overrides(
         FileKind::Scala => {
             ast::jvm::scala::extract(&file.rel_path, bytes, &mut store);
         }
-        FileKind::AppConfig | FileKind::CSharp => {
-            // No-op stubs until the remaining Phase B and C extractors land.
+        FileKind::AppConfig => {
+            app_config::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::CSharp => {
+            // No-op stub until Phase C lands the .NET extractor.
         }
     }
     store
@@ -104,20 +108,19 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn wave1_file_kinds_dispatch_to_noop_stubs() {
+    fn remaining_wave1_file_kinds_dispatch_to_noop_stubs() {
         let root = Path::new(".");
-        for (rel, kind) in [
-            ("application.properties", FileKind::AppConfig),
-            ("Auth.cs", FileKind::CSharp),
-        ] {
-            let file = WalkedFile {
-                rel_path: rel.to_string(),
-                abs_path: PathBuf::from(rel),
-                kind,
-                bytes: b"class Stub {}".to_vec(),
-            };
-            let store = extract_file(root, &file);
-            assert_eq!(store, FactStore::default(), "expected no-op stub for {rel}");
-        }
+        let file = WalkedFile {
+            rel_path: "Auth.cs".to_string(),
+            abs_path: PathBuf::from("Auth.cs"),
+            kind: FileKind::CSharp,
+            bytes: b"class Stub {}".to_vec(),
+        };
+        let store = extract_file(root, &file);
+        assert_eq!(
+            store,
+            FactStore::default(),
+            "expected no-op stub for Auth.cs"
+        );
     }
 }
