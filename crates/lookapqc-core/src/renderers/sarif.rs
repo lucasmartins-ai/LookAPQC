@@ -15,6 +15,14 @@ struct SarifLog {
 struct SarifRun {
     tool: SarifTool,
     results: Vec<SarifResult>,
+    properties: SarifRunProperties,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifRunProperties {
+    compat_db_version: String,
+    compat_db_overridden: bool,
 }
 
 #[derive(Serialize)]
@@ -146,6 +154,10 @@ pub fn render(report: &Report) -> Result<String, CoreError> {
                 },
             },
             results,
+            properties: SarifRunProperties {
+                compat_db_version: report.compat_db_version.clone(),
+                compat_db_overridden: report.compat_db_overridden,
+            },
         }],
     };
 
@@ -339,7 +351,7 @@ mod tests {
 
         let aj = render_fmt(&report, OutputFormat::AgentJson, true).unwrap();
         let aj_json: serde_json::Value = serde_json::from_str(&aj).unwrap();
-        assert_eq!(aj_json["schema_version"], "1.0");
+        assert_eq!(aj_json["schema_version"], "1.1");
         assert!(!aj_json["findings"].as_array().unwrap().is_empty());
 
         let sarif_out = render_fmt(&report, OutputFormat::Sarif, true).unwrap();

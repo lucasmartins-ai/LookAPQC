@@ -486,6 +486,8 @@ mod tests {
             target_dsa: TargetDsa::MlDsa65,
             cbom_spec: Default::default(),
             timestamp: None,
+            compat_db_version: String::new(),
+            compat_db_overridden: false,
             summary: ReportSummary::default(),
             findings: vec![
                 make_finding(

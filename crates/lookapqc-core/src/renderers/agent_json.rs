@@ -8,6 +8,8 @@ struct AgentJsonReport<'a> {
     schema_version: &'static str,
     policy: &'static str,
     target_dsa: &'static str,
+    compat_db_version: &'a str,
+    compat_db_overridden: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<&'a str>,
     summary: &'a ReportSummary,
@@ -68,9 +70,11 @@ pub fn render(report: &Report) -> Result<String, CoreError> {
         .collect();
 
     let payload = AgentJsonReport {
-        schema_version: "1.0",
+        schema_version: "1.1",
         policy: report.policy.as_str(),
         target_dsa: report.target_dsa.cli_str(),
+        compat_db_version: &report.compat_db_version,
+        compat_db_overridden: report.compat_db_overridden,
         timestamp: report.timestamp.as_deref(),
         summary: &report.summary,
         findings,

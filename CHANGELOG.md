@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Versioned compatibility database (`compat/*.toml`, embedded with `include_str!`): every runtime boundary and base-image OpenSSL mapping now carries a primary `source` URL and a `last_verified` date. `runtime_pin` reads OpenSSL 3.5, Go 1.24, OpenSSH 9.9, Envoy 1.33 and Caddy 2.10 from it instead of hardcoded values (findings unchanged).
+- `[compat] db_dir` in `lookapqc.toml`: a directory of `*.toml` files merged over the embedded database by `id`. Symlinks, invalid files and (in MCP mode) directories outside `--workspace-root` are refused; the CLI exits `2`.
+- Report metadata: `compat_db_version` and `compat_db_overridden` in `agent-json`, CycloneDX `metadata.properties` (`lookapqc:compat_db_version`, `lookapqc:compat_db_overridden`) and SARIF `runs[].properties` (`compatDbVersion`, `compatDbOverridden`).
+
+### Changed
+- `agent-json` `schema_version` is now `1.1` (adds the two compatibility-database fields; nothing removed).
+
 ## [0.2.0] - 2026-12-04
 
 ### Added

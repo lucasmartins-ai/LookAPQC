@@ -310,6 +310,12 @@ pub struct Report {
     #[serde(default)]
     pub cbom_spec: CbomSpecVersion,
     pub timestamp: Option<String>,
+    /// `db_version` of the compatibility database the verdicts were computed with.
+    #[serde(default)]
+    pub compat_db_version: String,
+    /// True when `[compat] db_dir` merged an override over the embedded database.
+    #[serde(default)]
+    pub compat_db_overridden: bool,
     pub summary: ReportSummary,
     pub findings: Vec<Finding>,
     pub assets: Vec<AssetRecord>,

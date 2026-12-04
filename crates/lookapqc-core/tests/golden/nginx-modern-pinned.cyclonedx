@@ -12,7 +12,17 @@
           "version": "0.2.0"
         }
       ]
-    }
+    },
+    "properties": [
+      {
+        "name": "lookapqc:compat_db_version",
+        "value": "2026.12.04"
+      },
+      {
+        "name": "lookapqc:compat_db_overridden",
+        "value": "false"
+      }
+    ]
   },
   "components": [
     {

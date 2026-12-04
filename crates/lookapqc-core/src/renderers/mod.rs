@@ -61,6 +61,60 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    fn report_with_db(overridden: bool) -> Report {
+        let db = crate::compat::CompatDb::load_embedded().unwrap();
+        let mut report = crate::engines::correlate(
+            &crate::model::FactStore::default(),
+            &crate::config::LookapqcConfig::default(),
+            &db,
+            None,
+        )
+        .unwrap();
+        assert_eq!(report.compat_db_version, db.db_version());
+        assert!(!report.compat_db_overridden);
+        report.compat_db_overridden = overridden;
+        report
+    }
+
+    fn json(report: &Report, format: OutputFormat) -> serde_json::Value {
+        serde_json::from_str(&render(report, format, true).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn compat_db_metadata_is_present_in_every_machine_format() {
+        for overridden in [false, true] {
+            let report = report_with_db(overridden);
+            let version = report.compat_db_version.clone();
+
+            let aj = json(&report, OutputFormat::AgentJson);
+            assert_eq!(aj["schema_version"], "1.1");
+            assert_eq!(aj["compat_db_version"], version.as_str());
+            assert_eq!(aj["compat_db_overridden"], overridden);
+
+            let cdx = json(&report, OutputFormat::Cyclonedx);
+            let props = cdx["metadata"]["properties"].as_array().unwrap();
+            let prop = |name: &str| {
+                props
+                    .iter()
+                    .find(|p| p["name"] == name)
+                    .map(|p| p["value"].clone())
+            };
+            assert_eq!(
+                prop("lookapqc:compat_db_version"),
+                Some(version.as_str().into())
+            );
+            assert_eq!(
+                prop("lookapqc:compat_db_overridden"),
+                Some(overridden.to_string().into())
+            );
+
+            let sarif = json(&report, OutputFormat::Sarif);
+            let run_props = &sarif["runs"][0]["properties"];
+            assert_eq!(run_props["compatDbVersion"], version.as_str());
+            assert_eq!(run_props["compatDbOverridden"], overridden);
+        }
+    }
+
     #[test]
     fn formats_utc_rfc3339_accurately() {
         assert_eq!(format_utc_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");

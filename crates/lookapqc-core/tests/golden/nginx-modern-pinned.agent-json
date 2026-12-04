@@ -1,7 +1,9 @@
 {
-  "schema_version": "1.0",
+  "schema_version": "1.1",
   "policy": "ncsc-2028",
   "target_dsa": "ml-dsa-65",
+  "compat_db_version": "2026.12.04",
+  "compat_db_overridden": false,
   "summary": {
     "quantum_safe": 0,
     "ready_by_default": 1,

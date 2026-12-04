@@ -21,6 +21,7 @@ struct CycloneDxMetadata {
     #[serde(skip_serializing_if = "Option::is_none")]
     timestamp: Option<String>,
     tools: CycloneDxTools,
+    properties: Vec<CycloneDxProperty>,
 }
 
 #[derive(Serialize)]
@@ -160,6 +161,16 @@ pub fn render(report: &Report) -> Result<String, CoreError> {
                     version: env!("CARGO_PKG_VERSION"),
                 }],
             },
+            properties: vec![
+                CycloneDxProperty {
+                    name: "lookapqc:compat_db_version",
+                    value: report.compat_db_version.clone(),
+                },
+                CycloneDxProperty {
+                    name: "lookapqc:compat_db_overridden",
+                    value: report.compat_db_overridden.to_string(),
+                },
+            ],
         },
         components,
     };

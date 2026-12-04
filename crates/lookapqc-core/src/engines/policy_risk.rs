@@ -1,5 +1,6 @@
 use globset::Glob;
 
+use crate::compat::CompatDb;
 use crate::config::LookapqcConfig;
 use crate::error::CoreError;
 use crate::model::{
@@ -12,6 +13,7 @@ pub fn finalize(
     mut findings: Vec<Finding>,
     assets: Vec<AssetRecord>,
     config: &LookapqcConfig,
+    db: &CompatDb,
     timestamp: Option<String>,
 ) -> Result<Report, CoreError> {
     let mut mosca_matchers = Vec::with_capacity(config.mosca.paths.len());
@@ -74,6 +76,8 @@ pub fn finalize(
         target_dsa: config.policy.target_dsa,
         cbom_spec: config.policy.cbom_spec,
         timestamp,
+        compat_db_version: db.db_version().to_string(),
+        compat_db_overridden: db.is_overridden(),
         summary: ReportSummary::default(),
         findings,
         assets,
