@@ -73,6 +73,7 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
     }
 
     let ignore_globs = compile_ignore_globs(&config.scan.ignore)?;
+    let skip_vendor_dirs = !lookapqcignore_has_negation(root);
     let mut output = WalkOutput::default();
 
     let mut builder = WalkBuilder::new(root);
@@ -80,11 +81,28 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
         .follow_links(false)
         .hidden(false)
         .add_custom_ignore_filename(".lookapqcignore")
-        .filter_entry(|entry| {
-            let name = entry.file_name();
-            let is_skipped_dir = (name == ".git" || name == ".terraform")
-                && entry.file_type().is_some_and(|ft| ft.is_dir());
-            !is_skipped_dir
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                return true;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            if matches!(name, ".git" | ".terraform") {
+                return false;
+            }
+            if skip_vendor_dirs
+                && matches!(
+                    name,
+                    "node_modules" | ".venv" | "__pycache__" | ".next" | ".nuxt"
+                )
+            {
+                return false;
+            }
+            true
         });
 
     for result in builder.build() {
@@ -208,6 +226,20 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
     output.diagnostics.sort();
     output.diagnostics.dedup();
     Ok(output)
+}
+
+fn lookapqcignore_has_negation(root: &Path) -> bool {
+    let path = root.join(".lookapqcignore");
+    let Ok(Some(bytes)) = read_bounded(&path, 65_536) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        trimmed.starts_with('!')
+    })
 }
 
 fn compile_ignore_globs(patterns: &[String]) -> Result<GlobSet, CoreError> {
@@ -464,5 +496,48 @@ mod tests {
 
         let err = walk_repo(&link, &LookapqcConfig::default()).unwrap_err();
         assert!(matches!(err, CoreError::InvalidRootPath { .. }));
+    }
+
+    #[test]
+    fn skips_dependency_and_cache_dirs_without_gitignore() {
+        let dir = tempdir().unwrap();
+        for rel in [
+            "node_modules/pkg/index.ts",
+            ".venv/lib/mod.py",
+            "__pycache__/foo.py",
+            ".next/server.js",
+            ".nuxt/dist.ts",
+            "src/app.ts",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "export const ok = 1;\n").unwrap();
+        }
+
+        let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
+        let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["src/app.ts"]);
+    }
+
+    #[test]
+    fn allows_lookapqcignore_reinclusion_of_vendor_dirs() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::create_dir_all(dir.path().join("fixtures/node_modules")).unwrap();
+        fs::write(dir.path().join(".gitignore"), "node_modules/\n").unwrap();
+        fs::write(
+            dir.path().join(".lookapqcignore"),
+            "!fixtures/node_modules/\n!fixtures/node_modules/**\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("fixtures/node_modules/case.ts"),
+            "export const x = 1;\n",
+        )
+        .unwrap();
+
+        let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
+        let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(paths, vec!["fixtures/node_modules/case.ts"]);
     }
 }

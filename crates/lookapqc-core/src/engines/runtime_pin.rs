@@ -879,7 +879,7 @@ fn evaluate_crypto_fact(
                     Some("signature"),
                     Some(&crypto.algorithm),
                     None,
-                    Some(target_dsa.nist_quantum_level()),
+                    pqc_sig_nist_level(&crypto.algorithm).or(Some(target_dsa.nist_quantum_level())),
                     None,
                     ReadinessStatus::QuantumSafe,
                     ThreatClass::ForgeLaterEphemeral,
@@ -919,17 +919,33 @@ fn evaluate_crypto_fact(
                 ),
             });
         }
-        CryptoPurpose::SignatureLongLived | CryptoPurpose::DataEncryption => {
-            let threat = if crypto.purpose == CryptoPurpose::DataEncryption {
-                ThreatClass::HndlConfidentiality
-            } else {
-                ThreatClass::ForgeLaterLongLived
-            };
+        CryptoPurpose::SignatureLongLived => {
+            let upper_alg = crypto.algorithm.to_ascii_uppercase();
+            if upper_alg.starts_with("ML-DSA") || upper_alg.starts_with("SLH-DSA") {
+                out.assets.push(make_asset(
+                    &format!(
+                        "sig-pqc-{}:{}:{}",
+                        crypto.span.path, crypto.span.start_line, crypto.span.start_col
+                    ),
+                    &crypto.algorithm,
+                    "algorithm",
+                    Some("signature"),
+                    Some(&crypto.algorithm),
+                    None,
+                    pqc_sig_nist_level(&crypto.algorithm).or(Some(target_dsa.nist_quantum_level())),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::ForgeLaterLongLived,
+                    false,
+                    crypto.span.clone(),
+                ));
+                return;
+            }
             out.findings.push(Finding {
                 id: String::new(),
                 rule: "LPQC008".to_string(),
                 severity: Severity::Medium,
-                threat_class: threat,
+                threat_class: ThreatClass::ForgeLaterLongLived,
                 readiness: ReadinessStatus::ExternalBlocker,
                 primary: crypto.span.clone(),
                 related: vec![],
@@ -946,6 +962,87 @@ fn evaluate_crypto_fact(
                 ),
             });
         }
+        CryptoPurpose::DataEncryption => match classify_data_encryption(&crypto.algorithm) {
+            SymmetricClass::Obsolete => {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC002".to_string(),
+                    severity: Severity::Critical,
+                    threat_class: ThreatClass::HygieneObsolete,
+                    readiness: ReadinessStatus::BlockedByPin,
+                    primary: crypto.span.clone(),
+                    related: vec![],
+                    current_alg: crypto.algorithm.clone(),
+                    target_alg: "AES-256-GCM".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: format!(
+                        "Replace obsolete or insecure symmetric cipher `{}` in `{}` with AES-256-GCM or ChaCha20-Poly1305.",
+                        crypto.algorithm, crypto.library
+                    ),
+                });
+            }
+            SymmetricClass::QuantumSafe { primitive } => {
+                out.assets.push(make_asset(
+                    &format!(
+                        "sym-pqc-{}:{}:{}",
+                        crypto.span.path, crypto.span.start_line, crypto.span.start_col
+                    ),
+                    &crypto.algorithm,
+                    "algorithm",
+                    Some(primitive),
+                    Some(&crypto.algorithm),
+                    None,
+                    Some(5),
+                    Some(256),
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    crypto.span.clone(),
+                ));
+            }
+            SymmetricClass::WeakKeyMargin => {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC008".to_string(),
+                    severity: Severity::Medium,
+                    threat_class: ThreatClass::HndlConfidentiality,
+                    readiness: ReadinessStatus::ExternalBlocker,
+                    primary: crypto.span.clone(),
+                    related: vec![],
+                    current_alg: crypto.algorithm.clone(),
+                    target_alg: "AES-256-GCM".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: format!(
+                        "Upgrade symmetric cipher `{}` in `{}` to AES-256-GCM for a 128-bit post-quantum confidentiality margin.",
+                        crypto.algorithm, crypto.library
+                    ),
+                });
+            }
+            SymmetricClass::ClassicalOther => {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC008".to_string(),
+                    severity: Severity::Medium,
+                    threat_class: ThreatClass::HndlConfidentiality,
+                    readiness: ReadinessStatus::ExternalBlocker,
+                    primary: crypto.span.clone(),
+                    related: vec![],
+                    current_alg: crypto.algorithm.clone(),
+                    target_alg: "ML-KEM-768 / AES-256-GCM".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: format!(
+                        "Plan migration of classical `{}` data encryption in `{}` to ML-KEM-768 / AES-256-GCM.",
+                        crypto.algorithm, crypto.library
+                    ),
+                });
+            }
+        },
     }
 }
 
@@ -959,7 +1056,7 @@ fn evaluate_cert_fact(cert: &CertFact, target_dsa: TargetDsa, out: &mut RuntimeP
             Some("signature"),
             Some(&cert.public_key_alg),
             None,
-            Some(target_dsa.nist_quantum_level()),
+            pqc_sig_nist_level(&cert.public_key_alg).or(Some(target_dsa.nist_quantum_level())),
             cert.key_bits,
             ReadinessStatus::QuantumSafe,
             ThreatClass::ForgeLaterLongLived,
@@ -1243,6 +1340,131 @@ fn wildcard_match(pattern: &str, name: &str) -> bool {
     pi == p.len()
 }
 
+fn pqc_sig_nist_level(alg: &str) -> Option<u8> {
+    let upper = alg.to_ascii_uppercase();
+    if upper.contains("ML-DSA-44") || upper.contains("128") {
+        Some(2)
+    } else if upper.contains("ML-DSA-65") || upper.contains("192") {
+        Some(3)
+    } else if upper.contains("ML-DSA-87") || upper.contains("256") {
+        Some(5)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymmetricClass {
+    Obsolete,
+    QuantumSafe { primitive: &'static str },
+    WeakKeyMargin,
+    ClassicalOther,
+}
+
+fn classify_data_encryption(alg: &str) -> SymmetricClass {
+    let lower = alg.trim().to_ascii_lowercase();
+    let compact: String = lower.chars().filter(|c| *c != '-' && *c != '_').collect();
+    let base = compact.strip_prefix("id").unwrap_or(&compact);
+
+    // Check obsolete ciphers and ECB mode first so e.g. `aes-256-ecb` is never classified safe.
+    let is_ecb = lower.ends_with("-ecb")
+        || lower.ends_with("_ecb")
+        || lower.contains("-ecb-")
+        || base.ends_with("ecb");
+    let is_broken_legacy = base == "des"
+        || base.starts_with("desede")
+        || base.starts_with("des3")
+        || base.starts_with("3des")
+        || base.starts_with("tripledes")
+        || lower.starts_with("des-")
+        || lower.starts_with("des_")
+        || base.starts_with("rc4")
+        || base.starts_with("rc2")
+        || base == "bf"
+        || lower.starts_with("bf-")
+        || lower.starts_with("bf_")
+        || base.starts_with("blowfish")
+        || base == "cast"
+        || lower.starts_with("cast-")
+        || lower.starts_with("cast_")
+        || base.starts_with("cast5")
+        || base.starts_with("idea")
+        || base == "seed"
+        || lower.starts_with("seed-")
+        || lower.starts_with("seed_");
+    if is_ecb || is_broken_legacy {
+        return SymmetricClass::Obsolete;
+    }
+
+    if let Some(mode) = match_cipher_mode(base, &["aes256", "camellia256", "aria256"]) {
+        let primitive = if is_aead_mode(mode) {
+            "ae"
+        } else {
+            "block-cipher"
+        };
+        return SymmetricClass::QuantumSafe { primitive };
+    }
+
+    if let Some(mode) = match_cipher_mode(base, &["chacha20", "xchacha20"]) {
+        let primitive = if mode == "poly1305" {
+            "ae"
+        } else {
+            "stream-cipher"
+        };
+        return SymmetricClass::QuantumSafe { primitive };
+    }
+
+    if match_cipher_mode(
+        base,
+        &[
+            "aes128",
+            "aes192",
+            "camellia128",
+            "camellia192",
+            "aria128",
+            "aria192",
+        ],
+    )
+    .is_some()
+    {
+        return SymmetricClass::WeakKeyMargin;
+    }
+
+    SymmetricClass::ClassicalOther
+}
+
+fn match_cipher_mode<'a>(compact_base: &'a str, prefixes: &[&str]) -> Option<&'a str> {
+    for prefix in prefixes {
+        if let Some(rest) = compact_base.strip_prefix(prefix) {
+            let valid = matches!(
+                rest,
+                "" | "cbc"
+                    | "cfb"
+                    | "cfb1"
+                    | "cfb8"
+                    | "ofb"
+                    | "ctr"
+                    | "gcm"
+                    | "gcmsiv"
+                    | "ccm"
+                    | "ocb"
+                    | "xts"
+                    | "wrap"
+                    | "wrappad"
+                    | "poly1305"
+            );
+            if valid {
+                return Some(rest);
+            }
+        }
+    }
+    None
+}
+
+fn is_aead_mode(mode: &str) -> bool {
+    matches!(mode, "gcm" | "gcmsiv" | "ccm" | "ocb" | "poly1305")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1323,5 +1545,101 @@ mod tests {
         ));
         assert!(!wildcard_match("sntrup*", "mlkem768x25519-sha256"));
         assert!(!wildcard_match("mlkem768x25519", "mlkem768x25519-sha256"));
+    }
+
+    fn data_encryption_store(alg: &str) -> FactStore {
+        let mut store = FactStore::default();
+        store.cryptos.push(CryptoFact {
+            language: crate::model::Language::TypeScript,
+            library: "node:crypto".to_string(),
+            api_symbol: "crypto.createCipheriv".to_string(),
+            algorithm: alg.to_string(),
+            purpose: CryptoPurpose::DataEncryption,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("src/crypto.ts", 12, 12, 5, 42),
+        });
+        store
+    }
+
+    #[test]
+    fn symmetric_256_bit_ciphers_are_quantum_safe() {
+        for (alg, expected_primitive) in [
+            ("aes-256-gcm", "ae"),
+            ("id-aes256-GCM", "ae"),
+            ("aes256", "block-cipher"),
+            ("aes-256-cbc", "block-cipher"),
+            ("chacha20-poly1305", "ae"),
+            ("chacha20", "stream-cipher"),
+        ] {
+            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            assert!(out.findings.is_empty(), "{alg}: {:?}", out.findings);
+            assert_eq!(out.assets.len(), 1, "{alg}");
+            assert_eq!(out.assets[0].readiness, ReadinessStatus::QuantumSafe);
+            assert_eq!(out.assets[0].primitive.as_deref(), Some(expected_primitive));
+            assert_eq!(out.assets[0].key_bits, Some(256));
+            assert_eq!(out.assets[0].nist_quantum_level, Some(5));
+        }
+    }
+
+    #[test]
+    fn misspelled_cipher_is_not_marked_quantum_safe() {
+        let out = evaluate(&data_encryption_store("aes-256-gmc"), TargetDsa::MlDsa65);
+        assert!(out.assets.is_empty());
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].rule, "LPQC008");
+        assert_eq!(out.findings[0].target_alg, "ML-KEM-768 / AES-256-GCM");
+    }
+
+    #[test]
+    fn symmetric_128_bit_ciphers_recommend_aes_256_gcm() {
+        for alg in ["aes-128-gcm", "id-aes128-GCM", "aes192"] {
+            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            assert!(out.assets.is_empty(), "{alg}");
+            assert_eq!(out.findings.len(), 1, "{alg}");
+            assert_eq!(out.findings[0].rule, "LPQC008");
+            assert_eq!(out.findings[0].target_alg, "AES-256-GCM");
+        }
+    }
+
+    #[test]
+    fn obsolete_symmetric_and_ecb_emit_lpqc002() {
+        for alg in ["aes-256-ecb", "des-ede3", "rc4", "bf", "cast", "bf-cbc"] {
+            let out = evaluate(&data_encryption_store(alg), TargetDsa::MlDsa65);
+            assert!(out.assets.is_empty(), "{alg}");
+            assert_eq!(out.findings.len(), 1, "{alg}");
+            assert_eq!(out.findings[0].rule, "LPQC002");
+            assert_eq!(out.findings[0].severity, Severity::Critical);
+            assert_eq!(out.findings[0].threat_class, ThreatClass::HygieneObsolete);
+            assert_eq!(out.findings[0].target_alg, "AES-256-GCM");
+        }
+    }
+
+    #[test]
+    fn asymmetric_data_encryption_recommends_ml_kem_not_ml_dsa() {
+        let out = evaluate(&data_encryption_store("rsa-oaep"), TargetDsa::MlDsa65);
+        assert!(out.assets.is_empty());
+        assert_eq!(out.findings.len(), 1);
+        assert_eq!(out.findings[0].rule, "LPQC008");
+        assert_eq!(out.findings[0].target_alg, "ML-KEM-768 / AES-256-GCM");
+    }
+
+    #[test]
+    fn detected_ml_dsa_keeps_its_own_nist_level_instead_of_target_dsa() {
+        let mut store = FactStore::default();
+        store.cryptos.push(CryptoFact {
+            language: crate::model::Language::Go,
+            library: "crypto".to_string(),
+            api_symbol: "Sign".to_string(),
+            algorithm: "ML-DSA-44".to_string(),
+            purpose: CryptoPurpose::SignatureLongLived,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            span: SourceSpan::new("signer.go", 8, 8, 2, 20),
+        });
+        let out = evaluate(&store, TargetDsa::MlDsa87);
+        assert!(out.findings.is_empty());
+        assert_eq!(out.assets.len(), 1);
+        assert_eq!(out.assets[0].nist_quantum_level, Some(2));
     }
 }
