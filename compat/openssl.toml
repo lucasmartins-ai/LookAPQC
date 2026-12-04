@@ -1,0 +1,11 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "openssl-hybrid-kex-default"
+owner = "openssl"
+compatible_from = "3.5"
+default_behavior = "OpenSSL 3.5 includes and prefers hybrid PQC groups in the default TLS supported groups and offers X25519MLKEM768 and X25519 key shares by default"
+exceptions = ["An explicit groups/curves list (nginx ssl_ecdh_curve, SSL_CTX_set1_groups_list) replaces the default"]
+source = "https://openssl-library.org/news/openssl-3.5-notes/"
+last_verified = "2026-12-04"

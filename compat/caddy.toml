@@ -1,0 +1,11 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "caddy-x25519mlkem768-default"
+owner = "caddy"
+compatible_from = "2.10"
+default_behavior = "Caddy supports the standardized x25519mlkem768 group by default"
+exceptions = ["An explicit tls curves list replaces the default"]
+source = "https://github.com/caddyserver/caddy/releases/tag/v2.10.0"
+last_verified = "2026-12-04"

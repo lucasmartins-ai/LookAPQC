@@ -28,6 +28,9 @@ pub enum CoreError {
         source: std::io::Error,
     },
 
+    #[error("invalid compatibility database file `{file}`: {message}")]
+    CompatDbInvalid { file: String, message: String },
+
     #[error("I/O error on `{path}`: {source}")]
     IoError {
         path: PathBuf,

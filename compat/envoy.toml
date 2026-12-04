@@ -1,0 +1,14 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "envoy-boringssl-mlkem-capable"
+owner = "envoy"
+compatible_from = "1.33"
+default_behavior = "Envoy's BoringSSL accepts X25519MLKEM768 in ecdh_curves; the documented default curves remain X25519 and P-256"
+exceptions = [
+  "Boundary carried over from LookAPQC 0.2.0; the Envoy release notes do not name the first release whose BoringSSL ships X25519MLKEM768 (primary confirmation pending)",
+  "FIPS builds default to P-256 only",
+]
+source = "https://www.envoyproxy.io/docs/envoy/latest/api-v3/extensions/transport_sockets/tls/v3/common.proto"
+last_verified = "2026-12-04"

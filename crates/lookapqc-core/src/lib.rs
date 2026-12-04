@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod compat;
 pub mod config;
 pub mod engines;
 pub mod error;
@@ -8,6 +9,7 @@ pub mod model;
 pub mod renderers;
 pub mod walker;
 
+pub use compat::{CompatDb, CompatOwner};
 pub use config::{
     CliOverrides, LookapqcConfig, MoscaConfig, MoscaPathRule, NetworkConfig, PolicyConfig,
     ScanConfig, ServiceScopeRule,

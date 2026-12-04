@@ -1,0 +1,143 @@
+schema = 1
+db_version = "2026.12.04"
+
+# Container base images: lowercase substring patterns -> OS family and OpenSSL major.minor.
+# Images whose OpenSSL is at or above the `openssl` owner boundary are modern; the rest legacy.
+# Patterns mirror the LookAPQC 0.2.0 lists entry for entry.
+
+[[image]]
+id = "debian-13-trixie"
+patterns = ["trixie", "debian:13"]
+os_family = "debian"
+openssl = "3.5"
+source = "https://packages.debian.org/trixie/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "debian-sid"
+patterns = ["debian:sid"]
+os_family = "debian"
+openssl = "3.5"
+source = "https://packages.debian.org/sid/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "ubuntu-25"
+patterns = ["ubuntu:25."]
+os_family = "ubuntu"
+openssl = "3.5"
+exceptions = ["ubuntu:25.04 (plucky) ships OpenSSL 3.4.1 but this coarse 0.2.0 pattern classifies it as modern; only ubuntu:25.10 ships 3.5. Kept for parity, split pending"]
+source = "https://launchpad.net/ubuntu/+source/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "ubuntu-26"
+patterns = ["ubuntu:26."]
+os_family = "ubuntu"
+openssl = "3.5"
+source = "https://launchpad.net/ubuntu/+source/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.22"
+patterns = ["alpine:3.22", "alpine3.22"]
+os_family = "alpine"
+openssl = "3.5"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.22"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.23"
+patterns = ["alpine:3.23", "alpine3.23"]
+os_family = "alpine"
+openssl = "3.5"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.23"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.24"
+patterns = ["alpine:3.24", "alpine3.24"]
+os_family = "alpine"
+openssl = "3.5"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.24"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "debian-12-bookworm"
+patterns = ["bookworm", "debian:12"]
+os_family = "debian"
+openssl = "3.0"
+source = "https://packages.debian.org/bookworm/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "debian-11-bullseye"
+patterns = ["bullseye", "debian:11"]
+os_family = "debian"
+openssl = "1.1"
+source = "https://packages.debian.org/bullseye/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "debian-10-buster"
+patterns = ["buster", "debian:10"]
+os_family = "debian"
+openssl = "1.1"
+source = "https://packages.debian.org/buster/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "ubuntu-20.04"
+patterns = ["ubuntu:20.04"]
+os_family = "ubuntu"
+openssl = "1.1"
+source = "https://launchpad.net/ubuntu/focal/+source/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "ubuntu-22.04"
+patterns = ["ubuntu:22.04"]
+os_family = "ubuntu"
+openssl = "3.0"
+source = "https://launchpad.net/ubuntu/jammy/+source/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "ubuntu-24.04"
+patterns = ["ubuntu:24.04"]
+os_family = "ubuntu"
+openssl = "3.0"
+source = "https://launchpad.net/ubuntu/noble/+source/openssl"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.18"
+patterns = ["alpine:3.18", "alpine3.18"]
+os_family = "alpine"
+openssl = "3.1"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.18"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.19"
+patterns = ["alpine:3.19", "alpine3.19"]
+os_family = "alpine"
+openssl = "3.1"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.19"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.20"
+patterns = ["alpine:3.20", "alpine3.20"]
+os_family = "alpine"
+openssl = "3.3"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.20"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.21"
+patterns = ["alpine:3.21", "alpine3.21"]
+os_family = "alpine"
+openssl = "3.3"
+source = "https://pkgs.alpinelinux.org/packages?name=openssl&branch=v3.21"
+last_verified = "2026-12-04"

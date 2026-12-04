@@ -1,0 +1,11 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "go-crypto-tls-hybrid-kex-default"
+owner = "go_tls"
+compatible_from = "1.24"
+default_behavior = "crypto/tls enables X25519MLKEM768 by default when Config.CurvePreferences is nil"
+exceptions = ["GODEBUG tlsmlkem=0 reverts the default", "A non-nil Config.CurvePreferences replaces the default"]
+source = "https://go.dev/doc/go1.24"
+last_verified = "2026-12-04"

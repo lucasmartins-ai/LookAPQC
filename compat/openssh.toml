@@ -1,0 +1,11 @@
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "openssh-mlkem768x25519-default"
+owner = "openssh"
+compatible_from = "9.9"
+default_behavior = "ssh(1) and sshd(8) support the hybrid mlkem768x25519-sha256 KEX and make it available by default"
+exceptions = ["A KexAlgorithms list that omits or removes mlkem768x25519-sha256 disables it"]
+source = "https://www.openssh.com/txt/release-9.9"
+last_verified = "2026-12-04"
