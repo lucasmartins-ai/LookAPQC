@@ -168,6 +168,19 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
                         span: span.clone(),
                     });
                 }
+                if let Some((dotnet_name, dotnet_ver, confidence)) =
+                    detect_dotnet_image_runtime(&resolved, has_digest)
+                {
+                    stage_facts.push(RuntimeFact {
+                        kind: RuntimeKind::DotNetRuntime,
+                        name: dotnet_name,
+                        version_raw: dotnet_ver,
+                        confidence,
+                        is_final_stage: false,
+                        stage_index: current_stage,
+                        span: span.clone(),
+                    });
+                }
                 stage_facts.push(RuntimeFact {
                     kind: RuntimeKind::OsBaseImage,
                     name: normalized.clone(),
@@ -491,7 +504,7 @@ fn detect_jdk_image_runtime(
                 RuntimeConfidence::InferredFromBaseImage,
             ));
         };
-        if has_prerelease_jdk_tag(tag) {
+        if has_prerelease_image_tag(tag) {
             return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
         }
         if let Some(ver) = extract_leading_jdk_version(tag) {
@@ -514,7 +527,7 @@ fn detect_jdk_image_runtime(
             ));
         }
         let tag = tag_opt.filter(|t| !t.is_empty())?;
-        if has_prerelease_jdk_tag(tag) {
+        if has_prerelease_image_tag(tag) {
             return Some((tag.to_string(), RuntimeConfidence::InferredFromBaseImage));
         }
         if let Some(ver) = extract_builder_jdk_version(base, tag) {
@@ -525,7 +538,151 @@ fn detect_jdk_image_runtime(
     None
 }
 
-fn has_prerelease_jdk_tag(tag: &str) -> bool {
+fn split_image_repo_and_tag(without_digest: &str) -> (&str, Option<&str>) {
+    let trimmed = without_digest.trim();
+    match trimmed.rfind('/') {
+        Some(idx) => match trimmed[idx + 1..].split_once(':') {
+            Some((name, tag)) => (&trimmed[..idx + 1 + name.len()], Some(tag)),
+            None => (trimmed, None),
+        },
+        None => match trimmed.split_once(':') {
+            Some((name, tag)) => (name, Some(tag)),
+            None => (trimmed, None),
+        },
+    }
+}
+
+fn detect_dotnet_image_runtime(
+    resolved_image: &str,
+    has_digest: bool,
+) -> Option<(String, String, RuntimeConfidence)> {
+    let without_digest = resolved_image.split('@').next().unwrap_or(resolved_image);
+    let (repo_raw, tag_opt) = split_image_repo_and_tag(without_digest);
+    let repo_lower = repo_raw.to_ascii_lowercase();
+
+    let is_runtime_repo = matches!(
+        repo_lower.as_str(),
+        "mcr.microsoft.com/dotnet/aspnet"
+            | "mcr.microsoft.com/dotnet/runtime"
+            | "mcr.microsoft.com/dotnet/runtime-deps"
+            | "mcr.microsoft.com/dotnet/core/aspnet"
+            | "mcr.microsoft.com/dotnet/core/runtime"
+            | "mcr.microsoft.com/dotnet/core/runtime-deps"
+    );
+    let is_sdk_repo = matches!(
+        repo_lower.as_str(),
+        "mcr.microsoft.com/dotnet/sdk" | "mcr.microsoft.com/dotnet/core/sdk"
+    );
+    if !is_runtime_repo && !is_sdk_repo {
+        return None;
+    }
+
+    let name = without_digest.trim().to_ascii_lowercase();
+    if has_digest {
+        return Some((
+            name,
+            "unconfirmed-digest".to_string(),
+            RuntimeConfidence::InferredFromBaseImage,
+        ));
+    }
+
+    let Some(tag) = tag_opt.filter(|t| !t.is_empty()) else {
+        return Some((
+            name,
+            "latest".to_string(),
+            RuntimeConfidence::InferredFromBaseImage,
+        ));
+    };
+
+    let tag_lower = tag.to_ascii_lowercase();
+    if has_prerelease_image_tag(&tag_lower) {
+        return Some((name, tag_lower, RuntimeConfidence::InferredFromBaseImage));
+    }
+
+    if let Some(ver) = extract_leading_dotnet_version(&tag_lower) {
+        if is_runtime_repo && is_recognized_ga_dotnet_tag(&tag_lower) {
+            return Some((name, ver, RuntimeConfidence::Exact));
+        }
+        return Some((name, ver, RuntimeConfidence::InferredFromBaseImage));
+    }
+
+    Some((name, tag_lower, RuntimeConfidence::InferredFromBaseImage))
+}
+
+fn extract_leading_dotnet_version(tag: &str) -> Option<String> {
+    let head = tag.split(['-', '_', '+']).next()?;
+    let mut parts = head.split('.');
+    let major = parts.next()?;
+    let minor = parts.next()?;
+    if major.is_empty()
+        || minor.is_empty()
+        || !major.bytes().all(|b| b.is_ascii_digit())
+        || !minor.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    if let Some(patch) = parts.next() {
+        if patch.is_empty() || !patch.bytes().all(|b| b.is_ascii_digit()) || parts.next().is_some()
+        {
+            return None;
+        }
+        return Some(format!("{major}.{minor}.{patch}"));
+    }
+    Some(format!("{major}.{minor}"))
+}
+
+fn is_recognized_ga_dotnet_tag(tag: &str) -> bool {
+    let mut parts = tag.split('-');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if extract_leading_dotnet_version(first).is_none() {
+        return false;
+    }
+    for seg in parts {
+        if seg.is_empty() {
+            continue;
+        }
+        let known = matches!(
+            seg,
+            "noble"
+                | "resolute"
+                | "plucky"
+                | "oracular"
+                | "jammy"
+                | "focal"
+                | "bionic"
+                | "trixie"
+                | "bookworm"
+                | "bullseye"
+                | "buster"
+                | "slim"
+                | "alpine"
+                | "chiseled"
+                | "extra"
+                | "composite"
+                | "aot"
+                | "icu"
+                | "fips"
+                | "cbl"
+                | "amd64"
+                | "arm64v8"
+                | "arm32v7"
+        ) || seg.starts_with("alpine3.")
+            || seg.starts_with("azurelinux")
+            || seg.starts_with("mariner")
+            || seg.starts_with("nanoserver")
+            || seg.starts_with("windowsservercore")
+            || seg.starts_with("ltsc")
+            || seg.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_prerelease_image_tag(tag: &str) -> bool {
     let lower = tag.to_ascii_lowercase();
     lower.split(['-', '_', '+', '.']).any(|seg| {
         if matches!(
@@ -916,7 +1073,7 @@ fn unquote_env_value(raw: &str) -> String {
 
 fn extract_openssl_run_hint(run_line: &str) -> Option<String> {
     let lower = run_line.to_ascii_lowercase();
-    for marker in ["openssl=", "libssl3="] {
+    for marker in ["openssl=", "libssl3=", "libssl3t64="] {
         if let Some(pos) = lower.find(marker) {
             let after = &run_line[pos + marker.len()..];
             let ver: String = after
@@ -1360,5 +1517,167 @@ ENTRYPOINT ["java", "--source", "21", "@jvm.options", "-Djdk.tls.namedGroups=sec
         );
         assert_eq!(s_flags.cryptos.len(), 1, "{:?}", s_flags.cryptos);
         assert_eq!(s_flags.cryptos[0].algorithm, "secp256r1");
+    }
+
+    #[test]
+    fn parses_dotnet_dockerfile_stages_base_image_openssl_and_hint_override() {
+        use crate::compat::CompatDb;
+        use crate::engines::runtime_pin;
+        use crate::engines::scope::ServiceScopeResolver;
+        use crate::model::{ReadinessStatus, TargetDsa};
+
+        let db = CompatDb::load_embedded().unwrap();
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+
+        let eval_dotnet_tls = |df: &str| {
+            let mut store = FactStore::default();
+            extract(
+                "Dockerfile",
+                df.as_bytes(),
+                FileKind::Dockerfile,
+                &mut store,
+            );
+            store.cryptos.push(CryptoFact {
+                language: Language::CSharp,
+                library: "System.Net.Security".to_string(),
+                api_symbol: "SslStream".to_string(),
+                algorithm: "default".to_string(),
+                purpose: CryptoPurpose::KeyExchange,
+                is_explicit_pin: false,
+                is_obsolete_draft: false,
+                enclosing_symbol: Some("Acme.Tls.Connect".to_string()),
+                span: SourceSpan::new("Program.cs", 10, 10, 1, 20),
+            });
+            let out = runtime_pin::evaluate(&store, TargetDsa::MlDsa65, &scope, &db);
+            (store, out)
+        };
+
+        // 1. Multi-stage with verified Ubuntu 26.04 tag (`10.0-resolute`):
+        //    builder sdk is non-final, final aspnet is Exact, OpenSSL resolves 3.5 (Compatible).
+        let (store_modern, out_modern) = eval_dotnet_tls(
+            r#"
+ARG DOTNET_TAG=10.0-resolute
+FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+RUN apt-get install -y openssl=3.0.11
+
+FROM mcr.microsoft.com/dotnet/aspnet:${DOTNET_TAG} AS final
+"#,
+        );
+        let sdk_rt = store_modern
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::DotNetRuntime && r.name.contains("/sdk:"))
+            .expect("builder sdk DotNetRuntime");
+        assert!(!sdk_rt.is_final_stage);
+        assert_eq!(sdk_rt.version_raw, "10.0");
+        assert_eq!(sdk_rt.confidence, RuntimeConfidence::InferredFromBaseImage);
+
+        let final_rt = store_modern
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::DotNetRuntime && r.is_final_stage)
+            .expect("final aspnet DotNetRuntime");
+        assert_eq!(final_rt.version_raw, "10.0");
+        assert_eq!(final_rt.confidence, RuntimeConfidence::Exact);
+        assert!(out_modern.findings.is_empty(), "{:?}", out_modern.findings);
+        assert!(
+            out_modern
+                .assets
+                .iter()
+                .any(|a| a.readiness == ReadinessStatus::ReadyByDefault)
+        );
+
+        // 2. Verified Ubuntu 24.04 tag (`10.0-noble`): DotNetRuntime(Exact) + Legacy OpenSSL 3.0 -> LPQC004.
+        let (store_legacy, out_legacy) =
+            eval_dotnet_tls("FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble\n");
+        let legacy_rt = store_legacy
+            .runtimes
+            .iter()
+            .find(|r| r.kind == RuntimeKind::DotNetRuntime && r.is_final_stage)
+            .expect("final aspnet 10.0-noble");
+        assert_eq!(legacy_rt.version_raw, "10.0");
+        assert_eq!(legacy_rt.confidence, RuntimeConfidence::Exact);
+        assert!(out_legacy.findings.iter().any(|f| f.rule == "LPQC004"));
+
+        // 3. Explicit `openssl` (or `libssl3t64`) install hint overrides base-images.toml.
+        let (_, out_hint_override) = eval_dotnet_tls(
+            r#"
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+RUN apt-get update && apt-get install -y openssl=3.5.0-1
+"#,
+        );
+        assert!(
+            out_hint_override.findings.is_empty(),
+            "{:?}",
+            out_hint_override.findings
+        );
+        assert!(
+            out_hint_override
+                .assets
+                .iter()
+                .any(|a| a.readiness == ReadinessStatus::ReadyByDefault)
+        );
+
+        let (_, out_libssl_override) = eval_dotnet_tls(
+            r#"
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble
+RUN apt-get update && apt-get install -y libssl3t64=3.5.0-1
+"#,
+        );
+        assert!(
+            out_libssl_override.findings.is_empty(),
+            "{:?}",
+            out_libssl_override.findings
+        );
+
+        // 4. Unverified tags (patch tags, unmapped major, floating alpine, runtime/runtime-deps)
+        //    extract DotNetRuntime but resolve OpenSSL as Unknown -> LPQC006.
+        for unverified in [
+            "FROM mcr.microsoft.com/dotnet/aspnet:10.0.1\n",
+            "FROM mcr.microsoft.com/dotnet/aspnet:9.0\n",
+            "FROM mcr.microsoft.com/dotnet/aspnet:10.0-alpine\n",
+            "FROM mcr.microsoft.com/dotnet/runtime:10.0\n",
+            "FROM mcr.microsoft.com/dotnet/runtime-deps:10.0-noble\n",
+        ] {
+            let (st, out) = eval_dotnet_tls(unverified);
+            assert!(
+                st.runtimes
+                    .iter()
+                    .any(|r| r.kind == RuntimeKind::DotNetRuntime
+                        && r.is_final_stage
+                        && r.confidence == RuntimeConfidence::Exact),
+                "expected Exact DotNetRuntime for {unverified}"
+            );
+            assert!(
+                out.findings.iter().any(|f| f.rule == "LPQC006"),
+                "expected LPQC006 (Unknown OpenSSL) for {unverified}, got {:?}",
+                out.findings
+            );
+        }
+
+        // 5. Digest-pinned and prerelease tags never get `RuntimeConfidence::Exact`.
+        for non_exact in [
+            "FROM mcr.microsoft.com/dotnet/aspnet:10.0-resolute@sha256:abcdef0123456789\n",
+            "FROM mcr.microsoft.com/dotnet/aspnet:10.0-preview\n",
+            "FROM mcr.microsoft.com/dotnet/aspnet:latest\n",
+        ] {
+            let mut st = FactStore::default();
+            extract(
+                "Dockerfile",
+                non_exact.as_bytes(),
+                FileKind::Dockerfile,
+                &mut st,
+            );
+            let rt = st
+                .runtimes
+                .iter()
+                .find(|r| r.kind == RuntimeKind::DotNetRuntime && r.is_final_stage)
+                .expect("DotNetRuntime present");
+            assert_eq!(
+                rt.confidence,
+                RuntimeConfidence::InferredFromBaseImage,
+                "expected InferredFromBaseImage for {non_exact}"
+            );
+        }
     }
 }
