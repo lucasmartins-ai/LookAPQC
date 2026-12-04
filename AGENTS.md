@@ -5,7 +5,7 @@ This file defines the working contract for AI coding agents and human contributo
 ## 1. Project Overview & Lifecycle Status
 
 - **Product:** LookAPQC — a local-first, deterministic Rust **Pre-flight & Blast-Radius Guardrail** for Post-Quantum Cryptography (PQC) readiness (Open-Core, Apache-2.0 core).
-- **Current Status:** Phases 1–3 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-verify` + `lookapqc-mcp` + `lookapqc-cli`, rules `LPQC001`–`LPQC012`, migration planner, runtime-gated codemods, minimal-token AST/block slicer, `verify_sandbox` + hybrid PQC TLS probe, `stdio` MCP server, 9 synthetic fixture repositories).
+- **Current Status:** Phases 1–3 implemented (`lookapqc-core` + `lookapqc-codemod` + `lookapqc-verify` + `lookapqc-mcp` + `lookapqc-cli`, rules `LPQC001`–`LPQC013`, `ServiceScope` monorepo & multi-stage correlation, `GODEBUG=tlsmlkem=0` guard, RFC 6265 4 KB cookie check, `--cbom-spec 1.6|1.7`, migration planner, runtime-gated codemods, minimal-token AST/block slicer, `verify_sandbox` + hybrid PQC TLS probe, `stdio` MCP server, 9 synthetic fixture repositories).
 - **Language Policy:** All source code, documentation, comments, identifiers, fixtures, and commit messages MUST be in **English**. Never add `Co-Authored-By` or AI/agent attribution trailers.
 
 ## 2. Workspace Layout
@@ -63,7 +63,7 @@ Before committing code or configuration changes, also run the required code revi
 5. Update `ARCHITECTURE.md` and `CHANGELOG.md` (`[Unreleased]`).
 
 ### Adding a New Rule (`LPQC0xx`)
-1. Assign the next sequential stable ID (`LPQC013+`; never renumber `LPQC001`–`LPQC012`).
+1. Assign the next sequential stable ID (`LPQC014+`; never renumber `LPQC001`–`LPQC013`).
 2. Implement the correlation logic in the appropriate engine (`runtime_pin.rs`, `blast_radius.rs`, or `policy_risk.rs`).
 3. Map `ThreatClass`, `ReadinessStatus`, and per-profile severity (`ncsc-2028`, `dora`, `nist-8547`).
 4. Register the rule metadata in SARIF 2.1.0 (`renderers/sarif.rs`) and verify `agent-json`, `cyclonedx`, and `terminal` rendering.
@@ -86,7 +86,7 @@ Before committing code or configuration changes, also run the required code revi
 - MCP server (`lookapqc-mcp`):
   - Flags: `--workspace-root <DIR>` (confined canonical non-symlink root), `--allow-apply`, `--allow-network-probe`, `--allow-probe-host <HOST>`, `--probe-timeout-ms <MS>`.
   - Tools: `scan_cbom`, `plan_migration`, `apply_codemod`, `get_refactor_slice`, `verify_sandbox`. Loopback probing is always disabled in MCP mode.
-- Key flags (`scan` / shared): `--format <terminal|agent-json|cyclonedx|sarif>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
+- Key flags (`scan` / shared): `--format <terminal|agent-json|cyclonedx|sarif>`, `--cbom-spec <1.6|1.7>`, `--out-cbom <path>`, `--out-sarif <path>`, `--out-json <path>`, `--policy <ncsc-2028|dora|nist-8547>`, `--target-dsa <ml-dsa-44|ml-dsa-65|ml-dsa-87>`, `--fail-on <none|low|medium|high|critical|blocker>`, `--config <path>`, `--max-file-bytes <N>`, `--timestamp`.
 - Exit codes: `0` (pass), `1` (`--fail-on` threshold violated, or `verify`/`codemod` verification/safety refusal), `2` (CLI/config/SSRF-policy/IO error).
 - Phase 2–3 invariants: `lookapqc-core` & `lookapqc-codemod` remain zero-C (`lookapqc-core` read-only); `lookapqc-codemod` uses atomic anti-symlink writes and Layer-1 in-memory verification; `lookapqc-verify` isolates `rustls`/`aws-lc-rs` behind feature `live-tls-probe` with strict SSRF checks and blocks `SizeOverflow` without blocking `SizeAdvisory`.
 

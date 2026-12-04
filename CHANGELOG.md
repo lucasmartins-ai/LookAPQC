@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- `ServiceScope` monorepo boundary resolution (`crates/lookapqc-core/src/engines/scope.rs` + optional `[[services]]` glob rules in `lookapqc.toml`), preventing cross-service runtime/proxy/schema bleeding and enforcing strict final-stage Docker evaluation for OpenSSL, Envoy, and Caddy while preserving Go builder stage (`FROM golang:X.Y`) toolchain detection.
+- Dockerfile `ENV GODEBUG=tlsmlkem=0` detection (`LPQC003` pin warning without auto-codemod).
+- Browser response cookie 4 KB budget rule `LPQC013` (`Set-Cookie` / `res.cookie` / `cookies().set` / Python `set_cookie` / Go `http.SetCookie`) against RFC 6265 §6.1, routed to `AgentRefactor`.
+- Configurable CycloneDX spec output `--cbom-spec <1.6|1.7>` across CLI (`scan`), `lookapqc.toml` (`policy.cbom_spec`), MCP (`scan_cbom`), and deterministic UUIDv5 serial derivation (and verified IETF RFC 9964 applicability).
+- Windows safe backup-swap file replacement in `lookapqc-codemod` (`patch.rs`).
+
 ## [0.1.0] - 2026-12-04
 
 ### Added

@@ -54,7 +54,7 @@ All measurements below were captured locally on Apple Silicon from release build
   - **9 synthetic multi-stack fixtures** covering Nginx, OpenSSH, Envoy, Caddy, Terraform/HCL, Go, Python, TypeScript, Prisma, Drizzle, and SQL DDL.
   - **56.8% token reduction** (378 slice tokens vs. 874 full-file tokens across 8 slices) via `lookapqc slice`.
   - **4/4 adversarial agent mutations blocked** by `verify_sandbox`: draft `Kyber768` injection, `SSLv3` protocol downgrade, `VARCHAR(128)` token column shrink, and forcing `X25519MLKEM768` onto legacy OpenSSL.
-  - **121/121 automated workspace tests passing**, zero Clippy warnings (`-D warnings`).
+  - **137/137 automated workspace tests passing**, zero Clippy warnings (`-D warnings`).
 
 ---
 
@@ -78,10 +78,11 @@ cargo build --release --workspace
 # 1. Terminal audit under NCSC 2028 policy (default)
 lookapqc scan .
 
-# 2. Generate CycloneDX 1.7 CBOM, SARIF 2.1.0, and Compact Agent JSON with a CI fail gate
+# 2. Generate CycloneDX CBOM (`--cbom-spec 1.6` or `1.7`), SARIF 2.1.0, and Compact Agent JSON with a CI fail gate
 lookapqc scan . \
   --policy ncsc-2028 \
   --target-dsa ml-dsa-65 \
+  --cbom-spec 1.7 \
   --out-cbom cbom.cdx.json \
   --out-sarif lookapqc.sarif \
   --out-json agent-summary.json \
@@ -148,7 +149,7 @@ Security controls in MCP mode:
 | **Schemas & ORMs** | SQL DDL (`.sql`), Prisma (`schema.prisma`), Drizzle ORM (TypeScript) |
 | **Application AST** | TypeScript/JavaScript, Go, Python via embedded `tree-sitter` grammars + obsolete round-3 draft detection (`Kyber*`, `Dilithium*`, `Falcon*`, `SPHINCS+`) |
 
-Rules **`LPQC001`–`LPQC012`** evaluate obsolete drafts, broken protocols/ciphers (`SSLv3`, `TLSv1.0`, `TLSv1.1`, `RSA < 2048`, `SHA-1`, ECB/DES/RC4), classical pins on compatible vs. legacy vs. unknown runtimes, external SDK/CA blockers, `ClientHello` MTU advisories, X.509 IW10 advisories, Nginx header buffer overflows, and SQL/ORM column overflows.
+Rules **`LPQC001`–`LPQC013`** evaluate obsolete drafts, broken protocols/ciphers (`SSLv3`, `TLSv1.0`, `TLSv1.1`, `RSA < 2048`, `SHA-1`, ECB/DES/RC4), classical pins or `GODEBUG=tlsmlkem=0` overrides on compatible vs. legacy vs. unknown runtimes (scoped per monorepo service via nearest ancestor or `[[services]]` in `lookapqc.toml`), external SDK/CA blockers, `ClientHello` MSS/MTU advisories, X.509 IW10 first-flight advisories, Nginx/Envoy/Node header buffer overflows, RFC 6265 4 KB browser cookie JWT overflows (`LPQC013`), and SQL/ORM column overflows.
 
 Policies: **`ncsc-2028`** (default), **`dora`**, and **`nist-8547`**, plus opt-in Mosca urgency (`x + y > z`) strictly when `data_retention_years` is declared in `lookapqc.toml`.
 
@@ -165,7 +166,7 @@ Policies: **`ncsc-2028`** (default), **`dora`**, and **`nist-8547`**, plus opt-i
 
 ## Open-Core Model & Roadmap
 
-The core CLI (`lookapqc`), MCP server (`lookapqc-mcp`), all extractors, rules `LPQC001`–`LPQC012`, codemods, AST/schema slicer, and pre-PR `verify_sandbox` engine are open source under Apache-2.0. See [`ROADMAP.md`](./ROADMAP.md) for post-v0.1.0 milestones (multi-repo fleet CBOM aggregation, FIPS 140-3 evidence packs, and extended Java/Rust/C# AST extractors).
+The core CLI (`lookapqc`), MCP server (`lookapqc-mcp`), all extractors, rules `LPQC001`–`LPQC013`, codemods, AST/schema slicer, and pre-PR `verify_sandbox` engine are open source under Apache-2.0. See [`ROADMAP.md`](./ROADMAP.md) for post-v0.1.0 milestones (multi-repo fleet CBOM aggregation, FIPS 140-3 evidence packs, and extended Java/Rust/C# AST extractors).
 
 ## Documentation
 
