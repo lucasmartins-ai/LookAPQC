@@ -5,6 +5,7 @@ pub mod engines;
 pub mod error;
 pub mod extractors;
 pub mod model;
+pub mod renderers;
 pub mod walker;
 
 pub use config::{
