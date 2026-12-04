@@ -2,6 +2,7 @@ pub mod cargo;
 pub mod go;
 pub mod npm;
 pub mod python;
+pub mod xml;
 
 use crate::model::{DiagnosticKind, FactStore, ScanDiagnostic};
 
