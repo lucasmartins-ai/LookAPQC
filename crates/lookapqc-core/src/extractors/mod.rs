@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod caddy;
 pub mod envoy;
+pub mod manifests;
 pub mod nginx;
 pub mod openssh;
 pub mod pem;
@@ -45,8 +46,11 @@ pub fn extract_file_with_overrides(
     };
 
     match file.kind {
-        FileKind::RuntimeManifest | FileKind::Dockerfile => {
+        FileKind::Dockerfile => {
             runtime::extract(&file.rel_path, bytes, file.kind, &mut store);
+        }
+        FileKind::RuntimeManifest => {
+            manifests::extract(&file.rel_path, bytes, &mut store);
         }
         FileKind::NginxConf => {
             nginx::extract_with_overrides(repo_root, &file.rel_path, bytes, overrides, &mut store);
