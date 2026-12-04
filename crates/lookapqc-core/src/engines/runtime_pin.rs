@@ -22,6 +22,9 @@ pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
     let openssl_status = resolve_openssl_status(&store.runtimes);
     let go_status = resolve_go_status(&store.runtimes);
     let openssh_status = resolve_openssh_status(&store.runtimes, &openssl_status);
+    let envoy_status = resolve_envoy_status(&store.runtimes);
+    let caddy_status = resolve_caddy_status(&store.runtimes, &go_status);
+
     for proxy in &store.proxies {
         match proxy.system {
             ProxySystem::Nginx => {
@@ -29,6 +32,15 @@ pub fn evaluate(store: &FactStore, target_dsa: TargetDsa) -> RuntimePinOutput {
             }
             ProxySystem::OpenSsh => {
                 evaluate_openssh_proxy(proxy, &openssh_status, &mut out);
+            }
+            ProxySystem::Envoy => {
+                evaluate_envoy_proxy(proxy, &envoy_status, &mut out);
+            }
+            ProxySystem::Caddy => {
+                evaluate_caddy_proxy(proxy, &caddy_status, &mut out);
+            }
+            ProxySystem::CloudTlsPolicy => {
+                evaluate_cloud_tls_policy(proxy, &mut out);
             }
         }
     }
@@ -152,6 +164,48 @@ fn resolve_openssh_status(
         }
     }
     openssl_status.clone()
+}
+
+fn resolve_envoy_status(runtimes: &[RuntimeFact]) -> RuntimeStatus {
+    let items: Vec<&RuntimeFact> = runtimes
+        .iter()
+        .filter(|r| r.kind == RuntimeKind::EnvoyRuntime)
+        .collect();
+    let ordered = items
+        .iter()
+        .filter(|r| r.is_final_stage)
+        .chain(items.iter().filter(|r| !r.is_final_stage));
+    for rt in ordered {
+        let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
+        if let Some((maj, min)) = parse_major_minor(tag) {
+            if (maj, min) >= (1, 33) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+    RuntimeStatus::Unknown
+}
+
+fn resolve_caddy_status(runtimes: &[RuntimeFact], go_status: &RuntimeStatus) -> RuntimeStatus {
+    let items: Vec<&RuntimeFact> = runtimes
+        .iter()
+        .filter(|r| r.kind == RuntimeKind::CaddyRuntime)
+        .collect();
+    let ordered = items
+        .iter()
+        .filter(|r| r.is_final_stage)
+        .chain(items.iter().filter(|r| !r.is_final_stage));
+    for rt in ordered {
+        let tag = rt.version_raw.split(':').nth(1).unwrap_or(&rt.version_raw);
+        if let Some((maj, min)) = parse_major_minor(tag) {
+            if (maj, min) >= (2, 10) {
+                return RuntimeStatus::Compatible(rt.span.clone());
+            }
+            return RuntimeStatus::Legacy(rt.span.clone());
+        }
+    }
+    go_status.clone()
 }
 
 fn parse_major_minor(raw: &str) -> Option<(u32, u32)> {
@@ -289,6 +343,251 @@ fn evaluate_nginx_proxy(
             );
         }
         _ => {}
+    }
+}
+
+fn evaluate_envoy_proxy(
+    proxy: &ProxyFact,
+    envoy_status: &RuntimeStatus,
+    out: &mut RuntimePinOutput,
+) {
+    match proxy.directive {
+        ProxyDirective::TlsMinVersion => {
+            if proxy.values.iter().any(|v| {
+                let l = v.to_ascii_lowercase();
+                l == "tlsv1_0" || l == "tlsv1_1" || l == "tlsv1"
+            }) {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC002".to_string(),
+                    severity: Severity::Critical,
+                    threat_class: ThreatClass::HygieneObsolete,
+                    readiness: ReadinessStatus::BlockedByPin,
+                    primary: proxy.span.clone(),
+                    related: vec![],
+                    current_alg: proxy.values.join(" "),
+                    target_alg: "TLSv1_3".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action:
+                        "Remove deprecated TLSv1_0/TLSv1_1 minimum version from Envoy tls_params."
+                            .to_string(),
+                });
+            }
+        }
+        ProxyDirective::TlsMaxVersion => {
+            if proxy.values.iter().any(|v| {
+                matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "tlsv1_0" | "tlsv1_1" | "tlsv1_2"
+                )
+            }) {
+                let before_len = out.findings.len();
+                emit_tls_pin_or_runtime(
+                    proxy.span.clone(),
+                    proxy.values.join(" "),
+                    "TLSv1_3 (X25519MLKEM768)",
+                    "Raise Envoy tls_maximum_protocol_version to TLSv1_3 and configure X25519MLKEM768.",
+                    "Upgrade Envoy to v1.33+ (BoringSSL ML-KEM) before enabling TLSv1_3/X25519MLKEM768.",
+                    envoy_status,
+                    out,
+                );
+                for f in &mut out.findings[before_len..] {
+                    f.safe_to_codemod = false;
+                }
+            }
+        }
+        ProxyDirective::EcdhCurves => {
+            let joined = proxy.values.join(":");
+            if joined.to_ascii_uppercase().contains("MLKEM") {
+                out.assets.push(make_asset(
+                    "envoy-ecdh-curves",
+                    &joined,
+                    "algorithm",
+                    Some("kem"),
+                    Some(&joined),
+                    None,
+                    Some(3),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    proxy.span.clone(),
+                ));
+                return;
+            }
+            let before_len = out.findings.len();
+            emit_tls_pin_or_runtime(
+                proxy.span.clone(),
+                joined,
+                "X25519MLKEM768",
+                "Update Envoy tls_params.ecdh_curves to include X25519MLKEM768 with classical fallback.",
+                "Upgrade Envoy to v1.33+ (BoringSSL ML-KEM) before updating ecdh_curves.",
+                envoy_status,
+                out,
+            );
+            for f in &mut out.findings[before_len..] {
+                f.safe_to_codemod = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn evaluate_caddy_proxy(
+    proxy: &ProxyFact,
+    caddy_status: &RuntimeStatus,
+    out: &mut RuntimePinOutput,
+) {
+    match proxy.directive {
+        ProxyDirective::TlsMinVersion => {
+            let has_legacy = proxy.values.iter().any(|v| {
+                matches!(
+                    v.to_ascii_lowercase().as_str(),
+                    "ssl3" | "tls1.0" | "tls1.1"
+                )
+            });
+            if has_legacy {
+                out.findings.push(Finding {
+                    id: String::new(),
+                    rule: "LPQC002".to_string(),
+                    severity: Severity::Critical,
+                    threat_class: ThreatClass::HygieneObsolete,
+                    readiness: ReadinessStatus::BlockedByPin,
+                    primary: proxy.span.clone(),
+                    related: vec![],
+                    current_alg: proxy.values.join(" "),
+                    target_alg: "tls1.3".to_string(),
+                    size_budget: None,
+                    safe_to_codemod: false,
+                    mosca_urgent: false,
+                    action: "Remove legacy tls1.0/tls1.1 protocols from Caddyfile `tls` block."
+                        .to_string(),
+                });
+            }
+            let max_capped_12 = proxy.values.len() >= 2
+                && proxy
+                    .values
+                    .last()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("tls1.2"));
+            if max_capped_12 {
+                let before_len = out.findings.len();
+                emit_tls_pin_or_runtime(
+                    proxy.span.clone(),
+                    proxy.values.join(" "),
+                    "tls1.3 (x25519mlkem768)",
+                    "Allow tls1.3 in Caddyfile `tls { protocols ... }` so Caddy 2.10+ negotiates x25519mlkem768.",
+                    "Upgrade Caddy to 2.10+ (Go 1.24+) and allow tls1.3.",
+                    caddy_status,
+                    out,
+                );
+                for f in &mut out.findings[before_len..] {
+                    f.safe_to_codemod = false;
+                }
+            }
+        }
+        ProxyDirective::EcdhCurves => {
+            let joined = proxy.values.join(" ");
+            if joined.to_ascii_uppercase().contains("MLKEM") {
+                out.assets.push(make_asset(
+                    "caddy-tls-curves",
+                    &joined,
+                    "algorithm",
+                    Some("kem"),
+                    Some(&joined),
+                    None,
+                    Some(3),
+                    None,
+                    ReadinessStatus::QuantumSafe,
+                    ThreatClass::HndlConfidentiality,
+                    false,
+                    proxy.span.clone(),
+                ));
+                return;
+            }
+            let before_len = out.findings.len();
+            emit_tls_pin_or_runtime(
+                proxy.span.clone(),
+                joined,
+                "x25519mlkem768",
+                "Remove classical `curves` pin or include `x25519mlkem768` in Caddyfile `tls` block.",
+                "Upgrade Caddy to 2.10+ (Go 1.24+) before configuring PQC curves.",
+                caddy_status,
+                out,
+            );
+            for f in &mut out.findings[before_len..] {
+                f.safe_to_codemod = false;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn evaluate_cloud_tls_policy(proxy: &ProxyFact, out: &mut RuntimePinOutput) {
+    let joined = proxy.values.join(" ");
+    let upper = joined.to_ascii_uppercase();
+    if upper.contains("-PQ-") || upper.contains("MLKEM") {
+        out.assets.push(make_asset(
+            "cloud-tls-policy",
+            &joined,
+            "protocol",
+            Some("kem"),
+            Some(&joined),
+            None,
+            Some(3),
+            None,
+            ReadinessStatus::QuantumSafe,
+            ThreatClass::HndlConfidentiality,
+            false,
+            proxy.span.clone(),
+        ));
+        return;
+    }
+
+    let is_legacy = upper.contains("2016")
+        || upper.contains("TLS_1_0")
+        || upper.contains("TLS_1_1")
+        || upper == "TLSV1"
+        || upper == "1.0"
+        || upper == "1.1"
+        || upper.contains("TLSV1_2016");
+
+    if is_legacy {
+        out.findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC002".to_string(),
+            severity: Severity::Critical,
+            threat_class: ThreatClass::HygieneObsolete,
+            readiness: ReadinessStatus::BlockedByPin,
+            primary: proxy.span.clone(),
+            related: vec![],
+            current_alg: joined,
+            target_alg: "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ".to_string(),
+            size_budget: None,
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action:
+                "Replace legacy TLS 1.0/1.1 cloud listener policy with a TLS 1.3 PQ-enabled policy."
+                    .to_string(),
+        });
+    } else {
+        out.findings.push(Finding {
+            id: String::new(),
+            rule: "LPQC003".to_string(),
+            severity: Severity::High,
+            threat_class: ThreatClass::HndlConfidentiality,
+            readiness: ReadinessStatus::BlockedByPin,
+            primary: proxy.span.clone(),
+            related: vec![],
+            current_alg: joined,
+            target_alg: "ELBSecurityPolicy-TLS13-1-2-PQ-2025-07 / TLS 1.3 PQ".to_string(),
+            size_budget: None,
+            safe_to_codemod: false,
+            mosca_urgent: false,
+            action: "Update managed cloud TLS policy in Terraform to a PQ-enabled TLS 1.3 policy (e.g. `ELBSecurityPolicy-TLS13-1-2-PQ-2025-07`)."
+                .to_string(),
+        });
     }
 }
 

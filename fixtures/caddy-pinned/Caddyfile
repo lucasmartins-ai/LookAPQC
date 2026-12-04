@@ -1,0 +1,7 @@
+app.example.com {
+  tls {
+    protocols tls1.2 tls1.3
+    curves x25519 secp256r1
+  }
+  respond "ok" 200
+}

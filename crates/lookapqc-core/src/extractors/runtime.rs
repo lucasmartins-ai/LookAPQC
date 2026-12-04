@@ -75,13 +75,24 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
             if let Some(raw_img) = image_token {
                 let resolved = substitute_args(raw_img, &args);
                 let normalized = strip_registry_and_digest(&resolved);
+                let span = SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32);
+                if let Some((rt_kind, rt_name)) = detect_proxy_image_runtime(&normalized) {
+                    stage_facts.push(RuntimeFact {
+                        kind: rt_kind,
+                        name: rt_name.to_string(),
+                        version_raw: normalized.clone(),
+                        confidence: RuntimeConfidence::InferredFromBaseImage,
+                        is_final_stage: false,
+                        span: span.clone(),
+                    });
+                }
                 stage_facts.push(RuntimeFact {
                     kind: RuntimeKind::OsBaseImage,
                     name: normalized.clone(),
                     version_raw: resolved,
                     confidence: RuntimeConfidence::InferredFromBaseImage,
                     is_final_stage: false,
-                    span: SourceSpan::new(rel_path, line_num, line_num, 1, trimmed.len() as u32),
+                    span,
                 });
             }
         } else if instr.eq_ignore_ascii_case("RUN")
@@ -98,8 +109,16 @@ fn parse_dockerfile(rel_path: &str, text: &str, store: &mut FactStore) {
         }
     }
 
-    if let Some(last) = stage_facts.last_mut() {
-        last.is_final_stage = true;
+    if let Some(last_span) = stage_facts
+        .iter()
+        .rfind(|f| f.kind == RuntimeKind::OsBaseImage)
+        .map(|f| f.span.clone())
+    {
+        for fact in &mut stage_facts {
+            if fact.span == last_span {
+                fact.is_final_stage = true;
+            }
+        }
     }
     store.runtimes.extend(stage_facts);
     store.runtimes.extend(openssl_hints);
@@ -151,6 +170,20 @@ fn strip_registry_and_digest(image: &str) -> String {
     let without_digest = image.split('@').next().unwrap_or(image);
     let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
     last_segment.to_ascii_lowercase()
+}
+
+fn detect_proxy_image_runtime(normalized_image: &str) -> Option<(RuntimeKind, &'static str)> {
+    let base = normalized_image
+        .split(':')
+        .next()
+        .unwrap_or(normalized_image);
+    if base == "envoy" {
+        Some((RuntimeKind::EnvoyRuntime, "envoy"))
+    } else if base == "caddy" {
+        Some((RuntimeKind::CaddyRuntime, "caddy"))
+    } else {
+        None
+    }
 }
 
 fn extract_openssl_run_hint(run_line: &str) -> Option<String> {

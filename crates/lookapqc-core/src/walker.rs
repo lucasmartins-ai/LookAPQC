@@ -17,6 +17,9 @@ pub enum FileKind {
     Dockerfile,
     NginxConf,
     SshdConfig,
+    EnvoyConf,
+    Caddyfile,
+    TerraformHcl,
     PemOrCert,
     DerCert,
     SshPublicKey,
@@ -78,9 +81,10 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
         .hidden(false)
         .add_custom_ignore_filename(".lookapqcignore")
         .filter_entry(|entry| {
-            let is_git_dir =
-                entry.file_name() == ".git" && entry.file_type().is_some_and(|ft| ft.is_dir());
-            !is_git_dir
+            let name = entry.file_name();
+            let is_skipped_dir = (name == ".git" || name == ".terraform")
+                && entry.file_type().is_some_and(|ft| ft.is_dir());
+            !is_skipped_dir
         });
 
     for result in builder.build() {
@@ -287,6 +291,22 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
         || (lower_path.contains("sshd_config.d/") && lower_name.ends_with(".conf"))
     {
         return Some(FileKind::SshdConfig);
+    }
+    if lower_name == "envoy.yaml"
+        || lower_name == "envoy.yml"
+        || ((lower_path.contains("/envoy/") || lower_path.starts_with("envoy/"))
+            && (lower_name.ends_with(".yaml") || lower_name.ends_with(".yml")))
+    {
+        return Some(FileKind::EnvoyConf);
+    }
+    if lower_name == "caddyfile"
+        || lower_name.starts_with("caddyfile.")
+        || lower_name.ends_with(".caddy")
+    {
+        return Some(FileKind::Caddyfile);
+    }
+    if lower_name.ends_with(".tf") {
+        return Some(FileKind::TerraformHcl);
     }
     if matches!(
         file_name,

@@ -11,6 +11,8 @@ pub enum RuntimeKind {
     OpenSshRuntime,
     NodeRuntime,
     PythonRuntime,
+    EnvoyRuntime,
+    CaddyRuntime,
     PackageDependency,
 }
 
@@ -39,6 +41,9 @@ pub struct RuntimeFact {
 pub enum ProxySystem {
     Nginx,
     OpenSsh,
+    Envoy,
+    Caddy,
+    CloudTlsPolicy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -53,6 +58,11 @@ pub enum ProxyDirective {
     HostKeyAlgorithms,
     PubkeyAcceptedAlgorithms,
     Ciphers,
+    EcdhCurves,
+    TlsMinVersion,
+    TlsMaxVersion,
+    CloudSecurityPolicy,
+    MaxRequestHeadersKb,
 }
 
 /// Effective reverse-proxy or SSH daemon directive with inherited scope path.

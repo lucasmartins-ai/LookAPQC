@@ -302,8 +302,25 @@ fn extract_surface_slice(rel_path: &str, text: &str, target_line: u32) -> Extrac
         if let Some(res) = extract_sql_statement_slice(text, target_line) {
             return res;
         }
-    } else if lower.ends_with("nginx.conf") || lower.ends_with(".conf") {
+    } else if lower.ends_with("nginx.conf")
+        || lower.ends_with(".conf")
+        || lower.ends_with("caddyfile")
+        || lower.contains("caddyfile.")
+        || lower.ends_with(".caddy")
+    {
         if let Some(res) = extract_brace_block_slice(text, target_line) {
+            return res;
+        }
+    } else if lower.ends_with(".tf") {
+        if let Some(res) = extract_terraform_resource_slice(text, target_line) {
+            return res;
+        }
+    } else if lower.ends_with("envoy.yaml")
+        || lower.ends_with("envoy.yml")
+        || lower.contains("/envoy/")
+        || lower.starts_with("envoy/")
+    {
+        if let Some(res) = extract_yaml_subtree_slice(text, target_line) {
             return res;
         }
     } else if lower.ends_with("sshd_config") {
@@ -753,6 +770,89 @@ fn extract_sshd_slice(text: &str, target_line: u32) -> ExtractedRaw {
         local_constants: Vec::new(),
         code: slice_lines_inclusive(text, s1, e1),
     }
+}
+
+fn extract_terraform_resource_slice(text: &str, target_line: u32) -> Option<ExtractedRaw> {
+    let lines: Vec<&str> = text.lines().collect();
+    let target_idx = target_line.checked_sub(1)? as usize;
+    if target_idx >= lines.len() {
+        return None;
+    }
+
+    let mut depth: isize = 0;
+    let mut resource_start: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if depth == 0 && trimmed.starts_with("resource ") && trimmed.contains('{') {
+            resource_start = Some(i);
+        }
+        let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
+        let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+        depth += opens - closes;
+
+        if depth <= 0 {
+            depth = 0;
+            if let Some(start_idx) = resource_start.take()
+                && target_idx >= start_idx
+                && target_idx <= i
+            {
+                let s1 = (start_idx + 1) as u32;
+                let e1 = (i + 1) as u32;
+                return Some(ExtractedRaw {
+                    range: SliceRange {
+                        start_line: s1,
+                        end_line: e1,
+                    },
+                    imports: Vec::new(),
+                    local_constants: Vec::new(),
+                    code: slice_lines_inclusive(text, s1, e1),
+                });
+            }
+        }
+    }
+    extract_brace_block_slice(text, target_line)
+}
+
+fn extract_yaml_subtree_slice(text: &str, target_line: u32) -> Option<ExtractedRaw> {
+    let lines: Vec<&str> = text.lines().collect();
+    let idx = target_line.checked_sub(1)? as usize;
+    if idx >= lines.len() {
+        return None;
+    }
+    let anchor_idx = (0..=idx)
+        .rev()
+        .find(|&i| {
+            let t = lines[i].trim_start();
+            t.starts_with("tls_params:")
+                || t.starts_with("common_tls_context:")
+                || t.starts_with("http_connection_manager:")
+                || t.starts_with("transport_socket:")
+        })
+        .unwrap_or(idx);
+    let anchor_indent = lines[anchor_idx].len() - lines[anchor_idx].trim_start().len();
+    let mut end_idx = idx;
+    for (j, line) in lines.iter().enumerate().skip(anchor_idx + 1) {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - line.trim_start().len();
+        if indent <= anchor_indent && !t.starts_with('-') {
+            break;
+        }
+        end_idx = j;
+    }
+    let s1 = (anchor_idx + 1) as u32;
+    let e1 = (end_idx + 1).max(anchor_idx + 1) as u32;
+    Some(ExtractedRaw {
+        range: SliceRange {
+            start_line: s1,
+            end_line: e1,
+        },
+        imports: Vec::new(),
+        local_constants: Vec::new(),
+        code: slice_lines_inclusive(text, s1, e1),
+    })
 }
 
 fn extract_dockerfile_stage_slice(text: &str, target_line: u32) -> ExtractedRaw {

@@ -1,9 +1,12 @@
 pub mod ast;
+pub mod caddy;
+pub mod envoy;
 pub mod nginx;
 pub mod openssh;
 pub mod pem;
 pub mod runtime;
 pub mod schema;
+pub mod terraform;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -50,6 +53,15 @@ pub fn extract_file_with_overrides(
         }
         FileKind::SshdConfig => {
             openssh::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::EnvoyConf => {
+            envoy::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::Caddyfile => {
+            caddy::extract(&file.rel_path, bytes, &mut store);
+        }
+        FileKind::TerraformHcl => {
+            terraform::extract(&file.rel_path, bytes, &mut store);
         }
         FileKind::PemOrCert | FileKind::DerCert | FileKind::SshPublicKey => {
             pem::extract(&file.rel_path, bytes, file.kind, &mut store);

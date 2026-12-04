@@ -464,6 +464,27 @@ fn line_start_byte_offset(src: &str, one_based_line: u32) -> Option<usize> {
     None
 }
 
+/// Runs external syntax verification (`gofmt -e`, `sshd -t`, `nginx -t` without `load_module`)
+/// inside an isolated temporary staging copy of `repo_root` without mutating disk.
+pub fn verify_repo_tools_staged(
+    repo_root: &Path,
+    rel_paths: &[String],
+) -> Result<Vec<ToolCheckResult>, RemediateError> {
+    let mut patches: Vec<FilePatch> = Vec::new();
+    for rel in rel_paths {
+        patches.push(FilePatch {
+            path: rel.clone(),
+            finding_ids: Vec::new(),
+            edits: Vec::new(),
+            unified_diff: String::new(),
+        });
+    }
+    if patches.is_empty() {
+        return Ok(Vec::new());
+    }
+    run_staged_tool_checks(repo_root, &BTreeMap::new(), &patches)
+}
+
 fn run_staged_tool_checks(
     repo_root: &Path,
     patched_contents: &BTreeMap<String, String>,

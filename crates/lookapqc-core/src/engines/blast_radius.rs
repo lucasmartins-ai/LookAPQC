@@ -77,12 +77,17 @@ fn check_client_hello_mtu_mss(
 ) {
     let mut tls_spans: Vec<SourceSpan> = Vec::new();
     for p in &store.proxies {
-        if p.system == ProxySystem::Nginx
-            && matches!(
-                p.directive,
-                ProxyDirective::SslProtocols | ProxyDirective::SslEcdhCurve
-            )
-        {
+        if (matches!(
+            p.system,
+            ProxySystem::Nginx | ProxySystem::Envoy | ProxySystem::Caddy
+        ) && matches!(
+            p.directive,
+            ProxyDirective::SslProtocols
+                | ProxyDirective::SslEcdhCurve
+                | ProxyDirective::EcdhCurves
+                | ProxyDirective::TlsMinVersion
+                | ProxyDirective::TlsMaxVersion
+        )) {
             tls_spans.push(p.span.clone());
         }
     }
@@ -215,6 +220,18 @@ fn check_http_jwt_header_budget(
             .iter()
             .any(|r| r.kind == RuntimeKind::NodeRuntime);
 
+    let envoy_headers: Vec<&crate::model::ProxyFact> = store
+        .proxies
+        .iter()
+        .filter(|p| {
+            p.system == ProxySystem::Envoy && p.directive == ProxyDirective::MaxRequestHeadersKb
+        })
+        .collect();
+    let envoy_limit = envoy_headers
+        .iter()
+        .filter_map(|p| p.effective_header_limit_bytes)
+        .min();
+
     let (limit_bytes, mut related_spans) = if let Some(limit) = nginx_limit {
         let proxy_spans: Vec<SourceSpan> = store
             .proxies
@@ -226,6 +243,9 @@ fn check_http_jwt_header_budget(
             })
             .map(|p| p.span.clone())
             .collect();
+        (limit, proxy_spans)
+    } else if let Some(limit) = envoy_limit {
+        let proxy_spans: Vec<SourceSpan> = envoy_headers.iter().map(|p| p.span.clone()).collect();
         (limit, proxy_spans)
     } else if has_node_jwt {
         (NODE_DEFAULT_HEADER_BYTES, vec![])
