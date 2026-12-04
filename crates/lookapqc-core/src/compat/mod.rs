@@ -6,9 +6,12 @@
 //! URL and a `last_verified` date.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::config::CompatConfig;
 use crate::error::CoreError;
 
 /// Embedded database files, in a fixed order so loading is deterministic.
@@ -34,6 +37,38 @@ const EMBEDDED_FILES: &[(&str, &str)] = &[
 ];
 
 const SUPPORTED_SCHEMA: u32 = 1;
+
+/// Largest override file accepted; the embedded files are a few KB each.
+const MAX_OVERRIDE_FILE_BYTES: u64 = 1_048_576;
+
+/// Resolves `[compat] db_dir` against `root` and canonicalizes it. Refuses a symlink or
+/// anything that is not a directory.
+pub fn resolve_db_dir(root: &Path, db_dir: &str) -> Result<PathBuf, CoreError> {
+    let raw = db_dir.trim();
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(invalid(db_dir, "db_dir must be a non-empty path"));
+    }
+    let candidate = Path::new(raw);
+    let joined = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        root.join(candidate)
+    };
+    let meta = fs::symlink_metadata(&joined).map_err(|source| CoreError::IoError {
+        path: joined.clone(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(invalid(raw, "db_dir must not be a symlink"));
+    }
+    if !meta.is_dir() {
+        return Err(invalid(raw, "db_dir must be a directory"));
+    }
+    fs::canonicalize(&joined).map_err(|source| CoreError::IoError {
+        path: joined,
+        source,
+    })
+}
 
 /// Component whose behavior a database entry describes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
@@ -312,6 +347,100 @@ fn is_iso_date(raw: &str) -> bool {
 }
 
 impl CompatDb {
+    /// Loads the embedded database and applies the `[compat] db_dir` override, if configured.
+    pub fn load(root: &Path, config: &CompatConfig) -> Result<Self, CoreError> {
+        let mut db = Self::load_embedded()?;
+        if let Some(dir) = config.db_dir.as_deref() {
+            let dir = resolve_db_dir(root, dir)?;
+            db.apply_override_dir(&dir)?;
+        }
+        Ok(db)
+    }
+
+    /// Merges every `*.toml` file of `dir` (sorted by name, non-recursive) by `id`: an override
+    /// entry replaces the embedded entry with the same `id` or adds a new one.
+    fn apply_override_dir(&mut self, dir: &Path) -> Result<(), CoreError> {
+        let io_err = |path: &Path, source| CoreError::IoError {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut files = Vec::new();
+        for item in fs::read_dir(dir).map_err(|e| io_err(dir, e))? {
+            let item = item.map_err(|e| io_err(dir, e))?;
+            let path = item.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("toml") {
+                continue;
+            }
+            files.push(path);
+        }
+        files.sort();
+        if files.is_empty() {
+            return Err(invalid(
+                &dir.display().to_string(),
+                "override directory contains no .toml files",
+            ));
+        }
+
+        let mut override_ids = BTreeSet::new();
+        for path in files {
+            let label = path.display().to_string();
+            let meta = fs::symlink_metadata(&path).map_err(|e| io_err(&path, e))?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(invalid(
+                    &label,
+                    "override file must be a regular file, not a symlink",
+                ));
+            }
+            if meta.len() > MAX_OVERRIDE_FILE_BYTES {
+                return Err(invalid(
+                    &label,
+                    format!("override file exceeds {MAX_OVERRIDE_FILE_BYTES} bytes"),
+                ));
+            }
+            let bytes = fs::read(&path).map_err(|e| io_err(&path, e))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| invalid(&label, "override file is not valid UTF-8"))?;
+            let parsed = parse_file(&label, &text)?;
+
+            for entry in parsed.entries {
+                if !override_ids.insert(entry.id.clone()) {
+                    return Err(invalid(
+                        &label,
+                        format!("duplicate override id `{}`", entry.id),
+                    ));
+                }
+                if self.images.iter().any(|i| i.id == entry.id) {
+                    return Err(invalid(
+                        &label,
+                        format!("id `{}` is an image, not an entry", entry.id),
+                    ));
+                }
+                self.entries.insert(entry.id.clone(), entry);
+            }
+            for image in parsed.images {
+                if !override_ids.insert(image.id.clone()) {
+                    return Err(invalid(
+                        &label,
+                        format!("duplicate override id `{}`", image.id),
+                    ));
+                }
+                if self.entries.contains_key(&image.id) {
+                    return Err(invalid(
+                        &label,
+                        format!("id `{}` is an entry, not an image", image.id),
+                    ));
+                }
+                match self.images.iter_mut().find(|i| i.id == image.id) {
+                    Some(existing) => *existing = image,
+                    None => self.images.push(image),
+                }
+            }
+        }
+
+        self.overridden = true;
+        self.check_unique_boundaries()
+    }
+
     /// Loads and validates the database embedded in the binary.
     pub fn load_embedded() -> Result<Self, CoreError> {
         Self::from_files(EMBEDDED_FILES.iter().copied())
@@ -638,6 +767,129 @@ last_verified = "2026-12-04"
             ("b.toml", other_version.as_str()),
         ]));
         assert!(msg.contains("db_version"), "{msg}");
+    }
+
+    fn override_dir(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("compat-overrides")).unwrap();
+        for (name, text) in files {
+            fs::write(root.path().join("compat-overrides").join(name), text).unwrap();
+        }
+        root
+    }
+
+    fn cfg(dir: &str) -> CompatConfig {
+        CompatConfig {
+            db_dir: Some(dir.to_string()),
+        }
+    }
+
+    #[test]
+    fn no_override_matches_embedded() {
+        let root = tempfile::tempdir().unwrap();
+        let db = CompatDb::load(root.path(), &CompatConfig::default()).unwrap();
+        assert_eq!(db, CompatDb::load_embedded().unwrap());
+        assert!(!db.is_overridden());
+    }
+
+    #[test]
+    fn override_replaces_by_id_and_adds_new_entries() {
+        let text = r#"
+schema = 1
+
+[[entry]]
+id = "openssl-hybrid-kex-default"
+owner = "openssl"
+compatible_from = "3.6"
+default_behavior = "pinned higher by the operator"
+source = "https://example.org/internal-openssl-policy"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "corp-base"
+patterns = ["registry.corp/base:"]
+os_family = "debian"
+openssl = "3.6"
+source = "https://example.org/corp-base"
+last_verified = "2026-12-04"
+
+[[image]]
+id = "alpine-3.22"
+patterns = ["alpine:3.22", "alpine3.22"]
+os_family = "alpine"
+openssl = "3.4"
+source = "https://example.org/alpine"
+last_verified = "2026-12-04"
+"#;
+        let root = override_dir(&[("10-corp.toml", text), ("README.md", "ignored")]);
+        let db = CompatDb::load(root.path(), &cfg("compat-overrides")).unwrap();
+        let embedded = CompatDb::load_embedded().unwrap();
+
+        assert!(db.is_overridden());
+        assert_eq!(db.db_version(), embedded.db_version());
+        assert_eq!(db.boundary(CompatOwner::OpenSsl), Some((3, 6)));
+        assert_eq!(db.boundary(CompatOwner::GoTls), Some((1, 24)));
+        assert_eq!(db.entries().count(), embedded.entries().count());
+        assert_eq!(db.images().len(), embedded.images().len() + 1);
+        assert_eq!(
+            db.openssl_image_is_modern("registry.corp/base:1"),
+            Some(true)
+        );
+        assert_eq!(db.openssl_image_is_modern("alpine:3.22"), Some(false));
+        // Replacement keeps the original position.
+        let pos = |d: &CompatDb| d.images().iter().position(|i| i.id == "alpine-3.22");
+        assert_eq!(pos(&db), pos(&embedded));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_db_dir_and_files_are_refused() {
+        let root = override_dir(&[("a.toml", VALID_ENTRY)]);
+        std::os::unix::fs::symlink(
+            root.path().join("compat-overrides"),
+            root.path().join("linked"),
+        )
+        .unwrap();
+        let msg = err_message(CompatDb::load(root.path(), &cfg("linked")));
+        assert!(msg.contains("symlink"), "{msg}");
+
+        let other = tempfile::tempdir().unwrap();
+        fs::write(other.path().join("x.toml"), VALID_ENTRY).unwrap();
+        let root2 = override_dir(&[]);
+        std::os::unix::fs::symlink(
+            other.path().join("x.toml"),
+            root2.path().join("compat-overrides/x.toml"),
+        )
+        .unwrap();
+        let msg = err_message(CompatDb::load(root2.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("symlink"), "{msg}");
+    }
+
+    #[test]
+    fn override_refusals_are_errors_never_silent() {
+        let root = override_dir(&[]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("no .toml files"), "{msg}");
+
+        let missing = tempfile::tempdir().unwrap();
+        assert!(CompatDb::load(missing.path(), &cfg("nope")).is_err());
+
+        let root = override_dir(&[("a.toml", "schema = 1\n[[entry]\nid=")]);
+        assert!(CompatDb::load(root.path(), &cfg("compat-overrides")).is_err());
+
+        let root = override_dir(&[("a.toml", VALID_ENTRY), ("b.toml", VALID_ENTRY)]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("duplicate override id"), "{msg}");
+
+        let second_boundary = VALID_ENTRY.replace("openssl-hybrid-kex-default", "corp-openssl");
+        let root = override_dir(&[("a.toml", second_boundary.as_str())]);
+        let msg = err_message(CompatDb::load(root.path(), &cfg("compat-overrides")));
+        assert!(msg.contains("two version boundaries"), "{msg}");
+
+        let file_root = tempfile::tempdir().unwrap();
+        fs::write(file_root.path().join("f"), "").unwrap();
+        let msg = err_message(CompatDb::load(file_root.path(), &cfg("f")));
+        assert!(msg.contains("directory"), "{msg}");
     }
 
     #[test]

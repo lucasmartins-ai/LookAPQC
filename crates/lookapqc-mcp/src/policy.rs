@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use lookapqc_core::LookapqcConfig;
 use lookapqc_verify::ProbePolicy;
 use thiserror::Error;
 
@@ -189,5 +190,76 @@ impl McpServerPolicy {
             });
         }
         Ok(canon)
+    }
+
+    /// Refuses a `[compat] db_dir` override that resolves outside the confined workspace root.
+    /// `load_and_merge` has already canonicalized the path and refused symlinks.
+    pub fn confine_compat_db_dir(&self, config: &LookapqcConfig) -> Result<(), McpPolicyError> {
+        let Some(raw) = config.compat.db_dir.as_deref() else {
+            return Ok(());
+        };
+        let canon = fs::canonicalize(raw).map_err(|source| McpPolicyError::Io {
+            path: PathBuf::from(raw),
+            source,
+        })?;
+        if canon.as_path() != Path::new(raw) || !canon.starts_with(&self.workspace_root) {
+            return Err(McpPolicyError::WorkspaceEscape {
+                path: raw.to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lookapqc_core::CliOverrides;
+
+    fn policy(root: &Path) -> McpServerPolicy {
+        McpServerPolicy::new(root, false, ProbePolicy::default()).unwrap()
+    }
+
+    fn load(scan_root: &Path, db_dir: &str) -> LookapqcConfig {
+        fs::write(
+            scan_root.join("lookapqc.toml"),
+            format!("[compat]\ndb_dir = {db_dir:?}\n"),
+        )
+        .unwrap();
+        LookapqcConfig::load_and_merge(scan_root, None, &CliOverrides::default()).unwrap()
+    }
+
+    #[test]
+    fn compat_db_dir_inside_workspace_is_allowed() {
+        let ws = tempfile::tempdir().unwrap();
+        fs::create_dir(ws.path().join("overrides")).unwrap();
+        let cfg = load(ws.path(), "overrides");
+        assert!(policy(ws.path()).confine_compat_db_dir(&cfg).is_ok());
+        assert!(
+            policy(ws.path())
+                .confine_compat_db_dir(&LookapqcConfig::default())
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn compat_db_dir_outside_workspace_is_refused() {
+        let base = tempfile::tempdir().unwrap();
+        let ws = base.path().join("ws");
+        let outside = base.path().join("outside");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let relative = load(&ws, "../outside");
+        assert!(matches!(
+            policy(&ws).confine_compat_db_dir(&relative),
+            Err(McpPolicyError::WorkspaceEscape { .. })
+        ));
+
+        let absolute = load(&ws, outside.to_str().unwrap());
+        assert!(matches!(
+            policy(&ws).confine_compat_db_dir(&absolute),
+            Err(McpPolicyError::WorkspaceEscape { .. })
+        ));
     }
 }

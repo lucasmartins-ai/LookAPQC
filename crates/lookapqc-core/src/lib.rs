@@ -11,8 +11,8 @@ pub mod walker;
 
 pub use compat::{CompatDb, CompatOwner};
 pub use config::{
-    CliOverrides, LookapqcConfig, MoscaConfig, MoscaPathRule, NetworkConfig, PolicyConfig,
-    ScanConfig, ServiceScopeRule,
+    CliOverrides, CompatConfig, LookapqcConfig, MoscaConfig, MoscaPathRule, NetworkConfig,
+    PolicyConfig, ScanConfig, ServiceScopeRule,
 };
 pub use error::CoreError;
 pub use model::{
@@ -110,7 +110,7 @@ pub fn scan_repo_with_overrides(
     store.diagnostics.extend(walk_output.diagnostics);
     store.sort_canonical();
 
-    let db = CompatDb::load_embedded()?;
+    let db = CompatDb::load(root, &config.compat)?;
     engines::correlate(&store, config, &db, timestamp)
 }
 

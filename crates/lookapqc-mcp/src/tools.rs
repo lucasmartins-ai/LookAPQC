@@ -463,6 +463,9 @@ fn load_scoped_config(
     let cfg =
         LookapqcConfig::load_and_merge(Path::new(&target_dir), config_file.as_deref(), &overrides)
             .map_err(|e| ToolDispatchError::ToolExecutionError(e.to_string()))?;
+    policy
+        .confine_compat_db_dir(&cfg)
+        .map_err(|e| ToolDispatchError::ToolExecutionError(e.to_string()))?;
 
     Ok((target_dir, cfg))
 }

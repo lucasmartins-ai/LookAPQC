@@ -92,6 +92,15 @@ pub struct ServiceScopeRule {
     pub paths: Vec<String>,
 }
 
+/// `[compat]`: optional compatibility database override directory.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompatConfig {
+    /// Directory of `*.toml` files merged over the embedded database by `id` (relative paths
+    /// resolve against the scanned repository root). Must be a real directory, not a symlink.
+    pub db_dir: Option<String>,
+}
+
 /// Complete resolved configuration for a LookAPQC scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -101,6 +110,7 @@ pub struct LookapqcConfig {
     pub scan: ScanConfig,
     pub mosca: MoscaConfig,
     pub services: Vec<ServiceScopeRule>,
+    pub compat: CompatConfig,
 }
 
 /// Optional CLI overrides applied on top of `lookapqc.toml`.
@@ -195,6 +205,19 @@ impl LookapqcConfig {
             cfg.policy.cbom_spec = cbom_spec;
         }
 
+        // Pin the override directory to one canonical absolute path so every scan made with this
+        // config (including `verify` baseline snapshots in a temp dir) reads the same database.
+        if let Some(dir) = cfg.compat.db_dir.as_deref() {
+            let canonical = crate::compat::resolve_db_dir(root, dir)?;
+            let utf8 = canonical
+                .to_str()
+                .ok_or_else(|| CoreError::CompatDbInvalid {
+                    file: dir.to_string(),
+                    message: "db_dir must be valid UTF-8".to_string(),
+                })?;
+            cfg.compat.db_dir = Some(utf8.to_string());
+        }
+
         Ok(cfg)
     }
 
@@ -229,6 +252,10 @@ crqc_horizon_years = 10
 # [[services]]
 # name = "gateway"
 # paths = ["docker/gateway/**", "nginx/gateway/**"]
+
+# Optional compatibility database override (entries replace or extend the embedded DB by id)
+# [compat]
+# db_dir = "compat-overrides"
 "#
     }
 }
@@ -298,6 +325,39 @@ data_retention_years = 8
         assert_eq!(merged.network.mtu, 1400);
         assert_eq!(merged.scan.max_file_bytes, 1_000_000);
         assert_eq!(merged.mosca.data_retention_years, Some(8));
+    }
+
+    #[test]
+    fn compat_db_dir_parses_and_defaults_to_none() {
+        assert_eq!(LookapqcConfig::default().compat.db_dir, None);
+        let parsed: LookapqcConfig =
+            toml::from_str("[compat]\ndb_dir = \"compat-overrides\"\n").unwrap();
+        assert_eq!(parsed.compat.db_dir.as_deref(), Some("compat-overrides"));
+        assert!(toml::from_str::<LookapqcConfig>("[compat]\nbogus = 1\n").is_err());
+    }
+
+    #[test]
+    fn load_and_merge_canonicalizes_compat_db_dir_against_root() {
+        let dir = tempdir().unwrap();
+        fs::create_dir(dir.path().join("overrides")).unwrap();
+        fs::write(
+            dir.path().join("lookapqc.toml"),
+            "[compat]\ndb_dir = \"overrides\"\n",
+        )
+        .unwrap();
+        let cfg =
+            LookapqcConfig::load_and_merge(dir.path(), None, &CliOverrides::default()).unwrap();
+        let expected = fs::canonicalize(dir.path().join("overrides")).unwrap();
+        assert_eq!(cfg.compat.db_dir.as_deref(), expected.to_str());
+
+        fs::write(
+            dir.path().join("lookapqc.toml"),
+            "[compat]\ndb_dir = \"missing\"\n",
+        )
+        .unwrap();
+        assert!(
+            LookapqcConfig::load_and_merge(dir.path(), None, &CliOverrides::default()).is_err()
+        );
     }
 
     #[test]

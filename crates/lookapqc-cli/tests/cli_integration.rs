@@ -305,3 +305,51 @@ fn scan_supports_cbom_spec_1_6_and_detects_lpqc013_cookie_overflow() {
     let agent = String::from_utf8_lossy(&json_res.stdout);
     assert!(agent.contains("\"rule\": \"LPQC013\""));
 }
+
+#[test]
+fn scan_exits_2_on_invalid_compat_override_and_applies_a_valid_one() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("Dockerfile"), "FROM alpine:3.22\n").unwrap();
+    fs::write(
+        dir.path().join("nginx.conf"),
+        "http {\n  ssl_protocols TLSv1.3;\n  ssl_ecdh_curve prime256v1;\n}\n",
+    )
+    .unwrap();
+    fs::create_dir(dir.path().join("compat-overrides")).unwrap();
+    fs::write(
+        dir.path().join("lookapqc.toml"),
+        "[compat]\ndb_dir = \"compat-overrides\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        dir.path().join("compat-overrides/openssl.toml"),
+        "schema = 1\n[[entry]\nid = \"broken\"\n",
+    )
+    .unwrap();
+    let bad = Command::new(bin_path())
+        .arg("scan")
+        .arg(dir.path())
+        .env("NO_COLOR", "1")
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("compatibility database"));
+
+    fs::write(
+        dir.path().join("compat-overrides/openssl.toml"),
+        "schema = 1\n\n[[entry]]\nid = \"openssl-hybrid-kex-default\"\nowner = \"openssl\"\ncompatible_from = \"3.6\"\ndefault_behavior = \"operator pin\"\nsource = \"https://example.org/policy\"\nlast_verified = \"2026-12-04\"\n",
+    )
+    .unwrap();
+    let good = Command::new(bin_path())
+        .arg("scan")
+        .arg(dir.path())
+        .arg("--format")
+        .arg("agent-json")
+        .output()
+        .unwrap();
+    assert_eq!(good.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&good.stdout);
+    // alpine:3.22 ships OpenSSL 3.5, below the overridden 3.6 boundary.
+    assert!(stdout.contains("\"LPQC004\""), "{stdout}");
+}
