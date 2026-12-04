@@ -19,7 +19,7 @@ Runtimes shipped in 2025 and 2026 (**OpenSSL 3.5+**, **Go 1.24+**, **OpenSSH 9.9
    `ssl_ecdh_curve prime256v1;`, Go `tls.Config.CurvePreferences`, or OpenSSH `KexAlgorithms` pins disable hybrid PQC silently. Removing a pin or injecting `X25519MLKEM768` onto a Debian Bookworm container (`OpenSSL 3.0`) fails `nginx -t` at deploy time.
 2. **PQC signatures and keys overflow production byte budgets.**
    - `X25519MLKEM768` expands a TLS `ClientHello` to ~1,620 B, crossing the 1,460 B IPv4 TCP MSS and 1,500 B Ethernet MTU.
-   - `ML-DSA-65` signatures (3,309 B) expand JWT `Authorization: Bearer` headers to ~4.8 KB, overflowing default Nginx header buffers and truncating `VARCHAR(512)` database columns.
+   - `ML-DSA-65` signatures (3,309 B) expand JWT `Authorization: Bearer` headers and `Set-Cookie` payloads to ~4.8 KB, overflowing browser 4 KB cookie caps (RFC 6265), default Nginx header buffers, and `VARCHAR(512)` database columns.
    - `ML-DSA` certificate chains can exceed the 14,600 B TCP Initial Window 10 (IW10) threshold.
 3. **False urgency wastes engineering sprints.**
    Short-lived JWT signing is `ForgeLaterEphemeral`, rather than `HndlConfidentiality`, and 256-bit symmetric ciphers (`AES-256-GCM`, `ChaCha20-Poly1305`) already maintain a 128-bit post-quantum security margin under Grover's algorithm.
@@ -32,7 +32,7 @@ Every capability runs both as a local CLI command and as an MCP tool over `stdio
 
 | Command | MCP Tool | What It Does |
 | :--- | :--- | :--- |
-| `lookapqc scan` | `scan_cbom` | Single-pass static correlation across infra, schemas, certs, and ASTs (`terminal`, CycloneDX 1.7 CBOM, Compact Agent JSON, SARIF 2.1.0). |
+| `lookapqc scan` | `scan_cbom` | Single-pass static correlation across infra, schemas, certs, and ASTs (`terminal`, CycloneDX 1.6/1.7 CBOM, Compact Agent JSON, SARIF 2.1.0). |
 | `lookapqc plan` | `plan_migration` | Buckets findings into safe runtime-gated codemods, minimal-token agent refactors, and external blockers (`jsonwebtoken`, `PyJWT`, CA rotation). |
 | `lookapqc codemod` | `apply_codemod` | Applies surgical, atomic, anti-symlink edits for verified modern runtimes (`dry-run` by default; pass `--apply` to write). |
 | `lookapqc slice` | `get_refactor_slice` | Extracts minimal AST and schema blocks with redacted private keys and exact token savings metrics for AI coding agents. |
@@ -40,7 +40,7 @@ Every capability runs both as a local CLI command and as an MCP tool over `stdio
 
 ---
 
-## Measured Results (v0.1.0)
+## Measured Results
 
 All measurements below were captured locally on Apple Silicon from release builds and live network endpoints:
 
@@ -166,7 +166,7 @@ Policies: **`ncsc-2028`** (default), **`dora`**, and **`nist-8547`**, plus opt-i
 
 ## Open-Core Model & Roadmap
 
-The core CLI (`lookapqc`), MCP server (`lookapqc-mcp`), all extractors, rules `LPQC001`–`LPQC013`, codemods, AST/schema slicer, and pre-PR `verify_sandbox` engine are open source under Apache-2.0. See [`ROADMAP.md`](./ROADMAP.md) for post-v0.1.0 milestones (multi-repo fleet CBOM aggregation, FIPS 140-3 evidence packs, and extended Java/Rust/C# AST extractors).
+The core CLI (`lookapqc`), MCP server (`lookapqc-mcp`), all extractors, rules `LPQC001`–`LPQC013`, codemods, AST/schema slicer, and pre-PR `verify_sandbox` engine are open source under Apache-2.0. See [`ROADMAP.md`](./ROADMAP.md) for post-v0.2.0 milestones (multi-repo fleet CBOM aggregation, FIPS 140-3 evidence packs, and extended Java/Rust/C# AST extractors).
 
 ## Documentation
 

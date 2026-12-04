@@ -581,7 +581,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "lookapqc-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "lookapqc-codemod",
@@ -592,7 +592,7 @@ dependencies = [
 
 [[package]]
 name = "lookapqc-codemod"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lookapqc-core",
  "serde",
@@ -608,7 +608,7 @@ dependencies = [
 
 [[package]]
 name = "lookapqc-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "globset",
  "ignore",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "lookapqc-mcp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "lookapqc-codemod",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "lookapqc-verify"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lookapqc-codemod",
  "lookapqc-core",
