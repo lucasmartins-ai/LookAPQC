@@ -93,3 +93,70 @@ fn invalid_config_returns_exit_code_2() {
         .unwrap();
     assert_eq!(res.status.code(), Some(2));
 }
+
+#[test]
+fn accepts_documented_policy_names_and_rejects_shared_output_paths() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("app.py"), "x = 1\n").unwrap();
+
+    for policy in ["ncsc-2028", "dora", "nist-8547"] {
+        let res = Command::new(bin_path())
+            .arg("scan")
+            .arg(dir.path())
+            .arg("--policy")
+            .arg(policy)
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(0),
+            "expected exit 0 for --policy {policy}"
+        );
+    }
+
+    let out_dir = tempdir().unwrap();
+    let shared = out_dir.path().join("report.json");
+    let collision = Command::new(bin_path())
+        .arg("scan")
+        .arg(dir.path())
+        .arg("--out-sarif")
+        .arg(&shared)
+        .arg("--out-json")
+        .arg(&shared)
+        .output()
+        .unwrap();
+    assert_eq!(collision.status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn refuses_symlink_output_and_dangling_init_target() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("app.py"), "x = 1\n").unwrap();
+
+    let outside = tempdir().unwrap();
+    let victim = outside.path().join("victim.json");
+    fs::write(&victim, "keep-me").unwrap();
+
+    let symlink_out = dir.path().join("out.json");
+    std::os::unix::fs::symlink(&victim, &symlink_out).unwrap();
+
+    let res = Command::new(bin_path())
+        .arg("scan")
+        .arg(dir.path())
+        .arg("--out-json")
+        .arg(&symlink_out)
+        .output()
+        .unwrap();
+    assert_eq!(res.status.code(), Some(2));
+    assert_eq!(fs::read_to_string(&victim).unwrap(), "keep-me");
+
+    let dangling_toml = dir.path().join("lookapqc.toml");
+    std::os::unix::fs::symlink(outside.path().join("nonexistent.toml"), &dangling_toml).unwrap();
+    let init_res = Command::new(bin_path())
+        .arg("init")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(init_res.status.code(), Some(2));
+}

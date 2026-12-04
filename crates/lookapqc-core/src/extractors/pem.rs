@@ -41,31 +41,32 @@ fn extract_pem_or_cert(rel_path: &str, bytes: &[u8], store: &mut FactStore) {
             continue;
         }
 
-        if let Some(label) = extract_begin_label(trimmed) {
-            if label.contains("PRIVATE KEY") {
-                in_cert = false;
-                in_private_key = true;
-                let alg = classify_private_key_header(label);
-                store.certs.push(CertFact {
-                    kind: CertKind::PrivateKeyHeader,
-                    subject_cn: None,
-                    public_key_alg: alg.to_string(),
-                    key_bits: None,
-                    signature_alg: None,
-                    der_bytes: None,
-                    chain_length: 0,
-                    not_after_epoch: None,
-                    span: SourceSpan::new(rel_path, line_no, line_no, 1, trimmed.len() as u32),
-                });
-                continue;
-            }
-            if label == "CERTIFICATE" {
-                in_cert = true;
-                cert_start_lines.push(line_no);
-                cert_only_pem.push_str(trimmed);
-                cert_only_pem.push('\n');
-                continue;
-            }
+        if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY") {
+            in_cert = false;
+            in_private_key = true;
+            let alg = classify_private_key_header(trimmed);
+            store.certs.push(CertFact {
+                kind: CertKind::PrivateKeyHeader,
+                subject_cn: None,
+                public_key_alg: alg.to_string(),
+                key_bits: None,
+                signature_alg: None,
+                der_bytes: None,
+                chain_length: 0,
+                not_after_epoch: None,
+                span: SourceSpan::new(rel_path, line_no, line_no, 1, trimmed.len() as u32),
+            });
+            continue;
+        }
+
+        if let Some(label) = extract_begin_label(trimmed)
+            && label == "CERTIFICATE"
+        {
+            in_cert = true;
+            cert_start_lines.push(line_no);
+            cert_only_pem.push_str(trimmed);
+            cert_only_pem.push('\n');
+            continue;
         }
 
         if in_cert {
@@ -394,6 +395,33 @@ mod tests {
         assert_eq!(store.certs[0].kind, CertKind::SshPublicKey);
         assert_eq!(store.certs[0].public_key_alg, "Ed25519");
         assert_eq!(store.certs[0].key_bits, Some(256));
+    }
+
+    #[test]
+    fn redacts_private_key_even_after_unclosed_cert_with_trailing_header_text() {
+        let pem = concat!(
+            "-----BEGIN CERTIFICATE-----\n",
+            "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n",
+            "-----BEGIN RSA PRIVATE KEY----- trailing-comment\n",
+            "SECRET_SENTINEL_AFTER_MALFORMED_CERT\n",
+            "-----END RSA PRIVATE KEY-----\n",
+        );
+        let mut store = FactStore::default();
+        extract(
+            "certs/mixed.pem",
+            pem.as_bytes(),
+            FileKind::PemOrCert,
+            &mut store,
+        );
+
+        let serialized = serde_json::to_string(&store).unwrap();
+        assert!(!serialized.contains("SECRET_SENTINEL_AFTER_MALFORMED_CERT"));
+        assert!(
+            store
+                .certs
+                .iter()
+                .any(|c| c.kind == CertKind::PrivateKeyHeader && c.public_key_alg == "RSA")
+        );
     }
 
     #[test]

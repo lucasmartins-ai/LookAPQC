@@ -114,12 +114,16 @@ impl LookapqcConfig {
 
         let candidate = match explicit_config {
             Some(path) => {
-                if !path.exists() {
+                let meta = fs::symlink_metadata(path).map_err(|source| CoreError::IoError {
+                    path: path.to_path_buf(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
                     return Err(CoreError::IoError {
                         path: path.to_path_buf(),
                         source: std::io::Error::new(
-                            std::io::ErrorKind::NotFound,
-                            "specified config file does not exist",
+                            std::io::ErrorKind::InvalidInput,
+                            "specified config path is not a regular file",
                         ),
                     });
                 }
@@ -127,10 +131,26 @@ impl LookapqcConfig {
             }
             None => {
                 let discovered = root.join("lookapqc.toml");
-                if discovered.exists() {
-                    Some(discovered)
-                } else {
-                    None
+                match fs::symlink_metadata(&discovered) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                            return Err(CoreError::IoError {
+                                path: discovered,
+                                source: std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "discovered lookapqc.toml is not a regular file",
+                                ),
+                            });
+                        }
+                        Some(discovered)
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(source) => {
+                        return Err(CoreError::IoError {
+                            path: discovered,
+                            source,
+                        });
+                    }
                 }
             }
         };

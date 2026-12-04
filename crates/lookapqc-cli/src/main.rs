@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 use std::time::SystemTime;
 
@@ -96,8 +98,10 @@ impl From<FormatArg> for OutputFormat {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum PolicyArg {
+    #[value(name = "ncsc-2028")]
     Ncsc2028,
     Dora,
+    #[value(name = "nist-8547")]
     Nist8547,
 }
 
@@ -189,6 +193,12 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             max_file_bytes,
             timestamp,
         } => {
+            validate_distinct_outputs(&[
+                out_cbom.as_deref(),
+                out_sarif.as_deref(),
+                out_json.as_deref(),
+            ])?;
+
             let overrides = CliOverrides {
                 profile: policy.map(Into::into),
                 target_dsa: target_dsa.map(Into::into),
@@ -208,9 +218,6 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
             let report = scan_repo(&path, &resolved_config, ts)?;
             let no_color = std::env::var_os("NO_COLOR").is_some();
 
-            let primary_out = renderers::render(&report, format.into(), no_color)?;
-            println!("{primary_out}");
-
             if let Some(cbom_path) = out_cbom {
                 let body = renderers::render(&report, OutputFormat::Cyclonedx, true)?;
                 write_output_file(&cbom_path, &body)?;
@@ -224,6 +231,13 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
                 write_output_file(&json_path, &body)?;
             }
 
+            let primary_out = renderers::render(&report, format.into(), no_color)?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "{primary_out}").map_err(|source| CoreError::OutputWriteError {
+                path: PathBuf::from("<stdout>"),
+                source,
+            })?;
+
             if report.exceeds_fail_on(resolved_config.policy.fail_on) {
                 Ok(ExitCode::from(1))
             } else {
@@ -233,18 +247,61 @@ fn run(cli: Cli) -> Result<ExitCode, CoreError> {
     }
 }
 
-fn run_init(target: &Path) -> Result<ExitCode, CoreError> {
-    if target.exists() {
-        return Err(CoreError::IoError {
-            path: target.to_path_buf(),
-            source: std::io::Error::new(
-                std::io::ErrorKind::AlreadyExists,
-                "lookapqc.toml already exists",
-            ),
-        });
+fn validate_distinct_outputs(paths: &[Option<&Path>]) -> Result<(), CoreError> {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut seen = HashSet::new();
+    for path in paths.iter().flatten() {
+        let abs = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        };
+        let norm = normalize_lexical(&abs);
+        if !seen.insert(norm) {
+            return Err(CoreError::OutputWriteError {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "multiple output flags cannot target the same file",
+                ),
+            });
+        }
     }
-    write_output_file(target, LookapqcConfig::default_template())?;
-    println!("Created {}", target.display());
+    Ok(())
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn run_init(target: &Path) -> Result<ExitCode, CoreError> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|source| CoreError::IoError {
+            path: target.to_path_buf(),
+            source,
+        })?;
+    file.write_all(LookapqcConfig::default_template().as_bytes())
+        .map_err(|source| CoreError::OutputWriteError {
+            path: target.to_path_buf(),
+            source,
+        })?;
+    let mut stdout = std::io::stdout().lock();
+    let _ = writeln!(stdout, "Created {}", target.display());
     Ok(ExitCode::SUCCESS)
 }
 
@@ -256,6 +313,26 @@ fn write_output_file(path: &Path, content: &str) -> Result<(), CoreError> {
             path: path.to_path_buf(),
             source,
         })?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CoreError::OutputWriteError {
+                    path: path.to_path_buf(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "refusing to write through symlink output path",
+                    ),
+                });
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(CoreError::OutputWriteError {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
     }
     fs::write(path, content).map_err(|source| CoreError::OutputWriteError {
         path: path.to_path_buf(),

@@ -11,7 +11,6 @@ use crate::model::{DiagnosticKind, ScanDiagnostic, normalize_posix_path};
 
 /// Maximum file size (bytes) for certificate, PEM, and key files (512 KiB).
 pub const MAX_CERT_FILE_BYTES: usize = 524_288;
-const BINARY_SNIFF_BYTES: usize = 8_192;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum FileKind {
@@ -53,13 +52,17 @@ pub struct WalkOutput {
 /// Traverses `root` deterministically without following symlinks, applying ignore rules,
 /// size caps, binary NUL checks, and UTF-8 validation.
 pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, CoreError> {
-    if !root.exists() {
+    let root_meta = std::fs::symlink_metadata(root).map_err(|err| CoreError::InvalidRootPath {
+        path: root.to_path_buf(),
+        reason: format!("cannot inspect root path: {err}"),
+    })?;
+    if root_meta.file_type().is_symlink() {
         return Err(CoreError::InvalidRootPath {
             path: root.to_path_buf(),
-            reason: "path does not exist".to_string(),
+            reason: "root path cannot be a symlink".to_string(),
         });
     }
-    if !root.is_dir() {
+    if !root_meta.is_dir() {
         return Err(CoreError::InvalidRootPath {
             path: root.to_path_buf(),
             reason: "path is not a directory".to_string(),
@@ -102,6 +105,16 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
         }
 
         let abs_path = entry.path().to_path_buf();
+        let rel_os = abs_path.strip_prefix(root).unwrap_or(&abs_path);
+        if rel_os.to_str().is_none() {
+            output.diagnostics.push(ScanDiagnostic {
+                path: rel_os.to_string_lossy().replace('\\', "/"),
+                extractor: "walker".to_string(),
+                kind: DiagnosticKind::UnsupportedEncoding,
+                message: "non-UTF-8 file path skipped".to_string(),
+            });
+            continue;
+        }
         let rel_path = normalize_posix_path(root, &abs_path);
 
         if ignore_globs.is_match(&rel_path) {
@@ -156,8 +169,7 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
             }
         };
 
-        let sniff_len = bytes.len().min(BINARY_SNIFF_BYTES);
-        let has_nul = bytes[..sniff_len].contains(&0);
+        let has_nul = bytes.contains(&0);
 
         let final_kind = if has_nul {
             if is_der_cert_extension(&rel_path) {
@@ -212,7 +224,20 @@ fn compile_ignore_globs(patterns: &[String]) -> Result<GlobSet, CoreError> {
 }
 
 fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+    let pre_meta = std::fs::symlink_metadata(path)?;
+    if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to read symlink or non-regular file",
+        ));
+    }
     let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened target is not a regular file",
+        ));
+    }
     let mut buf = Vec::new();
     let limit = (max_bytes as u64).saturating_add(1);
     file.take(limit).read_to_end(&mut buf)?;
@@ -237,6 +262,16 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
     if lower_name.starts_with("dockerfile") || lower_name.ends_with(".dockerfile") {
         return Some(FileKind::Dockerfile);
     }
+    if lower_name.ends_with(".pem")
+        || lower_name.ends_with(".crt")
+        || lower_name.ends_with(".cer")
+        || lower_name.ends_with(".key")
+    {
+        return Some(FileKind::PemOrCert);
+    }
+    if lower_name.ends_with(".pub") {
+        return Some(FileKind::SshPublicKey);
+    }
     if lower_name == "nginx.conf"
         || (lower_path.contains("nginx") && lower_name.ends_with(".conf"))
         || lower_path.contains("/conf.d/") && lower_name.ends_with(".conf")
@@ -252,16 +287,6 @@ pub fn classify_path(rel_path: &str) -> Option<FileKind> {
         || (lower_path.contains("sshd_config.d/") && lower_name.ends_with(".conf"))
     {
         return Some(FileKind::SshdConfig);
-    }
-    if lower_name.ends_with(".pem")
-        || lower_name.ends_with(".crt")
-        || lower_name.ends_with(".cer")
-        || lower_name.ends_with(".key")
-    {
-        return Some(FileKind::PemOrCert);
-    }
-    if lower_name.ends_with(".pub") {
-        return Some(FileKind::SshPublicKey);
     }
     if matches!(
         file_name,
@@ -395,5 +420,29 @@ mod tests {
         assert!(out.files.is_empty());
         assert_eq!(out.diagnostics.len(), 1);
         assert_eq!(out.diagnostics[0].kind, DiagnosticKind::UnsupportedEncoding);
+    }
+
+    #[test]
+    fn classifies_key_in_sites_available_as_pem_not_nginx() {
+        assert_eq!(
+            classify_path("sites-available/server.key"),
+            Some(FileKind::PemOrCert)
+        );
+        assert_eq!(
+            classify_path("sites-available/app.conf"),
+            Some(FileKind::NginxConf)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_scan_root() {
+        let target = tempdir().unwrap();
+        let parent = tempdir().unwrap();
+        let link = parent.path().join("repo-link");
+        std::os::unix::fs::symlink(target.path(), &link).unwrap();
+
+        let err = walk_repo(&link, &LookapqcConfig::default()).unwrap_err();
+        assert!(matches!(err, CoreError::InvalidRootPath { .. }));
     }
 }
