@@ -96,7 +96,7 @@ On 2026-12-05 the release binaries ran the README quickstart on Git-initialized 
 - `codemod --apply` patched `TlsClient.kt` on the JDK 27 fixture and left the JDK 21 fixture untouched.
 - `verify --baseline HEAD` passed on both.
 - `lookapqc-mcp` answered `initialize` and listed the five tools, then refused `apply_codemod` with `apply: true` because `--allow-apply` was absent.
-- Replacing `X25519MLKEM768` with `X25519Kyber768Draft00` in the patched Kotlin named group made `verify` exit `1` with an `LPQC001` violation.
+- With the codemod committed, replacing `X25519MLKEM768` with `X25519Kyber768Draft00` in the patched Kotlin named group made `verify --baseline HEAD` exit `1` with `gates=3/6`: an `LPQC001` obsolete-draft violation and an `LPQC003` downgrade from `quantum_safe` to `blocked_by_pin`.
 
 ## Earlier measurements (0.1.0)
 

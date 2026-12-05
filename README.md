@@ -69,16 +69,18 @@ $ lookapqc codemod . --apply
 +    val context = SSLContext.getInstance("TLS")
 ```
 
-The codemod skips the `Kyber768` draft and the RSA signer and points you to `lookapqc slice` for those. If an agent later swaps the named group for the pre-standard `X25519Kyber768Draft00`, `verify` fails with exit code `1`:
+The codemod skips the `Kyber768` draft and the RSA signer and points you to `lookapqc slice` for those. Commit the patch. If an agent later swaps the new named group for the pre-standard `X25519Kyber768Draft00`, `verify` fails two gates and exits `1`:
 
 ```text
 $ lookapqc verify . --baseline HEAD
-LookAPQC verify_sandbox [FAILED] baseline=git:HEAD gates=4/6 advisories=1
+LookAPQC verify_sandbox [FAILED] baseline=git:HEAD (33a4578a) gates=3/6 advisories=1
   [FAIL] no_obsolete_drafts
     - LPQC001 src/main/kotlin/com/acme/edge/TlsClient.kt:7: obsolete draft identifier `Kyber768` blocked by verify_sandbox
+  [FAIL] no_algorithm_downgrade
+    - LPQC003 src/main/kotlin/com/acme/edge/TlsClient.kt:7: asset `X25519MLKEM768,secp256r1,x25519` regressed from `quantum_safe` to `blocked_by_pin` (`X25519Kyber768Draft00,secp256r1,x25519`)
 ```
 
-Output trimmed. Each excerpt comes from the `0.3.0` release binary.
+Output trimmed. Each excerpt comes from a local `0.3.0` release build (`cargo build --release`).
 
 ## Measured on 0.3.0
 
@@ -93,7 +95,7 @@ Read these numbers with their limits. The 12 fixtures are small synthetic reposi
 
 The slicer also reports an estimate, which no tokenizer has checked: counting bytes ÷ 4 as tokens, `lookapqc slice` sends 1,510 tokens where the full files hold 2,393 (36.9% fewer), across 17 slices from 8 fixtures. The fixture files are short, so treat this as a smoke check of the slicer.
 
-CI runs `cargo fmt`, `cargo clippy -D warnings` and the workspace test suite on Linux and macOS. The release binaries are about 37 MB each; [`docs/benchmarks.md`](./docs/benchmarks.md) has the exact sizes.
+CI runs `cargo fmt` and `cargo clippy -D warnings` on Linux, and the workspace test suite on Linux and macOS. The release binaries are about 37 MB each; [`docs/benchmarks.md`](./docs/benchmarks.md) has the exact sizes.
 
 Earlier `0.1.0` measurements (a live hybrid TLS probe against two public hosts) were not re-run on `0.3.0`; [`docs/benchmarks.md`](./docs/benchmarks.md#earlier-measurements-010) keeps them with their date.
 
@@ -123,7 +125,7 @@ Everything in this repository is Apache-2.0: the CLI, the MCP server, every extr
 OpenSSL 3.5+, Go 1.24+ `crypto/tls`, OpenSSH 9.9+ (`mlkem768x25519-sha256`), Caddy 2.10+ and the JDK 27 SunJSSE provider offer hybrid key exchange by default. .NET on Linux follows the container's OpenSSL. Envoy 1.33+ accepts `X25519MLKEM768` in `ecdh_curves` but keeps X25519 and P-256 as its default curves. Each boundary lives in [`compat/`](./compat/) with its primary source. Outages come from the seams between layers:
 
 1. **A classical pin overrides the new default, and a blind fix breaks old containers.** `ssl_ecdh_curve prime256v1;`, Go `tls.Config.CurvePreferences`, JSSE `setNamedGroups` or `-Djdk.tls.namedGroups`, a C# `SslProtocols.Tls12` cap or an OpenSSH `KexAlgorithms` list keeps the service classical. Add `X25519MLKEM768` to an nginx config on Debian Bookworm (OpenSSL 3.0) and `nginx -t` fails at deploy time.
-2. **ML-DSA artifacts outgrow byte budgets set for RSA and ECDSA.** An ML-DSA-65 signature is 3,309 B. LookAPQC projects an ML-DSA-65 JWT at 4,757 B as a bearer header and 4,830 B as a `Set-Cookie`, both over the 4,096 B browser cookie limit (RFC 6265) and any 4 KB header limit in the path, and an encoded public key at 2,700 B against `VARCHAR(512)` or JPA `@Column(length = 255)` columns. Certificate chains can pass the 14,600 B TCP initial window (IW10). A hybrid `ClientHello` (about 1,620 B) no longer fits one 1,500 B Ethernet frame; TCP handles that, but some middleboxes do not, so LookAPQC reports it as an advisory.
+2. **ML-DSA artifacts outgrow byte budgets set for RSA and ECDSA.** An ML-DSA-65 signature is 3,309 B. LookAPQC projects an ML-DSA-65 JWT at 4,757 B as a bearer header, over any 4 KB header limit in the path, and at 4,830 B as a `Set-Cookie`, over the 4,096 B browser cookie limit (RFC 6265). An encoded public key comes to 2,700 B, against `VARCHAR(512)` or JPA `@Column(length = 255)` columns. Certificate chains can pass the 14,600 B TCP initial window (IW10). A hybrid `ClientHello` (about 1,620 B) no longer fits one 1,500 B Ethernet frame; TCP handles that, but some middleboxes do not, so LookAPQC reports it as an advisory.
 3. **False urgency burns sprints.** A short-lived JWT signature carries a forge-later risk, so LookAPQC labels it `ForgeLaterEphemeral` and keeps it out of the harvest-now-decrypt-later class. 256-bit symmetric ciphers (`AES-256-GCM`, `ChaCha20-Poly1305`) keep a 128-bit margin against Grover's algorithm, and LookAPQC reports them as quantum-safe. It computes Mosca urgency only when you declare `data_retention_years`.
 
 ## Five deterministic primitives
