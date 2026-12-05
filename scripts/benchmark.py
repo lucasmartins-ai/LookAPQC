@@ -11,7 +11,8 @@ What it measures:
   1. Release binary sizes (`cargo build --release --workspace`, unstripped).
   2. Wall time of `lookapqc scan <fixture> --format agent-json` on every directory
      under fixtures/ (one warm-up run, then --runs timed runs; median, min, max),
-     plus a byte-identity check across all runs and the finding count.
+     plus a byte-identity check across all runs, the finding count, and the start-up
+     time of `lookapqc --version` for comparison.
   3. The same measurement for `lookapqc scan` on this repository (self-scan).
   4. The agent benchmark harness (`cargo test -p lookapqc-mcp --test agent_benchmark
      -- --nocapture`): slice token estimates, codemod happy paths, adversarial catches.
@@ -111,11 +112,17 @@ def scan_timings(lookapqc: Path, runs: int) -> list[str]:
             f"| `{fixture.name}` | {len(report['findings'])} | {median:.1f} | {min(times):.1f} | "
             f"{max(times):.1f} | {'yes' if identical else 'NO'} |"
         )
+    startup = []
+    for _ in range(runs + 1):
+        start = time.perf_counter()
+        subprocess.run([str(lookapqc), "--version"], cwd=REPO, check=True, capture_output=True)
+        startup.append((time.perf_counter() - start) * 1000)
     rows.append("")
     rows.append(
         f"{len(medians)} fixtures, {runs} timed runs each after one warm-up; slowest median "
         f"{max(medians):.1f} ms, sum of medians {sum(medians):.1f} ms. "
-        "Wall time includes process start-up."
+        f"Wall time includes process start-up: `lookapqc --version` alone has a median of "
+        f"{statistics.median(startup[1:]):.1f} ms."
     )
     return rows
 
