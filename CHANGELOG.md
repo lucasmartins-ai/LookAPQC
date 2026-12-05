@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Versioned compatibility database (`compat/*.toml`, embedded with `include_str!`): every runtime boundary and base-image OpenSSL mapping now carries a primary `source` URL and a `last_verified` date. `runtime_pin` reads OpenSSL 3.5, Go 1.24, OpenSSH 9.9, Envoy 1.33 and Caddy 2.10 from it instead of hardcoded values (findings unchanged).
 - `[compat] db_dir` in `lookapqc.toml`: a directory of `*.toml` files merged over the embedded database by `id`. Symlinks, invalid files and (in MCP mode) directories outside `--workspace-root` are refused; the CLI exits `2`.
 - Report metadata: `compat_db_version` and `compat_db_overridden` in `agent-json`, CycloneDX `metadata.properties` (`lookapqc:compat_db_version`, `lookapqc:compat_db_overridden`) and SARIF `runs[].properties` (`compatDbVersion`, `compatDbOverridden`).
+- `lookapqc plan` / MCP `plan_migration`: `LPQC007` supplier blockers for a JWT library listed in `compat/jwt-libraries.toml` (jjwt, auth0 java-jwt, Microsoft.IdentityModel) append its RFC 9964 (ML-DSA) status, entry id, verification date and source to `governance_action`. The status comes from the same database the scan used (including a `[compat] db_dir` override); libraries without an entry keep the previous text.
 
 ### Changed
 - `agent-json` `schema_version` is now `1.1` (adds the two compatibility-database fields; nothing removed).

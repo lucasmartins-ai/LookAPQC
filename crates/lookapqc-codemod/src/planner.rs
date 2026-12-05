@@ -1,10 +1,13 @@
+use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
 
 use lookapqc_core::{
-    Finding, LookapqcConfig, PolicyProfile, Report, Severity, TargetDsa, ThreatClass,
+    CompatDb, CompatOwner, Finding, LookapqcConfig, PolicyProfile, Report, Severity, TargetDsa,
+    ThreatClass,
 };
 
 use crate::error::RemediateError;
@@ -80,6 +83,7 @@ pub struct MigrationPlan {
 pub fn build_plan(report: &Report, config: &LookapqcConfig) -> MigrationPlan {
     let mut steps: Vec<PlanStep> = Vec::new();
     let mut blocker_groups: BTreeMap<(String, String), ExternalBlockerEntry> = BTreeMap::new();
+    let supplier_db: OnceCell<Option<Cow<'_, CompatDb>>> = OnceCell::new();
 
     for finding in &report.findings {
         match finding.rule.as_str() {
@@ -193,17 +197,25 @@ pub fn build_plan(report: &Report, config: &LookapqcConfig) -> MigrationPlan {
             "LPQC007" | "LPQC008" | "LPQC009" | "LPQC010" => {
                 let supplier = infer_supplier(finding);
                 let key = (supplier.clone(), finding.rule.clone());
-                let entry = blocker_groups
-                    .entry(key)
-                    .or_insert_with(|| ExternalBlockerEntry {
+                let entry = blocker_groups.entry(key).or_insert_with(|| {
+                    let mut governance_action = finding.action.clone();
+                    if finding.rule == "LPQC007"
+                        && let Some(db) = supplier_db.get_or_init(|| scan_compat_db(config))
+                        && let Some(status) = jwt_supplier_status(db, &supplier)
+                    {
+                        governance_action.push(' ');
+                        governance_action.push_str(&status);
+                    }
+                    ExternalBlockerEntry {
                         supplier,
                         rule: finding.rule.clone(),
                         threat_class: finding.threat_class,
                         target_alg: finding.target_alg.clone(),
                         locations: Vec::new(),
                         finding_ids: Vec::new(),
-                        governance_action: finding.action.clone(),
-                    });
+                        governance_action,
+                    }
+                });
                 entry.locations.push(finding.primary.compact_ref());
                 entry.finding_ids.push(finding.id.clone());
             }
@@ -384,6 +396,40 @@ fn is_source_code_path(path: &str) -> bool {
         || lower.ends_with(".cjs")
         || lower.ends_with(".go")
         || lower.ends_with(".py")
+}
+
+/// The compatibility database the scan used: the preloaded override when `[compat] db_dir`
+/// was resolved (CLI config loading, MCP confinement), else the embedded database. An override
+/// that was configured but never resolved yields `None`, so supplier status is left out instead
+/// of being read silently from the embedded database.
+fn scan_compat_db(config: &LookapqcConfig) -> Option<Cow<'_, CompatDb>> {
+    if let Some(db) = config.compat.resolved_db() {
+        return Some(Cow::Borrowed(db));
+    }
+    if config.compat.db_dir.is_some() {
+        return None;
+    }
+    CompatDb::load_embedded().ok().map(Cow::Owned)
+}
+
+/// RFC 9964 (ML-DSA for JOSE) status of a JWT library from `compat/jwt-libraries.toml`, or
+/// `None` when the database has no entry for it. States what the database records about the
+/// library only; the report carries no dependency versions to compare against.
+fn jwt_supplier_status(db: &CompatDb, library: &str) -> Option<String> {
+    let entry = db.component_entry(CompatOwner::JwtLibrary, library)?;
+    let status = match entry.compatible_from {
+        Some(version) => format!("ML-DSA support available from version {version}"),
+        None => format!("no ML-DSA support yet ({})", entry.default_behavior),
+    };
+    let caveats = if entry.exceptions.is_empty() {
+        String::new()
+    } else {
+        format!(" Caveats: {}.", entry.exceptions.join("; "))
+    };
+    Some(format!(
+        "Supplier status (compat DB `{}`, verified {}): {status}.{caveats} Source: {}",
+        entry.id, entry.last_verified, entry.source
+    ))
 }
 
 fn infer_supplier(finding: &Finding) -> String {
@@ -585,5 +631,166 @@ mod tests {
         let term = render_plan_terminal(&p1, true);
         assert!(!term.contains("\x1b["));
         assert!(term.contains("[auto_codemod]"));
+    }
+
+    fn jwt_report(config: &LookapqcConfig) -> Report {
+        use lookapqc_core::{CryptoFact, CryptoPurpose, FactStore, Language};
+        let jwt = |language: Language, library: &str, path: &str| CryptoFact {
+            language,
+            library: library.into(),
+            api_symbol: "sign".into(),
+            algorithm: "RS256".into(),
+            purpose: CryptoPurpose::SignatureEphemeralToken,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            enclosing_symbol: None,
+            span: SourceSpan::new(path, 7, 7, 1, 40),
+        };
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "billing/src/Auth.java",
+        ));
+        store.cryptos.push(jwt(
+            Language::CSharp,
+            "Microsoft.IdentityModel.Tokens",
+            "orders/TokenService.cs",
+        ));
+        store.cryptos.push(jwt(
+            Language::Java,
+            "com.nimbusds:nimbus-jose-jwt",
+            "billing/src/Jose.java",
+        ));
+        store
+            .cryptos
+            .push(jwt(Language::TypeScript, "jsonwebtoken", "web/auth.ts"));
+        store.sort_canonical();
+        let db = lookapqc_core::CompatDb::load(std::path::Path::new("."), &config.compat).unwrap();
+        lookapqc_core::engines::correlate(&store, config, &db, None).unwrap()
+    }
+
+    fn blocker<'a>(plan: &'a MigrationPlan, supplier: &str) -> &'a ExternalBlockerEntry {
+        plan.external_blockers
+            .iter()
+            .find(|b| b.rule == "LPQC007" && b.supplier == supplier)
+            .unwrap_or_else(|| panic!("no LPQC007 blocker for {supplier}"))
+    }
+
+    fn finding_action<'a>(report: &'a Report, library: &str) -> &'a str {
+        report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC007" && f.action.contains(&format!("`{library}`")))
+            .map(|f| f.action.as_str())
+            .unwrap()
+    }
+
+    #[test]
+    fn lpqc007_supplier_blockers_carry_rfc9964_status_from_the_compat_db() {
+        let cfg = LookapqcConfig::default();
+        let report = jwt_report(&cfg);
+        let plan = build_plan(&report, &cfg);
+
+        // jjwt: the DB records no ML-DSA support yet.
+        let jjwt = blocker(&plan, "io.jsonwebtoken:jjwt-api");
+        assert!(
+            jjwt.governance_action
+                .starts_with(finding_action(&report, "io.jsonwebtoken:jjwt-api")),
+            "{}",
+            jjwt.governance_action
+        );
+        for needle in [
+            "compat DB `jwt-jjwt-ml-dsa`",
+            "verified 2026-12-04",
+            "no ML-DSA support yet",
+            "up to 0.14.0",
+            "https://github.com/jwtk/jjwt/blob/master/CHANGELOG.md",
+        ] {
+            assert!(
+                jjwt.governance_action.contains(needle),
+                "missing `{needle}` in {}",
+                jjwt.governance_action
+            );
+        }
+
+        // Microsoft.IdentityModel: the DB records the first version with ML-DSA.
+        let identity_model = blocker(&plan, "Microsoft.IdentityModel.Tokens");
+        assert!(
+            identity_model
+                .governance_action
+                .contains("compat DB `jwt-microsoft-identitymodel-ml-dsa`"),
+            "{}",
+            identity_model.governance_action
+        );
+        assert!(
+            identity_model
+                .governance_action
+                .contains("ML-DSA support available from version 8.19"),
+            "{}",
+            identity_model.governance_action
+        );
+
+        // Libraries without a DB entry keep today's generic text, byte for byte.
+        for lib in ["com.nimbusds:nimbus-jose-jwt", "jsonwebtoken"] {
+            assert_eq!(
+                blocker(&plan, lib).governance_action,
+                finding_action(&report, lib)
+            );
+        }
+
+        // Deterministic across runs.
+        assert_eq!(
+            render_plan_json(&plan).unwrap(),
+            render_plan_json(&build_plan(&report, &cfg)).unwrap()
+        );
+    }
+
+    #[test]
+    fn lpqc007_supplier_status_uses_the_scan_db_and_never_falls_back_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("jwt.toml"),
+            r#"
+schema = 1
+db_version = "2026.12.05"
+
+[[entry]]
+id = "jwt-jjwt-ml-dsa"
+owner = "jwt_library"
+component = "io.jsonwebtoken:jjwt-api"
+compatible_from = "0.13"
+default_behavior = "override for test"
+source = "https://example.com/jjwt"
+last_verified = "2026-12-05"
+"#,
+        )
+        .unwrap();
+
+        // A preloaded override DB (CLI `load_and_merge`, MCP confinement) is the one consulted.
+        let mut overridden = LookapqcConfig::default();
+        overridden
+            .compat
+            .set_resolved_db(lookapqc_core::CompatDb::load_from_resolved_dir(dir.path()).unwrap());
+        let report = jwt_report(&overridden);
+        let plan = build_plan(&report, &overridden);
+        let jjwt = blocker(&plan, "io.jsonwebtoken:jjwt-api");
+        assert!(
+            jjwt.governance_action
+                .contains("ML-DSA support available from version 0.13"),
+            "{}",
+            jjwt.governance_action
+        );
+        assert!(jjwt.governance_action.contains("verified 2026-12-05"));
+
+        // `db_dir` configured but never resolved: no status rather than the embedded DB.
+        let mut unresolved = LookapqcConfig::default();
+        unresolved.compat.db_dir = Some("compat-override".into());
+        let report = jwt_report(&LookapqcConfig::default());
+        let plan = build_plan(&report, &unresolved);
+        assert_eq!(
+            blocker(&plan, "io.jsonwebtoken:jjwt-api").governance_action,
+            finding_action(&report, "io.jsonwebtoken:jjwt-api")
+        );
     }
 }
