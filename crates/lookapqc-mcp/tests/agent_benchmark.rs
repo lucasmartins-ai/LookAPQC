@@ -26,6 +26,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
     }
 }
 
+fn reduction_percent(sliced: usize, full: usize) -> String {
+    if full == 0 {
+        return "n/a".to_string();
+    }
+    let saved = full.saturating_sub(sliced) as f64 / full as f64 * 100.0;
+    format!("{saved:.1}% reduction")
+}
+
 fn temp_fixture(name: &str) -> TempDir {
     let tmp = tempfile::tempdir().unwrap();
     copy_dir_recursive(&fixture_path(name), tmp.path());
@@ -33,10 +41,12 @@ fn temp_fixture(name: &str) -> TempDir {
 }
 
 #[test]
-fn benchmark_all_9_fixtures_token_savings_adversarial_blocks_and_remediation_rate() {
+fn benchmark_all_12_fixtures_token_savings_adversarial_blocks_and_remediation_rate() {
     let cfg = LookapqcConfig::default();
 
-    // 1. Token reduction across fixtures containing AgentRefactor slices (Go, TS/JWT/Prisma, Envoy, Terraform, Caddy).
+    // 1. Token reduction across fixtures containing AgentRefactor slices (Go, TS/JWT/Prisma,
+    //    Envoy, Terraform, Caddy, Java/Kotlin/Scala and C#). Reported per fixture, not pinned
+    //    to a fixed number: the estimate moves whenever a fixture or the slicer changes.
     let mut total_full_tokens = 0usize;
     let mut total_slice_tokens = 0usize;
     let mut slice_count = 0usize;
@@ -48,16 +58,31 @@ fn benchmark_all_9_fixtures_token_savings_adversarial_blocks_and_remediation_rat
         "envoy-pinned-and-draft",
         "terraform-aws-alb",
         "caddy-pinned",
+        "java-spring-jwt-jpa",
+        "jvm-kotlin-scala-pinned",
+        "dotnet-kestrel-efcore",
     ] {
         let dir = fixture_path(name);
         let report = scan_repo(&dir, &cfg, None).unwrap();
         let slices = extract_all_agent_slices(&dir, &report, &cfg).unwrap();
-        for s in slices {
-            slice_count += 1;
-            total_full_tokens += s.metrics.estimated_full_tokens;
-            total_slice_tokens += s.metrics.estimated_slice_tokens;
+        let (mut full, mut sliced) = (0usize, 0usize);
+        for s in &slices {
+            full += s.metrics.estimated_full_tokens;
+            sliced += s.metrics.estimated_slice_tokens;
         }
+        println!(
+            "benchmark slices {name}: {} slices, {sliced}/{full} estimated tokens ({})",
+            slices.len(),
+            reduction_percent(sliced, full)
+        );
+        slice_count += slices.len();
+        total_full_tokens += full;
+        total_slice_tokens += sliced;
     }
+    println!(
+        "benchmark slices total: {slice_count} slices, {total_slice_tokens}/{total_full_tokens} estimated tokens ({})",
+        reduction_percent(total_slice_tokens, total_full_tokens)
+    );
     assert!(slice_count >= 5);
     assert!(total_slice_tokens <= total_full_tokens);
 
@@ -68,6 +93,8 @@ fn benchmark_all_9_fixtures_token_savings_adversarial_blocks_and_remediation_rat
         "openssh-pinned",
         "go-tls-pin-and-draft",
         "fullstack-jwt-overflow",
+        "jvm-kotlin-scala-pinned",
+        "dotnet-kestrel-efcore",
     ];
     for name in happy_fixtures {
         let tmp = temp_fixture(name);
@@ -103,7 +130,8 @@ fn benchmark_all_9_fixtures_token_savings_adversarial_blocks_and_remediation_rat
     assert_eq!(happy_passed, happy_fixtures.len());
 
     // 3. Adversarial agent mutations (draft Kyber768, TLSv1 downgrade, schema shrink overflow,
-    //    legacy runtime ML-KEM break) -> 100% caught by verify_sandbox.
+    //    legacy runtime ML-KEM break, Kotlin draft named group, C# TLS 1.1 cap) -> 100% caught
+    //    by verify_sandbox.
     let mut adversarial_caught = 0usize;
 
     // Case A: Agent introduces Kyber768
@@ -212,5 +240,64 @@ fn benchmark_all_9_fixtures_token_savings_adversarial_blocks_and_remediation_rat
     );
     adversarial_caught += 1;
 
-    assert_eq!(adversarial_caught, 4);
+    // Case E: Agent swaps the Kotlin named-group pin for the Kyber768 draft
+    let adv_e = temp_fixture("jvm-kotlin-scala-pinned");
+    let adv_e_base = scan_repo(adv_e.path(), &cfg, None).unwrap();
+    let kotlin = adv_e
+        .path()
+        .join("src/main/kotlin/com/acme/edge/TlsClient.kt");
+    let mutated = fs::read_to_string(&kotlin).unwrap().replace(
+        r#"arrayOf("secp256r1", "x25519")"#,
+        r#"arrayOf("Kyber768", "x25519")"#,
+    );
+    fs::write(&kotlin, mutated).unwrap();
+    let res_e = verify_sandbox(
+        adv_e.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_report: Some(adv_e_base),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!res_e.passed);
+    assert!(
+        res_e
+            .gates
+            .iter()
+            .any(|g| g.gate == "no_obsolete_drafts" && g.status == GateStatus::Fail)
+    );
+    adversarial_caught += 1;
+
+    // Case F: Agent lowers the C# EnabledSslProtocols cap to TLS 1.1
+    let adv_f = temp_fixture("dotnet-kestrel-efcore");
+    let adv_f_base = scan_repo(adv_f.path(), &cfg, None).unwrap();
+    let tls = adv_f.path().join("Tls/TlsSetup.cs");
+    let mutated = fs::read_to_string(&tls)
+        .unwrap()
+        .replace("SslProtocols.Tls12,", "SslProtocols.Tls11,");
+    fs::write(&tls, mutated).unwrap();
+    let res_f = verify_sandbox(
+        adv_f.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_report: Some(adv_f_base),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!res_f.passed);
+    assert!(
+        res_f
+            .gates
+            .iter()
+            .any(|g| g.gate == "no_algorithm_downgrade" && g.status == GateStatus::Fail)
+    );
+    adversarial_caught += 1;
+
+    assert_eq!(adversarial_caught, 6);
+    println!(
+        "benchmark verify_sandbox: {happy_passed}/{} happy paths passed, {adversarial_caught}/6 adversarial mutations caught",
+        happy_fixtures.len()
+    );
 }

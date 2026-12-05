@@ -200,6 +200,135 @@ fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
     }
 }
 
+/// Base64-alphabet marker shared by every injected private-key body line.
+const KEY_BODY_SENTINEL: &str = "TFBRQ0xFQUtTRU5USU5FT";
+
+/// Private keys planted after the git baseline: a PKCS#8 `.key` file and PEM blocks embedded in
+/// Java and C# sources that also carry an `LPQC008` signer, so the slicer has to redact them.
+const PLANTED_KEYS: &[(&str, &str)] = &[
+    (
+        "secrets/service.key",
+        "-----BEGIN PRIVATE KEY-----\nTFBRQ0xFQUtTRU5USU5FTEJPRFlMSU5FT05F\nTFBRQ0xFQUtTRU5USU5FTEJPRFlMSU5FVFdP\n-----END PRIVATE KEY-----\n",
+    ),
+    (
+        "src/main/java/com/acme/leak/EmbeddedKey.java",
+        "package com.acme.leak;\n\nimport java.security.KeyPairGenerator;\n\npublic class EmbeddedKey {\n    static final String PEM = \"\"\"\n        -----BEGIN PRIVATE KEY-----\n        TFBRQ0xFQUtTRU5USU5FTEpBVkFCTE9DSw\n        -----END PRIVATE KEY-----\n        \"\"\";\n\n    public Object generate() throws Exception {\n        return KeyPairGenerator.getInstance(\"RSA\").generateKeyPair();\n    }\n}\n",
+    ),
+    (
+        "Leak/EmbeddedKey.cs",
+        "using System.Security.Cryptography;\n\nnamespace Acme.Leak;\n\npublic static class EmbeddedKey\n{\n    public const string Pem = @\"-----BEGIN EC PRIVATE KEY-----\nTFBRQ0xFQUtTRU5USU5FTENTSEFSUA\n-----END EC PRIVATE KEY-----\";\n\n    public static RSA Create() => RSA.Create(3072);\n}\n",
+    ),
+];
+
+#[test]
+fn no_output_of_any_fixture_leaks_planted_private_key_bytes() {
+    use lookapqc_codemod::{
+        CodemodOptions, build_plan, extract_all_agent_slices, render_codemod_json,
+        render_codemod_terminal, render_plan_json, render_plan_terminal, render_slice_terminal,
+        render_slices_json, run_codemod,
+    };
+    use lookapqc_core::renderers::{OutputFormat, render};
+
+    let fixtures_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let mut fixtures: Vec<String> = fs::read_dir(&fixtures_root)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    fixtures.sort();
+    assert!(fixtures.len() >= 12, "{fixtures:?}");
+
+    let cfg = LookapqcConfig::default();
+    for fixture in &fixtures {
+        let dir = TempDir::new().unwrap();
+        copy_fixture(fixture, dir.path());
+        init_git_repo(dir.path());
+        for (rel, body) in PLANTED_KEYS {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+
+        let report = scan_repo(dir.path(), &cfg, None).unwrap();
+        let plan = build_plan(&report, &cfg);
+        let codemod = run_codemod(dir.path(), &report, &cfg, &CodemodOptions::default()).unwrap();
+        let slices = extract_all_agent_slices(dir.path(), &report, &cfg).unwrap();
+        let verified = verify_sandbox(
+            dir.path(),
+            &cfg,
+            &VerifyOptions {
+                baseline_ref: Some("HEAD".to_string()),
+                changed_files: PLANTED_KEYS.iter().map(|(p, _)| p.to_string()).collect(),
+                ..VerifyOptions::default()
+            },
+        )
+        .unwrap();
+
+        // The planted keys were seen: metadata-only findings, redacted slices, a failed gate.
+        assert!(
+            report
+                .findings
+                .iter()
+                .any(|f| f.primary.path == "secrets/service.key"),
+            "{fixture}: the .key file must be reported"
+        );
+        for source in [
+            "src/main/java/com/acme/leak/EmbeddedKey.java",
+            "Leak/EmbeddedKey.cs",
+        ] {
+            assert!(
+                slices.iter().any(|s| s.file == source && s.redacted),
+                "{fixture}: expected a redacted LPQC008 slice for {source}"
+            );
+        }
+        let hygiene = verified
+            .gates
+            .iter()
+            .find(|g| g.gate == "secret_hygiene")
+            .unwrap();
+        assert_eq!(hygiene.status, GateStatus::Fail, "{fixture}");
+        for (rel, _) in PLANTED_KEYS {
+            assert!(
+                hygiene.violations.iter().any(|v| v.path == *rel),
+                "{fixture}: secret_hygiene missed {rel}: {:#?}",
+                hygiene.violations
+            );
+        }
+
+        let mut outputs = vec![
+            ("plan json", render_plan_json(&plan).unwrap()),
+            ("plan terminal", render_plan_terminal(&plan, true)),
+            ("codemod json", render_codemod_json(&codemod).unwrap()),
+            ("codemod terminal", render_codemod_terminal(&codemod, true)),
+            ("slices json", render_slices_json(&slices).unwrap()),
+            ("slices terminal", render_slice_terminal(&slices, true)),
+            (
+                "verify json",
+                lookapqc_verify::render_verify_json(&verified).unwrap(),
+            ),
+            (
+                "verify terminal",
+                lookapqc_verify::render_verify_terminal(&verified, true),
+            ),
+        ];
+        for format in [
+            OutputFormat::Terminal,
+            OutputFormat::AgentJson,
+            OutputFormat::Cyclonedx,
+            OutputFormat::Sarif,
+        ] {
+            outputs.push(("scan", render(&report, format, true).unwrap()));
+        }
+        for (name, text) in outputs {
+            assert!(
+                !text.contains(KEY_BODY_SENTINEL),
+                "{fixture}: {name} output leaks private-key body bytes"
+            );
+        }
+    }
+}
+
 #[test]
 fn byte_budget_gate_blocks_size_overflow_but_allows_size_advisory() {
     let dir = TempDir::new().unwrap();

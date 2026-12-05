@@ -394,20 +394,23 @@ fn dotnet_kestrel_efcore_adds_tls13_and_leaves_schema_and_jwt_for_agents() {
 
 #[test]
 fn phase2_outputs_are_byte_identical_across_repeated_runs_for_all_fixtures() {
-    let fixtures = [
-        "nginx-old-openssl",
-        "nginx-modern-pinned",
-        "fullstack-jwt-overflow",
-        "go-tls-pin-and-draft",
-        "python-crypto-and-certs",
-        "openssh-pinned",
-    ];
+    let mut fixtures: Vec<String> = fs::read_dir(fixture_path(""))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    fixtures.sort();
+    assert!(fixtures.len() >= 12, "{fixtures:?}");
 
     let cfg = LookapqcConfig::default();
-    for name in fixtures {
+    for name in &fixtures {
         let dir = fixture_path(name);
-        let r1 = scan_repo(&dir, &cfg, None).unwrap();
-        let r2 = scan_repo(&dir, &cfg, None).unwrap();
+        let (r1, r2) = std::thread::scope(|s| {
+            let a = s.spawn(|| scan_repo(&dir, &cfg, None).unwrap());
+            let b = s.spawn(|| scan_repo(&dir, &cfg, None).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
 
         let p1 = render_plan_json(&build_plan(&r1, &cfg)).unwrap();
         let p2 = render_plan_json(&build_plan(&r2, &cfg)).unwrap();

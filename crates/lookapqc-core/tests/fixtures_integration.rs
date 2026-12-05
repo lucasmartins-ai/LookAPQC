@@ -117,15 +117,25 @@ fn fixture_python_crypto_and_three_cert_bundle() {
     assert!(!f10.matches_fail_on(lookapqc_core::FailOn::Blocker));
 }
 
+/// Every committed fixture directory, sorted by name.
+fn all_fixture_names() -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(fixture_dir(""))
+        .expect("fixtures dir")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[test]
 fn parallel_scans_produce_byte_identical_outputs_across_all_renderers() {
-    let fixture_names = [
-        "nginx-old-openssl",
-        "nginx-modern-pinned",
-        "fullstack-jwt-overflow",
-        "go-tls-pin-and-draft",
-        "python-crypto-and-certs",
-    ];
+    let fixture_names = all_fixture_names();
+    assert!(
+        fixture_names.len() >= 12,
+        "expected the 9 phase 1-3 fixtures plus the 3 wave-1 fixtures: {fixture_names:?}"
+    );
     let formats = [
         OutputFormat::Terminal,
         OutputFormat::AgentJson,
@@ -133,11 +143,15 @@ fn parallel_scans_produce_byte_identical_outputs_across_all_renderers() {
         OutputFormat::Sarif,
     ];
 
-    for name in fixture_names {
+    for name in &fixture_names {
         let dir = fixture_dir(name);
         let cfg = LookapqcConfig::default();
-        let r1 = scan_repo(&dir, &cfg, None).unwrap();
-        let r2 = scan_repo(&dir, &cfg, None).unwrap();
+        // Run both scans at the same time so they compete for the rayon pool.
+        let (r1, r2) = std::thread::scope(|s| {
+            let a = s.spawn(|| scan_repo(&dir, &cfg, None).unwrap());
+            let b = s.spawn(|| scan_repo(&dir, &cfg, None).unwrap());
+            (a.join().unwrap(), b.join().unwrap())
+        });
 
         for fmt in formats {
             let out1 = render(&r1, fmt, true).unwrap();
