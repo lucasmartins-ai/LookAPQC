@@ -505,4 +505,35 @@ def login(resp, self_handler, jwt_token):
         );
         assert!(store.cookies.iter().all(|c| c.is_explicit_jwt_cookie));
     }
+
+    #[test]
+    fn python_flags_hybrid_draft_group_literal_as_obsolete_draft() {
+        let positive = r#"
+GROUPS = ["X25519Kyber768Draft00", "x25519"]
+"#;
+        let mut store = FactStore::default();
+        extract("groups.py", positive.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        let drafts: Vec<_> = store
+            .cryptos
+            .iter()
+            .filter(|c| c.is_obsolete_draft)
+            .collect();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].algorithm, "Kyber768");
+        assert_eq!(drafts[0].span.start_line, 2);
+
+        let negative = r#"
+GROUPS = ["X25519MLKEM768", "x25519"]
+KEM = "ML-KEM-768"
+"#;
+        let mut store = FactStore::default();
+        extract("groups.py", negative.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert!(
+            !store.cryptos.iter().any(|c| c.is_obsolete_draft),
+            "{:?}",
+            store.cryptos
+        );
+    }
 }

@@ -1512,4 +1512,50 @@ data class HardenedKt(
         assert_eq!(store.schemas[0].column_name, "publicKey");
         assert_eq!(store.schemas[0].max_length, Some(4096));
     }
+
+    #[test]
+    fn kotlin_flags_hybrid_draft_group_literal_as_obsolete_draft() {
+        let positive = r#"
+package com.acme.edge
+
+import javax.net.ssl.SSLParameters
+
+fun upstreamParameters(params: SSLParameters): SSLParameters {
+    params.setNamedGroups(arrayOf("X25519Kyber768Draft00", "x25519"))
+    return params
+}
+"#;
+        let mut store = FactStore::default();
+        extract("TlsClient.kt", positive.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        let drafts: Vec<_> = store
+            .cryptos
+            .iter()
+            .filter(|c| c.is_obsolete_draft)
+            .collect();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].algorithm, "Kyber768");
+        assert_eq!(drafts[0].span.start_line, 7);
+
+        let negative = r#"
+package com.acme.edge
+
+import javax.net.ssl.SSLParameters
+
+const val KEM = "ML-KEM-768"
+
+fun upstreamParameters(params: SSLParameters): SSLParameters {
+    params.setNamedGroups(arrayOf("X25519MLKEM768", "x25519"))
+    return params
+}
+"#;
+        let mut store = FactStore::default();
+        extract("TlsClient.kt", negative.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert!(
+            !store.cryptos.iter().any(|c| c.is_obsolete_draft),
+            "{:?}",
+            store.cryptos
+        );
+    }
 }

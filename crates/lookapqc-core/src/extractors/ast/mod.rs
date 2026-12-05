@@ -101,48 +101,76 @@ pub fn resolve_string_or_const(
     consts.get(raw).cloned()
 }
 
-/// Detects pre-standard NIST round-3/draft PQC algorithm identifiers.
+/// Detects pre-standard NIST round-3/draft PQC algorithm identifiers, including hybrid TLS
+/// group names built on them (`X25519Kyber768Draft00`, `SecP256r1Kyber768Draft00`,
+/// `X25519Kyber768`), which report the base draft family (`Kyber768`).
 pub fn detect_obsolete_draft(text: &str) -> Option<&'static str> {
     let lower = text.to_ascii_lowercase();
-    let candidates: &[(&str, &str)] = &[
-        ("kyber1024", "Kyber1024"),
-        ("kyber768", "Kyber768"),
-        ("kyber512", "Kyber512"),
-        ("kyber", "Kyber"),
-        ("dilithium5", "Dilithium5"),
-        ("dilithium3", "Dilithium3"),
-        ("dilithium2", "Dilithium2"),
-        ("dilithium", "Dilithium"),
-        ("sphincs+", "SPHINCS+"),
-        ("sphincs", "SPHINCS"),
-        ("falcon-1024", "Falcon-1024"),
-        ("falcon1024", "Falcon1024"),
-        ("falcon-512", "Falcon-512"),
-        ("falcon512", "Falcon512"),
+    // The third field allows a `Draft<NN>` tag right after the needle. Hybrid draft TLS group
+    // names exist only for the sized Kyber KEMs, so no other needle gets the tag.
+    let candidates: &[(&str, &str, bool)] = &[
+        ("kyber1024", "Kyber1024", true),
+        ("kyber768", "Kyber768", true),
+        ("kyber512", "Kyber512", true),
+        ("kyber", "Kyber", false),
+        ("dilithium5", "Dilithium5", false),
+        ("dilithium3", "Dilithium3", false),
+        ("dilithium2", "Dilithium2", false),
+        ("dilithium", "Dilithium", false),
+        ("sphincs+", "SPHINCS+", false),
+        ("sphincs", "SPHINCS", false),
+        ("falcon-1024", "Falcon-1024", false),
+        ("falcon1024", "Falcon1024", false),
+        ("falcon-512", "Falcon-512", false),
+        ("falcon512", "Falcon512", false),
     ];
 
-    for &(needle, canonical) in candidates {
-        if has_word_boundary_match(&lower, needle) {
+    for &(needle, canonical, draft_tag) in candidates {
+        if has_word_boundary_match(&lower, needle, draft_tag) {
             return Some(canonical);
         }
     }
     None
 }
 
-fn has_word_boundary_match(haystack: &str, needle: &str) -> bool {
+/// Lowercase tag that pre-standard hybrid group names append directly to the KEM token
+/// (`kyber768draft00`), so a plain right word boundary never matches them.
+const DRAFT_TAG: &[u8] = b"draft";
+
+fn has_word_boundary_match(haystack: &str, needle: &str, draft_tag: bool) -> bool {
     let bytes = haystack.as_bytes();
     let mut start = 0;
     while let Some(rel) = haystack[start..].find(needle) {
         let idx = start + rel;
         let end = idx + needle.len();
         let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphabetic();
-        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-        if left_ok && right_ok {
+        if left_ok && is_right_boundary(bytes, end, draft_tag) {
             return true;
         }
-        start = idx + needle.len();
+        start = end;
     }
     false
+}
+
+/// True at the end of `bytes` or before a non-alphanumeric byte. With `draft_tag`, also true
+/// before a `draft` tag whose optional digits run up to such a boundary (`draft00`, but not
+/// `drafting` or `draft00x`).
+fn is_right_boundary(bytes: &[u8], end: usize, draft_tag: bool) -> bool {
+    let at_boundary = |i: usize| bytes.get(i).is_none_or(|b| !b.is_ascii_alphanumeric());
+    if at_boundary(end) {
+        return true;
+    }
+    if !draft_tag {
+        return false;
+    }
+    let Some(after_tag) = bytes
+        .get(end..)
+        .and_then(|rest| rest.strip_prefix(DRAFT_TAG))
+    else {
+        return false;
+    };
+    let digits = after_tag.iter().take_while(|b| b.is_ascii_digit()).count();
+    at_boundary(end + DRAFT_TAG.len() + digits)
 }
 
 pub fn is_asymmetric_jwt_alg(alg: &str) -> bool {
@@ -305,6 +333,44 @@ mod tests {
             classify_cookie_token_signal(Some("refresh_token"), "refreshVal"),
             Some(false)
         );
+    }
+
+    #[test]
+    fn obsolete_draft_matches_hybrid_draft_group_names() {
+        for (text, expected) in [
+            ("X25519Kyber768Draft00", "Kyber768"),
+            ("\"X25519Kyber768Draft00\"", "Kyber768"),
+            ("SecP256r1Kyber768Draft00", "Kyber768"),
+            ("P256Kyber768Draft00", "Kyber768"),
+            ("X25519Kyber512Draft00", "Kyber512"),
+            ("x25519kyber768draft00:X25519", "Kyber768"),
+            ("X25519Kyber768", "Kyber768"),
+            ("x25519_kyber768", "Kyber768"),
+            ("Kyber768Draft", "Kyber768"),
+        ] {
+            assert_eq!(detect_obsolete_draft(text), Some(expected), "{text}");
+        }
+    }
+
+    #[test]
+    fn obsolete_draft_ignores_standard_names_and_non_draft_suffixes() {
+        for text in [
+            "X25519MLKEM768",
+            "\"X25519MLKEM768\"",
+            "ML-KEM-768",
+            "SecP256r1MLKEM768",
+            "MLKEM768X25519",
+            "Kyber768Migration",
+            "kyberClient",
+            "Kyber768Drafting",
+            "Kyber768Draft00x",
+            "Kyberpunk",
+            "KyberDraft00",
+            "dilithiumDraft",
+            "Dilithium3Draft00",
+        ] {
+            assert_eq!(detect_obsolete_draft(text), None, "{text}");
+        }
     }
 
     /// Wave-1 grammar compatibility gate: every grammar must load into `tree-sitter = 0.25`
