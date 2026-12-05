@@ -1,6 +1,6 @@
 # LookAPQC Roadmap
 
-LookAPQC is built in three focused phases. Each phase produces an independently verifiable deliverable with explicit scope boundaries.
+LookAPQC was built in three focused phases (0.1.0–0.2.0) and now grows in language waves (0.3.0–0.5.0). Each phase or wave produces an independently verifiable deliverable with explicit scope boundaries.
 
 ## Phase 1 — Core Pre-flight & Blast-Radius Guardrail (CLI)
 
@@ -41,7 +41,35 @@ LookAPQC is built in three focused phases. Each phase produces an independently 
 - **Exit Criteria:**
   - Deterministic offline test suite + reproducible benchmark harness (`agent_benchmark.rs`) verified across all 9 fixture repositories (token reduction, 100% adversarial draft/downgrade/overflow/runtime catch rate, automated codemod + verify happy path, and live in-process `X25519MLKEM768` / `MiddleboxMtuDrop` handshake tests).
 
-## Beyond MVP (Commercial / Pro Horizon)
+## Language Expansion Waves
+
+Every wave answers *"what breaks when I actually replace this algorithm?"* for its ecosystems: crypto API discovery mapped onto the existing rules `LPQC001`–`LPQC013` (no new rule IDs), blast-radius surfaces (ORM columns, app-server header limits, cookies), runtime gates read from the versioned compatibility database, runtime-gated `LPQC003` codemods, and minimal-token slices. Signature-algorithm and schema-widening edits stay agent refactors. Design: [`docs/superpowers/specs/2026-12-04-lookapqc-language-expansion-design.md`](./docs/superpowers/specs/2026-12-04-lookapqc-language-expansion-design.md).
+
+### Wave 1 — `0.3.0`: Compatibility DB, JVM & .NET (Implemented, open-source launch)
+
+- **Scope:**
+  - Versioned compatibility database (`compat/*.toml`, primary source + `last_verified` per entry, `[compat] db_dir` override, `compat_db_version` in every report).
+  - Per-ecosystem `KexOwner` resolution (`Jsse` with the JDK 27 boundary, `BouncyCastle`, `DotNetOs`) and `RuntimeConfidence::InferredFromBuildTarget`.
+  - Java, Kotlin, Scala and C# AST extractors; Maven/Gradle/sbt and .NET manifests; JDK and `mcr.microsoft.com/dotnet` images; Spring Boot and Kestrel header limits; JPA and EF Core columns.
+  - Codemods for JSSE named groups and protocol caps, Dockerfile `-Djdk.tls.namedGroups`, and C# `EnabledSslProtocols`; Java/Kotlin/Scala/C# slicer; JWT library ML-DSA status in the plan.
+- **Exit Criteria (met):**
+  - 12 fixtures (`java-spring-jwt-jpa`, `jvm-kotlin-scala-pinned`, `dotnet-kestrel-efcore` added) with golden snapshots in all four renderers, byte-identical parallel scans, and zero private-key leakage.
+  - 6/6 codemod happy paths and 6/6 adversarial mutations in the `verify_sandbox` benchmark.
+  - Release binary measured and recorded (36.9 MB unstripped on macOS arm64; revisit above ~40 MB).
+
+### Wave 2 — `0.4.0`: C/C++ & Rust
+
+- **C/C++:** OpenSSL API family (OpenSSL, LibreSSL, BoringSSL, AWS-LC `SSL_CTX_*`) under `KexOwner::OpenSsl`; fixed-size signature/key buffers passed to `EVP_DigestSign`/`ECDSA_sign`/`RSA_sign`; codemods for `SSL_CTX_set1_groups_list` and `SSL_CTX_set_max_proto_version`.
+- **Rust:** `rustls` with `aws-lc-rs` / `ring` providers (`KexOwner::RustlsAwsLc` / `RustlsRing`) and the `openssl` crate; Diesel `Varchar` columns, hyper/axum header limits; codemods for rustls key-exchange group lists plus provider feature advice.
+- Wave-2 fixtures and a binary-size check against the ~40 MB threshold (four more grammars).
+
+### Wave 3 — `0.5.0`: PHP & Ruby (commercial launch)
+
+- **PHP:** `KexOwner::OpenSsl`; Laravel `$table->string()` (default 255), Doctrine `Column(length)`, `setcookie`; codemods for stream-context `ecdh_curve`.
+- **Ruby:** `KexOwner::OpenSsl`; Rails cookie store 4 KB (`CookieOverflow`), ActiveRecord `limit:` (adapter-dependent, advisory); codemods for `SSLContext#ecdh_curves=`.
+- wolfSSL and mbedTLS are deferred past `0.5.0`.
+
+## Commercial / Pro Horizon (after 0.5.0)
 
 - Fleet multi-repository orchestration (GitHub App / GitLab CI PR automation).
 - Active production endpoint & WAF/middlebox probing for assets outside Git.
