@@ -10,6 +10,8 @@ use lookapqc_core::{
     ThreatClass,
 };
 
+use crate::codemod::csharp_tls;
+use crate::codemod::jvm_tls::JvmLang;
 use crate::error::RemediateError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -103,7 +105,7 @@ pub fn build_plan(report: &Report, config: &LookapqcConfig) -> MigrationPlan {
                     action: finding.action.clone(),
                 });
             }
-            "LPQC003" | "LPQC005" if finding.safe_to_codemod => {
+            "LPQC003" | "LPQC005" if finding.safe_to_codemod && !needs_agent_refactor(finding) => {
                 steps.push(PlanStep {
                     id: String::new(),
                     bucket: PlanBucket::AutoCodemod,
@@ -396,6 +398,21 @@ fn is_source_code_path(path: &str) -> bool {
         || lower.ends_with(".cjs")
         || lower.ends_with(".go")
         || lower.ends_with(".py")
+        || JvmLang::from_path(path).is_some()
+        || csharp_tls::is_csharp_source(path)
+}
+
+/// Target the scanner gives a TLS 1.2-cap protocol pin: the only `LPQC003` shape the C#
+/// codemod rewrites (`EnabledSslProtocols`).
+const PROTOCOL_CAP_TARGET: &str = "TLS 1.3 (X25519MLKEM768)";
+
+/// C# `LPQC003` pins other than protocol caps (`CipherSuitesPolicy`, `ECDiffieHellman.Create`,
+/// `ECDiffieHellmanCng`) have no surgical codemod, so they need an agent refactor even when the
+/// runtime is confirmed.
+fn needs_agent_refactor(finding: &Finding) -> bool {
+    finding.rule == "LPQC003"
+        && csharp_tls::is_csharp_source(&finding.primary.path)
+        && finding.target_alg != PROTOCOL_CAP_TARGET
 }
 
 /// The compatibility database the scan used: the preloaded override when `[compat] db_dir`
@@ -813,5 +830,169 @@ last_verified = "2026-12-05"
             blocker(&plan, "io.jsonwebtoken:jjwt-api").governance_action,
             finding_action(&other_version, "io.jsonwebtoken:jjwt-api")
         );
+    }
+
+    #[test]
+    fn jvm_and_dotnet_refactors_land_in_agent_refactor_with_slices() {
+        use lookapqc_core::scan_repo;
+        use std::fs;
+
+        let files: &[(&str, &str)] = &[
+            ("Dockerfile", "FROM mcr.microsoft.com/dotnet/aspnet:11.0\n"),
+            (
+                "appsettings.json",
+                "{\n  \"Kestrel\": {\n    \"Limits\": {\n      \"MaxRequestHeadersTotalSize\": 4096\n    }\n  }\n}\n",
+            ),
+            (
+                "src/Acme/TokenService.cs",
+                "using System.Net.Security;\nusing System.Security.Authentication;\nusing System.Security.Cryptography;\nusing Microsoft.IdentityModel.Tokens;\n\nnamespace Acme;\n\npublic class TokenService\n{\n    public void Sign(SecurityKey key)\n    {\n        using var rsa = RSA.Create(2048);\n        var creds = new SigningCredentials(key, SecurityAlgorithms.RsaSha256);\n    }\n\n    public SslServerAuthenticationOptions Tls() => new SslServerAuthenticationOptions\n    {\n        EnabledSslProtocols = SslProtocols.Tls12\n    };\n\n    public CipherSuitesPolicy Policy() => new CipherSuitesPolicy(new[]\n    {\n        TlsCipherSuite.TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,\n    });\n}\n",
+            ),
+            (
+                "src/Acme/SessionEntity.cs",
+                "using System.ComponentModel.DataAnnotations;\nusing System.ComponentModel.DataAnnotations.Schema;\n\nnamespace Acme.Data;\n\n[Table(\"auth_sessions\")]\npublic class SessionEntity\n{\n    [MaxLength(256)]\n    public string PublicKey { get; set; } = string.Empty;\n}\n",
+            ),
+            (
+                "src/main/java/com/acme/SessionRecord.java",
+                "package com.acme;\n\nimport jakarta.persistence.Column;\nimport jakarta.persistence.Entity;\nimport jakarta.persistence.Table;\n\n@Entity\n@Table(name = \"auth_sessions\")\npublic class SessionRecord {\n    @Column(length = 512)\n    private byte[] signature;\n}\n",
+            ),
+            (
+                "src/main/java/com/acme/Signer.java",
+                "package com.acme;\n\nimport io.jsonwebtoken.Jwts;\nimport io.jsonwebtoken.SignatureAlgorithm;\nimport java.security.Key;\nimport java.security.Signature;\nimport org.springframework.http.ResponseCookie;\n\npublic class Signer {\n    public void sign(Key key) throws Exception {\n        Signature.getInstance(\"SHA256withRSA\");\n        String signedJwt = Jwts.builder().signWith(key, SignatureAlgorithm.RS256).compact();\n        ResponseCookie.from(\"id_token\", signedJwt).httpOnly(true).build();\n    }\n}\n",
+            ),
+            (
+                "src/main/kotlin/Signer.kt",
+                "import java.security.Signature\n\nclass KtSigner {\n    fun sign() {\n        Signature.getInstance(\"SHA256withECDSA\")\n    }\n}\n",
+            ),
+            (
+                "src/main/scala/Signer.scala",
+                "import java.security.Signature\n\nobject ScSigner {\n  def sign(): Unit = {\n    Signature.getInstance(\"SHA256withRSA\")\n  }\n}\n",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        for (path, body) in files {
+            let full = dir.path().join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, body).unwrap();
+        }
+        let cfg = LookapqcConfig::default();
+        let report = scan_repo(dir.path(), &cfg, None).unwrap();
+        let plan = build_plan(&report, &cfg);
+
+        let step_for = |f: &Finding| plan.steps.iter().find(|s| s.finding_id == f.id);
+        let assert_agent_refactor = |f: &Finding| {
+            let step = step_for(f).unwrap_or_else(|| {
+                panic!(
+                    "{} at {} has no plan step: {:#?}",
+                    f.rule,
+                    f.primary.compact_ref(),
+                    plan
+                )
+            });
+            assert_eq!(step.bucket, PlanBucket::AgentRefactor, "{f:#?}");
+            assert!(step.slice_ready && !step.codemod_eligible, "{step:#?}");
+            assert!(
+                plan.external_blockers
+                    .iter()
+                    .all(|b| !b.finding_ids.contains(&f.id)),
+                "{f:#?}"
+            );
+        };
+        let find_all = |rule: &str, path: &str| -> Vec<&Finding> {
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == rule && f.primary.path == path)
+                .collect()
+        };
+        let expect = |rule: &str, path: &str| -> Vec<&Finding> {
+            let hits = find_all(rule, path);
+            assert!(
+                !hits.is_empty(),
+                "no {rule} in {path}: {:#?}",
+                report.findings
+            );
+            hits
+        };
+
+        // Signature migration in every JVM language and C#.
+        for path in [
+            "src/main/java/com/acme/Signer.java",
+            "src/main/kotlin/Signer.kt",
+            "src/main/scala/Signer.scala",
+            "src/Acme/TokenService.cs",
+        ] {
+            expect("LPQC008", path)
+                .into_iter()
+                .for_each(assert_agent_refactor);
+        }
+        // ORM column widening from JPA and EF Core sources.
+        expect("LPQC012", "src/main/java/com/acme/SessionRecord.java")
+            .into_iter()
+            .for_each(assert_agent_refactor);
+        expect("LPQC012", "src/Acme/SessionEntity.cs")
+            .into_iter()
+            .for_each(assert_agent_refactor);
+        // JWT header (Kestrel limit) and cookie overflow.
+        expect("LPQC011", "src/Acme/TokenService.cs")
+            .into_iter()
+            .for_each(assert_agent_refactor);
+        expect("LPQC013", "src/main/java/com/acme/Signer.java")
+            .into_iter()
+            .for_each(assert_agent_refactor);
+
+        // A runtime-confirmed `CipherSuitesPolicy` key-exchange pin has no surgical codemod, so it
+        // is routed to an agent refactor; the `EnabledSslProtocols` pin stays an auto codemod.
+        let tls_pins = expect("LPQC003", "src/Acme/TokenService.cs");
+        let policy_pin = tls_pins
+            .iter()
+            .find(|f| {
+                f.current_alg
+                    .contains("TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
+            })
+            .expect("CipherSuitesPolicy pin");
+        assert!(policy_pin.safe_to_codemod);
+        assert_agent_refactor(policy_pin);
+        let protocol_pin = tls_pins
+            .iter()
+            .find(|f| f.id != policy_pin.id)
+            .expect("EnabledSslProtocols pin");
+        assert!(protocol_pin.safe_to_codemod);
+        let step = step_for(protocol_pin).unwrap();
+        assert_eq!(step.bucket, PlanBucket::AutoCodemod);
+        assert!(step.codemod_eligible);
+
+        // Every slice-ready step resolves to a slice.
+        let slices = crate::slicer::extract_all_agent_slices(dir.path(), &report, &cfg).unwrap();
+        let ready = plan.steps.iter().filter(|s| s.slice_ready).count();
+        assert_eq!(slices.len(), ready);
+        let java_sig = slices
+            .iter()
+            .find(|s| s.rule == "LPQC008" && s.file == "src/main/java/com/acme/Signer.java")
+            .unwrap();
+        assert!(
+            java_sig
+                .code
+                .trim_start()
+                .starts_with("public void sign(Key key)")
+        );
+        assert!(
+            java_sig
+                .imports
+                .contains(&"import java.security.Signature;".to_string())
+        );
+    }
+
+    #[test]
+    fn jvm_and_csharp_sources_count_as_source_code_but_gradle_kotlin_dsl_does_not() {
+        for path in ["A.java", "b/C.kt", "d/E.kts", "F.scala", "g.sc", "H.cs"] {
+            assert!(is_source_code_path(path), "{path}");
+        }
+        for path in [
+            "build.gradle.kts",
+            "app/build.gradle.kts",
+            "settings.gradle.kts",
+        ] {
+            assert!(!is_source_code_path(path), "{path}");
+        }
     }
 }
