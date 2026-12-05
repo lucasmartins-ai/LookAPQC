@@ -554,8 +554,10 @@ fn collect_member_context(
             }
             continue;
         }
-        // Method bodies and free-standing blocks (initializers, block arguments) hold locals.
-        if flavor.member_kinds().contains(&kind) || kind == "block" {
+        // Method bodies and free-standing blocks (initializers, block arguments) hold locals the
+        // scope cannot see, unless they enclose it (a Scala `locally { import …; object … }`).
+        let encloses_scope = range.start <= scope_range.start && range.end >= scope_range.end;
+        if !encloses_scope && (flavor.member_kinds().contains(&kind) || kind == "block") {
             continue;
         }
         if flavor.constant_kinds().contains(&kind) {
@@ -1815,5 +1817,13 @@ model AuditLog {
         let raw = extract_surface_slice("A.scala", src, 7);
         assert_eq!(raw.range.start_line, 6);
         assert_eq!(raw.local_constants, vec!["final val Bits = 2048"]);
+    }
+
+    #[test]
+    fn imports_inside_a_block_that_encloses_the_scope_are_kept() {
+        let src = "object Outer {\n  locally {\n    import java.security.Signature\n    object Inner {\n      def sign(): Unit = {\n        Signature.getInstance(\"SHA256withRSA\")\n      }\n    }\n  }\n}\n";
+        let raw = extract_surface_slice("Outer.scala", src, 6);
+        assert_eq!(raw.range.start_line, 5);
+        assert_eq!(raw.imports, vec!["import java.security.Signature"]);
     }
 }

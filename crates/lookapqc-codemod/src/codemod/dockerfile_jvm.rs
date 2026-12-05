@@ -94,8 +94,16 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
         ));
     };
 
+    // In the JSON exec form a backslash is a JSON escape inside the argument, never the shell
+    // `\"` that closes a quoted value.
+    let exec_form = is_exec_form(&lines[ins.first..=ins.last]);
     let mut value_start = hit + PIN_OPTION.len();
     let after_option = &src[value_start..end];
+    if exec_form && after_option.starts_with('\\') {
+        return Err(format!(
+            "the named-group value contains an escape sequence; {MANUAL_HINT}"
+        ));
+    }
     if after_option.starts_with("\\\"") {
         value_start += 2;
     } else if after_option.starts_with(['"', '\'']) {
@@ -106,17 +114,17 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ']'))
         .unwrap_or(rest.len());
     let value = &rest[..value_len];
-    // A backslash that is neither the closing `\"` nor a line continuation is an escape
-    // (`\u002c`, `\ `) that hides the real value from this check.
-    if let Some(escaped) = rest[value_len..].strip_prefix('\\')
-        && !(escaped.is_empty()
-            || escaped.starts_with('"')
-            || escaped.starts_with('\n')
-            || escaped.starts_with("\r\n"))
-    {
-        return Err(format!(
-            "the named-group value contains an escape sequence; {MANUAL_HINT}"
-        ));
+    // A backslash that is neither the closing `\"` nor a line continuation (which may carry
+    // trailing blanks) is an escape (`\u002c`, `\ x`) that hides the real value from this check.
+    if let Some(escaped) = rest[value_len..].strip_prefix('\\') {
+        let tail = escaped.trim_start_matches([' ', '\t']);
+        let continuation = tail.is_empty() || tail.starts_with('\n') || tail.starts_with("\r\n");
+        let closing_quote = !exec_form && escaped.starts_with('"');
+        if !(continuation || closing_quote) {
+            return Err(format!(
+                "the named-group value contains an escape sequence; {MANUAL_HINT}"
+            ));
+        }
     }
     if value.contains('$') {
         return Err(format!(
@@ -183,7 +191,8 @@ fn logical_instructions(lines: &[PhysLine<'_>]) -> Vec<Instruction> {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
-        let opens_heredocs = matches!(keyword.as_str(), "RUN" | "COPY" | "ADD");
+        let opens_heredocs =
+            matches!(keyword.as_str(), "RUN" | "COPY" | "ADD") && !is_exec_form(&lines[first..=i]);
         out.push(Instruction {
             first,
             last: i,
@@ -227,10 +236,13 @@ fn heredoc_terminators(text: &str) -> Vec<(String, bool)> {
             Some(tail) => (true, tail),
             None => (false, after),
         };
-        let tail = tail.trim_start().trim_start_matches(['"', '\'']);
+        let tail = tail.trim_start().trim_start_matches(['"', '\'', '\\']);
         let word: String = tail
             .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take_while(|c| {
+                !c.is_whitespace()
+                    && !matches!(c, '"' | '\'' | ';' | '|' | '&' | '<' | '>' | '(' | ')')
+            })
             .collect();
         if word
             .chars()
@@ -242,6 +254,37 @@ fn heredoc_terminators(text: &str) -> Vec<(String, bool)> {
         rest = after;
     }
     out
+}
+
+/// Whether an instruction uses the JSON exec form (`CMD ["java", …]`), decided the way Docker
+/// does: once line continuations are removed, the arguments after the keyword and any `--flag`
+/// options parse as a JSON string array. Shell text such as `RUN [ -f x ] && …` does not.
+fn is_exec_form(lines: &[PhysLine<'_>]) -> bool {
+    let joined = lines
+        .iter()
+        .enumerate()
+        .map(|(n, line)| {
+            let text = line.text.trim_end();
+            if n + 1 < lines.len() {
+                text.strip_suffix('\\').unwrap_or(text)
+            } else {
+                text
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let skip_token = |text: &str| {
+        text.trim_start()
+            .split_once(char::is_whitespace)
+            .map_or("", |(_, tail)| tail)
+            .trim_start()
+            .to_string()
+    };
+    let mut args = skip_token(&joined);
+    while args.starts_with("--") {
+        args = skip_token(&args);
+    }
+    serde_json::from_str::<Vec<String>>(args.trim_end()).is_ok()
 }
 
 /// Detects a leading `# escape=<char>` parser directive that is not the default backslash.
@@ -482,6 +525,20 @@ ENV JAVA_TOOL_OPTIONS="-Djdk.tls.namedGroups=${TLS_GROUPS}"
 
         let escaped = "FROM eclipse-temurin:27-jre\nENTRYPOINT [\"java\", \"-Djdk.tls.namedGroups=x25519\\u002cX25519MLKEM768\", \"-jar\", \"app.jar\"]\n";
         assert_refused(escaped, 2, "escape sequence");
+        let exec_quote = "FROM eclipse-temurin:27-jre\nENTRYPOINT [\"java\", \"-Djdk.tls.namedGroups=x25519\\\"\", \"-jar\"]\n";
+        assert_refused(exec_quote, 2, "escape sequence");
+
+        let dashed_word = "FROM eclipse-temurin:27-jre\nCOPY <<EOF-DATA /x\nEOF\nENV JAVA_OPTS=\"-Djdk.tls.namedGroups=x25519\"\nEOF-DATA\n";
+        assert_refused(dashed_word, 4, "start of a Dockerfile instruction");
+    }
+
+    #[test]
+    fn exec_form_heredoc_markers_and_padded_continuations_are_not_refused() {
+        let exec_marker = "FROM eclipse-temurin:27-jre\nRUN [\"echo\", \"<<EOF\"]\nENV JAVA_OPTS=\"-Djdk.tls.namedGroups=x25519\"\n";
+        assert!(plan_edit(exec_marker, &finding_on_line(exec_marker, 3)).is_ok());
+
+        let padded = "FROM eclipse-temurin:27-jre\nENV JAVA_OPTS=-Djdk.tls.namedGroups=x25519\\  \n    OTHER=1\n";
+        assert!(plan_edit(padded, &finding_on_line(padded, 2)).is_ok());
     }
 
     #[test]

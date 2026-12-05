@@ -113,9 +113,10 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
     let qualifier = tls12_qualifier
         .ok_or_else(|| format!("EnabledSslProtocols does not pin Tls12; {SLICE_HINT}"))?;
     // A bare `Tls13` from `using static` could bind to a local, field or parameter of the same
-    // name, so qualify it fully whenever the name already appears in the file.
+    // name, so qualify it fully whenever the name already appears in the file, rooted at
+    // `global::` so that a local or member named `System` cannot capture the qualifier either.
     let qualifier = if qualifier.is_empty() && mentions_identifier(src, "Tls13") {
-        "System.Security.Authentication.SslProtocols.".to_string()
+        "global::System.Security.Authentication.SslProtocols.".to_string()
     } else {
         qualifier
     };
@@ -509,7 +510,7 @@ public static class Shadow
         let written = fs::read_to_string(dir.path().join(path)).unwrap();
         assert!(
             written.contains(
-                "EnabledSslProtocols = Tls12 | System.Security.Authentication.SslProtocols.Tls13"
+                "EnabledSslProtocols = Tls12 | global::System.Security.Authentication.SslProtocols.Tls13"
             ),
             "{written}"
         );
