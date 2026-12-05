@@ -42,7 +42,7 @@ Every capability runs both as a local CLI command and as an MCP tool over `stdio
 
 ## Measured Results
 
-All measurements below were captured locally on Apple Silicon. The live probe and dogfooding numbers were measured on 0.2.0; the fixture suite numbers on 0.3.0.
+All measurements below were captured locally on Apple Silicon. The live probe and dogfooding numbers were measured on 0.1.0; the fixture suite numbers on 0.3.0.
 
 - **Live hybrid PQC TLS probing (`lookapqc verify --probe`):**
   - `cloudflare.com:443`: `hybrid_pqc_negotiated` (`X25519MLKEM768`, `TLSv1.3`, 2,558 B cert chain, 101 ms latency) -> `live_tls_probe` **PASS**.

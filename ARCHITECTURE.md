@@ -80,16 +80,16 @@ Dependency direction is strictly unidirectional: `lookapqc-cli` + `lookapqc-mcp`
 - **ADR-003 — Zero C/C++ cryptographic dependencies in Phase 1:** Deferring `aws-lc-rs` and live TLS probing to Phase 3 keeps Phase 1 pure Rust (`x509-parser` + `tree-sitter`), eliminating CMake/OpenSSL build friction across developer machines and CI runners.
 - **ADR-004 — Opt-in Mosca rule (`x + y > z`):** Static source inspection cannot observe data confidentiality lifetimes (`x`). Computing Mosca only when `data_retention_years` is declared in `lookapqc.toml` prevents fabricated risk scores.
 - **ADR-005 — Deterministic report identifiers and omitted timestamps by default:** CycloneDX `serialNumber` uses UUIDv5 over the canonical report digest and timestamps require `--timestamp`, ensuring byte-for-byte reproducible outputs across parallel `rayon` runs.
+- **ADR-006 — Workspace split (`core` + `codemod` + `verify` + `mcp` + `cli`):** Keeping `lookapqc-core` and `lookapqc-codemod` pure Rust/zero-C while isolating `aws-lc-rs`/`rustls` probing inside `lookapqc-verify` (`live-tls-probe` feature) and protocol framing inside `lookapqc-mcp` preserves fast offline builds and guarantees identical analysis/remediation behavior across CLI and AI agents.
 - **ADR-007 — Versioned compatibility database instead of hardcoded thresholds:** Runtime boundaries change faster than the engine. Every boundary lives in `compat/*.toml` with a primary `source` and `last_verified` date, is embedded at compile time (offline, deterministic), and is reported as `compat_db_version`. Boundaries without primary confirmation are omitted and resolve `Unknown` rather than guessed.
 - **ADR-008 — Per-ecosystem key-exchange ownership:** Which library negotiates TLS decides whether hybrid PQC is on by default (OpenSSL, Go `crypto/tls`, SunJSSE, BCJSSE, the .NET host OS). `KexOwner` makes that explicit and keeps final-stage image evidence ahead of build targets, so a JDK 21 build that ships on a JDK 27 image is not misreported.
 - **ADR-009 — No new rule IDs per language:** JVM and .NET signals map onto `LPQC001`–`LPQC013`, so SARIF baselines, CI gates and policy profiles keep working as languages are added.
-- **ADR-006 — Workspace split (`core` + `codemod` + `verify` + `mcp` + `cli`):** Keeping `lookapqc-core` and `lookapqc-codemod` pure Rust/zero-C while isolating `aws-lc-rs`/`rustls` probing inside `lookapqc-verify` (`live-tls-probe` feature) and protocol framing inside `lookapqc-mcp` preserves fast offline builds and guarantees identical analysis/remediation behavior across CLI and AI agents.
 
 ## 6. Known Limitations (0.3.0)
 
 - Codemod-safe `LPQC003` findings without a surgical handler (for example `jdk.tls.client.protocols`) are counted as `auto_codemod` by the planner but refused by `codemod` with a pointer to `lookapqc slice`.
 - `CipherSuitesPolicy`, `ServicePointManager.SecurityProtocol` and `jdk.tls.client.protocols` pins, and `-Djdk.tls.namedGroups` pins inherited from a non-final Dockerfile stage, are refused and routed to the slicer.
 - Field-level findings (JPA/EF Core columns) slice to the whole enclosing class.
-- Layer-1 verification re-scans only the patched files and tolerates new `size_advisory` findings; cross-file effects are left to `verify`.
+- Layer-1 verification compares each patched file before and after the edit (by rule and finding-line text) and tolerates new `size_advisory` findings; findings a patch could add to other files are left to `verify`.
 - The shared obsolete-draft detector does not match `X25519Kyber768Draft00` in JVM or C# sources.
 - `secret_hygiene` scans file contents only for `--changed` paths; in baseline-only mode an embedded PEM block in a source file relies on scan findings.
