@@ -1,3 +1,4 @@
+pub mod dockerfile_jvm;
 pub mod go_tls;
 pub mod jvm_tls;
 pub mod nginx;
@@ -110,6 +111,8 @@ pub fn run_codemod(
                     go_tls::plan_edit(&src, finding)
                 } else if let Some(lang) = jvm_tls::JvmLang::from_path(&path) {
                     jvm_tls::plan_edit(&src, finding, lang).map(Some)
+                } else if dockerfile_jvm::is_dockerfile(&path) {
+                    dockerfile_jvm::plan_edit(&src, finding).map(Some)
                 } else {
                     Err("application-layer TLS pin requires refactor slice instead of infra codemod"
                         .to_string())
