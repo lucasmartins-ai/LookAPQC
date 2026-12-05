@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- `lookapqc verify` / MCP `verify_sandbox`: with `--baseline <REF>` and no `--changed` paths, `secret_hygiene` now compares the working tree with the `git archive` snapshot and fails when a file holds a PEM private-key block that its baseline version does not. A PEM block embedded in a Java, C#, shell or other text file is now caught, not only `.key` and standalone PEM files. Blocks are compared whole (lines trimmed), so a replaced key is caught while a key that was already in the baseline is not reported again when its file is edited or the block is re-indented. Files are listed with the scanner's ignore rules (`.gitignore`, `.lookapqcignore`, `[scan] ignore`, default skip directories) and read up to `--max-file-bytes` (512 KiB for key and certificate files); binary (NUL), non-UTF-8 and `fixtures/` files are skipped. Submodule contents and `export-ignore` paths are missing from the archive, so a PEM block there counts as new.
+- `secret_hygiene` (all modes): a PEM private key is a block from a `-----BEGIN <LABEL>-----` marker to the next `-----END <LABEL>-----` marker (uppercase label, digits, spaces and hyphens, containing `PRIVATE KEY`) with a base64 body, on one line (escaped `\n` literal) or several. A key pasted without its END marker is still a block: its body is the run of base64 lines after the header. A script or document that only names the markers no longer fails the gate, and every block on a line is checked. Each file yields at most one violation, carrying the path and header line only; a `.key` file that scan findings already report is no longer listed twice.
+
 ## [0.3.0] - 2026-12-05
 
 Wave 1 of the language expansion: a versioned compatibility database, Java/Kotlin/Scala and C# coverage across all five primitives, and three new end-to-end fixtures. No new rule IDs: every JVM and .NET signal maps onto `LPQC001`–`LPQC013`.

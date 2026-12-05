@@ -92,4 +92,4 @@ Dependency direction is strictly unidirectional: `lookapqc-cli` + `lookapqc-mcp`
 - Field-level findings (JPA/EF Core columns) slice to the whole enclosing class.
 - Layer-1 verification compares each patched file before and after the edit (by rule and finding-line text) and tolerates new `size_advisory` findings; findings a patch could add to other files are left to `verify`.
 - The shared obsolete-draft detector does not match `X25519Kyber768Draft00` in JVM or C# sources.
-- `secret_hygiene` scans file contents only for `--changed` paths; in baseline-only mode an embedded PEM block in a source file relies on scan findings.
+- Baseline-only `secret_hygiene` compares file contents with the `git archive` snapshot, which lacks submodule contents and `export-ignore` paths, so a PEM block there counts as new.

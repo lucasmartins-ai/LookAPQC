@@ -358,6 +358,182 @@ fn no_output_of_any_fixture_leaks_planted_private_key_bytes() {
     }
 }
 
+#[test]
+fn secret_hygiene_catches_pem_blocks_added_after_the_git_baseline_without_changed_paths() {
+    let [
+        (key_path, key_body),
+        (java_path, java_body),
+        (cs_path, cs_body),
+    ] = PLANTED_KEYS
+    else {
+        panic!("PLANTED_KEYS must hold the .key file, the Java source and the C# source");
+    };
+    let dir = TempDir::new().unwrap();
+    let write = |rel: &str, body: &[u8]| {
+        let path = dir.path().join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, body).unwrap();
+    };
+    // Baseline: the Java source exists without a key, and a committed C# file already embeds one.
+    write(
+        java_path,
+        b"package com.acme.leak;\n\npublic class EmbeddedKey {\n}\n",
+    );
+    write("legacy/Committed.cs", cs_body.as_bytes());
+    write("config/swap.sh", key_body.as_bytes());
+    write("config/prepend.sh", key_body.as_bytes());
+    // Above `max_file_bytes` but within the baseline extraction cap.
+    write(
+        "config/grown.sh",
+        format!("{key_body}{}\n", "#".repeat(70_000)).as_bytes(),
+    );
+    write(".gitignore", b"ignored/\n");
+    init_git_repo(dir.path());
+    // A different key with the same header count: the planted body lines in reverse order.
+    let mut rotated: Vec<&str> = key_body.lines().collect();
+    rotated[1..3].reverse();
+    let rotated = format!("{}\n", rotated.join("\n"));
+    assert_ne!(rotated, *key_body);
+
+    let mut cfg = LookapqcConfig::default();
+    cfg.scan.max_file_bytes = 65_536;
+    let baseline_only = VerifyOptions {
+        baseline_ref: Some("HEAD".to_string()),
+        ..VerifyOptions::default()
+    };
+    let hygiene = |report: &lookapqc_verify::VerifySandboxReport| {
+        report
+            .gates
+            .iter()
+            .find(|g| g.gate == "secret_hygiene")
+            .cloned()
+            .unwrap()
+    };
+
+    // A key that is already in the baseline is not a new violation.
+    let clean = verify_sandbox(dir.path(), &cfg, &baseline_only).unwrap();
+    assert_eq!(hygiene(&clean).status, GateStatus::Pass, "{clean:#?}");
+
+    // Planted after the baseline, with no `--changed` paths: a tracked source edited to embed a
+    // key, a new C# source, a new `.key` file and a file type the scanner does not classify.
+    write(java_path, java_body.as_bytes());
+    write(cs_path, cs_body.as_bytes());
+    write(key_path, key_body.as_bytes());
+    write("deploy/bootstrap.sh", key_body.as_bytes());
+    // A key pasted without its END line is still key material.
+    let footerless: String = key_body
+        .lines()
+        .filter(|l| !l.starts_with("-----END"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_eq!(footerless.lines().count(), 3);
+    write("deploy/footerless.sh", footerless.as_bytes());
+    // Same number of headers as the baseline: one key replaced, one inserted before the old one.
+    write("config/swap.sh", rotated.as_bytes());
+    write(
+        "config/prepend.sh",
+        format!("{rotated}{key_body}").as_bytes(),
+    );
+    // Not flagged: an unrelated edit to the file whose key predates the baseline, a script that
+    // only searches for PEM headers, a gitignored file, a binary (NUL) file and a file above
+    // `max_file_bytes`.
+    write(
+        "legacy/Committed.cs",
+        format!("{cs_body}// unrelated edit\n").as_bytes(),
+    );
+    // The baseline copy of this file was above `max_file_bytes`; its key is not new.
+    write(
+        "config/grown.sh",
+        format!("{key_body}# trimmed\n").as_bytes(),
+    );
+    write(
+        "scripts/find-keys.sh",
+        b"grep -E 'BEGIN [A-Z ]*PRIVATE KEY' \"$1\"\ngrep -E -- '-----BEGIN .* PRIVATE KEY-----' \"$1\"\n",
+    );
+    write("ignored/local.sh", key_body.as_bytes());
+    write("blob.dat", format!("{key_body}\0").as_bytes());
+    write(
+        "huge.txt",
+        format!("{key_body}{}", "#".repeat(70_000)).as_bytes(),
+    );
+
+    let verified = verify_sandbox(dir.path(), &cfg, &baseline_only).unwrap();
+    assert!(!verified.passed);
+    let gate = hygiene(&verified);
+    assert_eq!(gate.status, GateStatus::Fail);
+    let flagged: std::collections::BTreeSet<&str> =
+        gate.violations.iter().map(|v| v.path.as_str()).collect();
+    assert_eq!(
+        flagged,
+        [
+            *cs_path,
+            "config/prepend.sh",
+            "config/swap.sh",
+            "deploy/bootstrap.sh",
+            "deploy/footerless.sh",
+            *java_path,
+            *key_path,
+        ]
+        .into_iter()
+        .collect(),
+        "{:#?}",
+        gate.violations
+    );
+    // One violation per file, even for the `.key` file that scan findings also report.
+    assert_eq!(
+        gate.violations.len(),
+        flagged.len(),
+        "{:#?}",
+        gate.violations
+    );
+    // Metadata only: the header line of the new block, never its body.
+    let line_of = |path: &str| {
+        let v = gate.violations.iter().find(|v| v.path == path).unwrap();
+        assert_eq!(v.rule, "SECRET_HYGIENE");
+        v.line
+    };
+    assert_eq!(line_of(java_path), 7);
+    assert_eq!(line_of("config/swap.sh"), 1);
+    assert_eq!(line_of("config/prepend.sh"), 1);
+    assert_eq!(line_of("deploy/footerless.sh"), 1);
+
+    // `--changed` mode applies the same block definition to a footerless key.
+    let changed = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_ref: Some("HEAD".to_string()),
+            changed_files: vec!["deploy/footerless.sh".to_string()],
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    let changed_gate = hygiene(&changed);
+    assert_eq!(changed_gate.status, GateStatus::Fail);
+    assert!(
+        changed_gate
+            .violations
+            .iter()
+            .any(|v| v.path == "deploy/footerless.sh" && v.line == 1),
+        "{:#?}",
+        changed_gate.violations
+    );
+
+    for text in [
+        lookapqc_verify::render_verify_json(&verified).unwrap(),
+        lookapqc_verify::render_verify_terminal(&verified, true),
+        lookapqc_verify::render_verify_json(&changed).unwrap(),
+        lookapqc_verify::render_verify_terminal(&changed, true),
+    ] {
+        for marker in leak_markers() {
+            assert!(
+                !text.contains(marker.as_str()),
+                "verify output leaks private-key body bytes ({marker})"
+            );
+        }
+    }
+}
+
 /// Shortest private-key body fragment the leak test looks for.
 const LEAK_WINDOW: usize = 12;
 

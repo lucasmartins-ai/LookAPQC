@@ -3,11 +3,15 @@ use std::path::{Component, Path};
 
 use lookapqc_codemod::codemod::patch::read_repo_file_utf8;
 use lookapqc_codemod::codemod::{ToolCheckStatus, verify_repo_tools_staged};
+use lookapqc_core::walker::{
+    FileKind, MAX_CERT_FILE_BYTES, classify_path, list_repo_files, read_bounded,
+};
 use lookapqc_core::{
     AssetRecord, DiagnosticKind, LookapqcConfig, ReadinessStatus, Report, SizeBudgetStatus,
     scan_repo,
 };
 use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
 
 use crate::baseline::{self, GitBaselineSnapshot};
 use crate::error::VerifyError;
@@ -97,29 +101,43 @@ pub fn verify_sandbox(
     let changed_set = normalize_changed_files(&opts.changed_files)?;
     let current = scan_repo(repo_root, config, None)?;
 
-    let (baseline_source, baseline_opt): (BaselineSource, Option<Report>) =
-        if let Some(ref raw_ref) = opts.baseline_ref {
-            let GitBaselineSnapshot { commit_oid, report } =
-                baseline::scan_git_baseline(repo_root, raw_ref, config)?;
-            (
-                BaselineSource::GitRef {
-                    reference: raw_ref.trim().to_string(),
-                    commit_oid,
-                },
-                Some(report),
-            )
-        } else if let Some(ref rep) = opts.baseline_report {
-            (BaselineSource::InlineReport, Some(rep.clone()))
-        } else {
-            (BaselineSource::None, None)
-        };
+    let (baseline_source, baseline_opt, baseline_tree): (
+        BaselineSource,
+        Option<Report>,
+        Option<TempDir>,
+    ) = if let Some(ref raw_ref) = opts.baseline_ref {
+        let GitBaselineSnapshot {
+            commit_oid,
+            report,
+            tree,
+        } = baseline::scan_git_baseline(repo_root, raw_ref, config)?;
+        (
+            BaselineSource::GitRef {
+                reference: raw_ref.trim().to_string(),
+                commit_oid,
+            },
+            Some(report),
+            Some(tree),
+        )
+    } else if let Some(ref rep) = opts.baseline_report {
+        (BaselineSource::InlineReport, Some(rep.clone()), None)
+    } else {
+        (BaselineSource::None, None, None)
+    };
 
     let mut gates = vec![
         eval_no_obsolete_drafts(repo_root, &current, baseline_opt.as_ref(), &changed_set)?,
         eval_no_algorithm_downgrade(&current, baseline_opt.as_ref(), &changed_set),
         eval_byte_budget_safety(&current, baseline_opt.as_ref(), &changed_set),
         eval_no_new_parse_or_runtime_breaks(&current, baseline_opt.as_ref(), &changed_set),
-        eval_secret_hygiene(repo_root, &current, baseline_opt.as_ref(), &changed_set)?,
+        eval_secret_hygiene(
+            repo_root,
+            config,
+            &current,
+            baseline_opt.as_ref(),
+            baseline_tree.as_ref().map(TempDir::path),
+            &changed_set,
+        )?,
     ];
 
     if opts.verify_tools {
@@ -577,8 +595,10 @@ fn asset_shares_legacy_runtime(asset: &AssetRecord, report: &Report) -> bool {
 
 fn eval_secret_hygiene(
     repo_root: &Path,
+    config: &LookapqcConfig,
     current: &Report,
     baseline: Option<&Report>,
+    baseline_tree: Option<&Path>,
     changed: &BTreeSet<String>,
 ) -> Result<VerificationGateResult, VerifyError> {
     let base_key_paths: BTreeSet<&str> = baseline
@@ -615,28 +635,237 @@ fn eval_secret_hygiene(
         }
     }
 
+    // One violation per file: a path already reported from scan findings is not reported again.
+    let mut flagged: BTreeSet<String> = violations.iter().map(|v| v.path.clone()).collect();
+
     for rel in changed {
-        if is_test_or_fixture_path(rel) {
+        if is_test_or_fixture_path(rel) || flagged.contains(rel) {
             continue;
         }
         let Ok(text) = read_repo_file_utf8(repo_root, rel) else {
             continue;
         };
-        for (idx, line) in text.lines().enumerate() {
-            if line.contains("BEGIN ") && line.contains("PRIVATE KEY") {
-                violations.push(SandboxViolation {
-                    rule: "SECRET_HYGIENE".to_string(),
-                    path: rel.clone(),
-                    line: (idx + 1) as u32,
-                    message: "PEM private key header detected in changed file (body redacted)"
-                        .to_string(),
-                });
-                break;
-            }
+        if let Some((line, _)) = pem_private_key_blocks(&text).into_iter().next() {
+            flagged.insert(rel.clone());
+            violations.push(SandboxViolation {
+                rule: "SECRET_HYGIENE".to_string(),
+                path: rel.clone(),
+                line,
+                message: "PEM private key header detected in changed file (body redacted)"
+                    .to_string(),
+            });
         }
     }
 
+    // Baseline-only mode: derive the changed files from the `git archive` snapshot, so a PEM
+    // block embedded in a source file is caught without `--changed` paths.
+    if changed.is_empty()
+        && let Some(baseline_root) = baseline_tree
+    {
+        violations.extend(
+            pem_blocks_added_since_baseline(repo_root, baseline_root, config)?
+                .into_iter()
+                .filter(|v| !flagged.contains(&v.path)),
+        );
+    }
+
     finalize_gate("secret_hygiene", violations)
+}
+
+/// Flags every file under `repo_root` that differs from its counterpart in `baseline_root`
+/// (absent there, or different bytes) and holds a PEM private-key block that counterpart does
+/// not, comparing whole blocks so a replaced key is caught. Violations carry the path and the
+/// new block's header line only, never the key body.
+fn pem_blocks_added_since_baseline(
+    repo_root: &Path,
+    baseline_root: &Path,
+    config: &LookapqcConfig,
+) -> Result<Vec<SandboxViolation>, VerifyError> {
+    let mut violations = Vec::new();
+    for file in list_repo_files(repo_root, config)? {
+        if is_test_or_fixture_path(&file.rel_path) {
+            continue;
+        }
+        let max_bytes = if classify_path(&file.rel_path).is_some_and(FileKind::is_cert_or_key) {
+            MAX_CERT_FILE_BYTES
+        } else {
+            config.scan.max_file_bytes
+        };
+        let Some(text) = read_text_bounded(&file.abs_path, max_bytes) else {
+            continue;
+        };
+        let blocks = pem_private_key_blocks(&text);
+        if blocks.is_empty() {
+            continue;
+        }
+        let base_text = file.abs_path.strip_prefix(repo_root).ok().and_then(|rel| {
+            // The snapshot keeps files up to the extraction cap; read them whole so a file
+            // that shrank below `max_bytes` is still compared with its baseline version.
+            let base_cap = config.scan.max_file_bytes.max(MAX_CERT_FILE_BYTES);
+            read_text_bounded(&baseline_root.join(rel), base_cap)
+        });
+        if base_text.as_deref() == Some(text.as_str()) {
+            continue;
+        }
+        let mut base_blocks: BTreeMap<String, usize> = BTreeMap::new();
+        for (_, block) in base_text
+            .as_deref()
+            .map(pem_private_key_blocks)
+            .unwrap_or_default()
+        {
+            *base_blocks.entry(block).or_insert(0) += 1;
+        }
+        let first_new =
+            blocks
+                .into_iter()
+                .find_map(|(line, block)| match base_blocks.get_mut(&block) {
+                    Some(n) if *n > 0 => {
+                        *n -= 1;
+                        None
+                    }
+                    _ => Some(line),
+                });
+        if let Some(line) = first_new {
+            violations.push(SandboxViolation {
+                rule: "SECRET_HYGIENE".to_string(),
+                path: file.rel_path,
+                line,
+                message: "PEM private key block added since the baseline (body redacted)"
+                    .to_string(),
+            });
+        }
+    }
+    Ok(violations)
+}
+
+/// Reads a regular file of at most `max_bytes` as UTF-8 text; `None` for an absent, oversized,
+/// binary (NUL) or non-UTF-8 file.
+fn read_text_bounded(path: &Path, max_bytes: usize) -> Option<String> {
+    let bytes = read_bounded(path, max_bytes).ok()??;
+    if bytes.contains(&0) {
+        return None;
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Byte range of the first `-----<kind> <LABEL>-----` marker in `line` whose label contains
+/// `PRIVATE KEY` and only uppercase ASCII letters, digits, spaces and hyphens (RFC 7468 style).
+fn pem_private_key_marker(line: &str, kind: &str) -> Option<(usize, usize)> {
+    let open = format!("-----{kind} ");
+    let mut from = 0;
+    while let Some(found) = line.get(from..).and_then(|rest| rest.find(&open)) {
+        let start = from + found;
+        let label_start = start + open.len();
+        let rest = line.get(label_start..)?;
+        if let Some(label_len) = rest.find("-----") {
+            let label = &rest[..label_len];
+            if label.contains("PRIVATE KEY")
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ' || b == b'-')
+            {
+                return Some((start, label_start + label_len + "-----".len()));
+            }
+        }
+        from = label_start;
+    }
+    None
+}
+
+/// Shortest base64 run a PEM body must hold, so a header and footer with nothing between them
+/// (a search pattern, documentation) are not mistaken for a key.
+const PEM_BODY_MIN_BASE64_RUN: usize = 16;
+
+fn has_base64_run(text: &str) -> bool {
+    let mut run = 0;
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=') {
+            run += 1;
+            if run >= PEM_BODY_MIN_BASE64_RUN {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// Every PEM private-key block in `text` as `(1-based header line, block identity)`. A block
+/// starts at a BEGIN marker and needs a base64 body. It ends at the next END marker, on the same
+/// line (such as an escaped `\n` string literal) or a later one; without an END marker before
+/// the next BEGIN marker, it ends at the last consecutive line holding base64, so a key pasted
+/// without its footer is still a block. The identity is the block's text with each line
+/// trimmed, so moving or re-indenting a block, or editing code around it, keeps it equal while a
+/// different key does not. It holds key bytes and stays in memory: only the line number may be
+/// reported.
+fn pem_private_key_blocks(text: &str) -> Vec<(u32, String)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let header_line = u32::try_from(i + 1).unwrap_or(u32::MAX);
+        let mut next_line = i + 1;
+        let mut pos = 0;
+        while let Some((begin, after_begin)) = line
+            .get(pos..)
+            .and_then(|rest| pem_private_key_marker(rest, "BEGIN"))
+            .map(|(b, a)| (pos + b, pos + a))
+        {
+            let tail = &line[after_begin..];
+            if let Some((end_start, end)) = pem_private_key_marker(tail, "END") {
+                if has_base64_run(&tail[..end_start]) {
+                    blocks.push((header_line, line[begin..after_begin + end].to_string()));
+                }
+                pos = after_begin + end;
+                continue;
+            }
+            // The block continues on the following lines.
+            let mut identity = line[begin..].trim_end().to_string();
+            let mut has_body = has_base64_run(tail);
+            let next_marker = (i + 1..lines.len()).find(|&j| {
+                pem_private_key_marker(lines[j], "BEGIN").is_some()
+                    || pem_private_key_marker(lines[j], "END").is_some()
+            });
+            let closing = next_marker.and_then(|j| {
+                let is_end = pem_private_key_marker(lines[j], "BEGIN").is_none();
+                pem_private_key_marker(lines[j], "END")
+                    .filter(|_| is_end)
+                    .map(|marker| (j, marker))
+            });
+            if let Some((j, (end_start, end))) = closing {
+                for body in &lines[i + 1..j] {
+                    has_body |= has_base64_run(body);
+                    identity.push('\n');
+                    identity.push_str(body.trim());
+                }
+                has_body |= has_base64_run(&lines[j][..end_start]);
+                identity.push('\n');
+                identity.push_str(lines[j][..end].trim_start());
+                next_line = j + 1;
+            } else {
+                // No footer: the body is the run of base64-bearing lines after the header.
+                let mut j = i + 1;
+                while j < lines.len()
+                    && has_base64_run(lines[j])
+                    && pem_private_key_marker(lines[j], "BEGIN").is_none()
+                {
+                    identity.push('\n');
+                    identity.push_str(lines[j].trim());
+                    has_body = true;
+                    j += 1;
+                }
+                next_line = j;
+            }
+            if has_body {
+                blocks.push((header_line, identity));
+            }
+            break;
+        }
+        i = next_line;
+    }
+    blocks
 }
 
 fn eval_staged_tool_checks(
@@ -722,4 +951,102 @@ fn finalize_gate(
         status,
         violations,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BODY: &str = "MC4CAQAwBQYDK2VwBCIEIBODYBODYBODYBODYBODYBODYBODYBODYBODYBODYBOD";
+    const OTHER: &str = "MC4CAQAwBQYDK2VwBCIEIOTHEROTHEROTHEROTHEROTHEROTHEROTHEROTHEROTH";
+
+    fn lines_of(text: &str) -> Vec<u32> {
+        pem_private_key_blocks(text)
+            .iter()
+            .map(|(line, _)| *line)
+            .collect()
+    }
+
+    #[test]
+    fn pem_blocks_need_delimited_markers_and_a_base64_body() {
+        let text = format!(
+            concat!(
+                "grep -E 'BEGIN [A-Z ]*PRIVATE KEY' f\n",
+                "grep -E -- '-----BEGIN .* PRIVATE KEY-----' f\n",
+                "grep -F -- '-----BEGIN PRIVATE KEY-----' f\n",
+                "grep -e '-----BEGIN PRIVATE KEY-----' -e '-----END PRIVATE KEY-----' f\n",
+                "-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n",
+                "k = \"-----BEGIN PRIVATE KEY-----\\n{body}\\n-----END PRIVATE KEY-----\"\n",
+                "-----BEGIN PGP PRIVATE KEY BLOCK-----\n\n{body}\n-----END PGP PRIVATE KEY BLOCK-----\n",
+                "-----BEGIN ML-DSA-65 PRIVATE KEY-----\n{body}\n-----END ML-DSA-65 PRIVATE KEY-----\n",
+                "-----BEGIN EC PRIVATE KEY-----\n-----END EC PRIVATE KEY-----\n",
+            ),
+            body = BODY
+        );
+        assert_eq!(lines_of(&text), [8, 9, 13]);
+        assert_eq!(
+            pem_private_key_blocks(&text)[0].1,
+            format!("-----BEGIN PRIVATE KEY-----\\n{BODY}\\n-----END PRIVATE KEY-----")
+        );
+    }
+
+    #[test]
+    fn every_block_on_a_line_is_its_own_block() {
+        let one = format!("-----BEGIN PRIVATE KEY-----\\n{BODY}\\n-----END PRIVATE KEY-----");
+        let two = format!("-----BEGIN PRIVATE KEY-----\\n{OTHER}\\n-----END PRIVATE KEY-----");
+        let blocks = pem_private_key_blocks(&format!("keys = [\"{one}\", \"{two}\"]\n"));
+        let ids: Vec<&str> = blocks.iter().map(|(_, b)| b.as_str()).collect();
+        assert_eq!(ids, [one.as_str(), two.as_str()]);
+        assert!(blocks.iter().all(|(line, _)| *line == 1));
+    }
+
+    #[test]
+    fn pem_block_identity_ignores_indentation_and_surrounding_code() {
+        let before = format!(
+            "const A = `\n  -----BEGIN EC PRIVATE KEY-----\n  {BODY}\n  -----END EC PRIVATE KEY-----`;\n"
+        );
+        let after = format!(
+            "export const B =\n`-----BEGIN EC PRIVATE KEY-----\n{BODY}\n-----END EC PRIVATE KEY-----`; // moved\n"
+        );
+        let rotated = before.replace(BODY, OTHER);
+        let id = |t: &str| {
+            pem_private_key_blocks(t)
+                .into_iter()
+                .map(|(_, b)| b)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(id(&before).len(), 1);
+        assert_eq!(id(&before), id(&after));
+        assert_ne!(id(&before), id(&rotated));
+    }
+
+    #[test]
+    fn a_key_without_its_footer_is_still_a_block() {
+        let text = format!(
+            "-----BEGIN PRIVATE KEY-----\n{BODY}\n{OTHER}\nfn after() {{}}\n// a later edit\n"
+        );
+        let blocks = pem_private_key_blocks(&text);
+        assert_eq!(blocks.len(), 1);
+        assert_eq!(
+            blocks[0].1,
+            format!("-----BEGIN PRIVATE KEY-----\n{BODY}\n{OTHER}")
+        );
+        let edited = text.replace("a later edit", "another edit");
+        assert_eq!(pem_private_key_blocks(&edited), blocks);
+    }
+
+    #[test]
+    fn a_long_block_is_compared_whole() {
+        let lines = vec![BODY; 2_000].join("\n");
+        let block = format!("-----BEGIN PRIVATE KEY-----\n{lines}\n-----END PRIVATE KEY-----\n");
+        let changed_tail = block.replacen(
+            &format!("{BODY}\n-----END"),
+            &format!("{OTHER}\n-----END"),
+            1,
+        );
+        assert_ne!(
+            pem_private_key_blocks(&block),
+            pem_private_key_blocks(&changed_tail)
+        );
+    }
 }

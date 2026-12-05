@@ -15,6 +15,8 @@ const MAX_ARCHIVE_FILES: usize = 50_000;
 pub struct GitBaselineSnapshot {
     pub commit_oid: String,
     pub report: Report,
+    /// The extracted `git archive` tree, kept alive so gates can compare file contents with it.
+    pub tree: TempDir,
 }
 
 /// Validates a git ref strictly against leading dashes, NUL/whitespace, `..`, and shell metacharacters.
@@ -163,7 +165,11 @@ pub fn scan_git_baseline(
     extract_safe_tar(&tar_bytes, snap_dir.path(), config)?;
 
     let report = scan_repo(snap_dir.path(), config, None)?;
-    Ok(GitBaselineSnapshot { commit_oid, report })
+    Ok(GitBaselineSnapshot {
+        commit_oid,
+        report,
+        tree: snap_dir,
+    })
 }
 
 fn extract_safe_tar(

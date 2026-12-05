@@ -59,61 +59,47 @@ pub struct WalkOutput {
     pub diagnostics: Vec<ScanDiagnostic>,
 }
 
+/// A regular file under the repository root that survives the walker's ignore rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedFile {
+    pub rel_path: String,
+    pub abs_path: PathBuf,
+}
+
+/// Lists every regular, non-symlink file with a UTF-8 path under `root`, sorted by `rel_path`,
+/// applying the same ignore rules as [`walk_repo`] but without classifying or reading files.
+pub fn list_repo_files(root: &Path, config: &LookapqcConfig) -> Result<Vec<ListedFile>, CoreError> {
+    let builder = repo_walk_builder(root)?;
+    let ignore_globs = compile_ignore_globs(&config.scan.ignore)?;
+    let mut files = Vec::new();
+    for entry in builder.build().flatten() {
+        let Some(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
+        let abs_path = entry.path().to_path_buf();
+        let rel_os = abs_path.strip_prefix(root).unwrap_or(&abs_path);
+        if rel_os.to_str().is_none() {
+            continue;
+        }
+        let rel_path = normalize_posix_path(root, &abs_path);
+        if ignore_globs.is_match(&rel_path) {
+            continue;
+        }
+        files.push(ListedFile { rel_path, abs_path });
+    }
+    files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    Ok(files)
+}
+
 /// Traverses `root` deterministically without following symlinks, applying ignore rules,
 /// size caps, binary NUL checks, and UTF-8 validation.
 pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, CoreError> {
-    let root_meta = std::fs::symlink_metadata(root).map_err(|err| CoreError::InvalidRootPath {
-        path: root.to_path_buf(),
-        reason: format!("cannot inspect root path: {err}"),
-    })?;
-    if root_meta.file_type().is_symlink() {
-        return Err(CoreError::InvalidRootPath {
-            path: root.to_path_buf(),
-            reason: "root path cannot be a symlink".to_string(),
-        });
-    }
-    if !root_meta.is_dir() {
-        return Err(CoreError::InvalidRootPath {
-            path: root.to_path_buf(),
-            reason: "path is not a directory".to_string(),
-        });
-    }
-
+    let builder = repo_walk_builder(root)?;
     let ignore_globs = compile_ignore_globs(&config.scan.ignore)?;
-    let root_owned = root.to_path_buf();
-    let negation_cache: Mutex<HashMap<PathBuf, Vec<String>>> = Mutex::new(HashMap::new());
     let mut output = WalkOutput::default();
-
-    let mut builder = WalkBuilder::new(root);
-    builder
-        .follow_links(false)
-        .hidden(false)
-        .add_custom_ignore_filename(".lookapqcignore")
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
-                return true;
-            }
-            let Some(name) = entry.file_name().to_str() else {
-                return true;
-            };
-            if matches!(name, ".git" | ".terraform") {
-                return false;
-            }
-            if is_default_skip_dir(name)
-                && !is_dir_negated_by_lookapqcignore(
-                    &root_owned,
-                    entry.path(),
-                    name,
-                    &negation_cache,
-                )
-            {
-                return false;
-            }
-            true
-        });
 
     for result in builder.build() {
         let entry = match result {
@@ -236,6 +222,63 @@ pub fn walk_repo(root: &Path, config: &LookapqcConfig) -> Result<WalkOutput, Cor
     output.diagnostics.sort();
     output.diagnostics.dedup();
     Ok(output)
+}
+
+/// Validates `root` and builds the shared, symlink-refusing walker behind [`walk_repo`] and
+/// [`list_repo_files`]: `.gitignore`, `.lookapqcignore`, `.git`/`.terraform` and the default
+/// skip directories.
+fn repo_walk_builder(root: &Path) -> Result<WalkBuilder, CoreError> {
+    let root_meta = std::fs::symlink_metadata(root).map_err(|err| CoreError::InvalidRootPath {
+        path: root.to_path_buf(),
+        reason: format!("cannot inspect root path: {err}"),
+    })?;
+    if root_meta.file_type().is_symlink() {
+        return Err(CoreError::InvalidRootPath {
+            path: root.to_path_buf(),
+            reason: "root path cannot be a symlink".to_string(),
+        });
+    }
+    if !root_meta.is_dir() {
+        return Err(CoreError::InvalidRootPath {
+            path: root.to_path_buf(),
+            reason: "path is not a directory".to_string(),
+        });
+    }
+
+    let root_owned = root.to_path_buf();
+    let negation_cache: Mutex<HashMap<PathBuf, Vec<String>>> = Mutex::new(HashMap::new());
+
+    let mut builder = WalkBuilder::new(root);
+    builder
+        .follow_links(false)
+        .hidden(false)
+        .add_custom_ignore_filename(".lookapqcignore")
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if !entry.file_type().is_some_and(|ft| ft.is_dir()) {
+                return true;
+            }
+            let Some(name) = entry.file_name().to_str() else {
+                return true;
+            };
+            if matches!(name, ".git" | ".terraform") {
+                return false;
+            }
+            if is_default_skip_dir(name)
+                && !is_dir_negated_by_lookapqcignore(
+                    &root_owned,
+                    entry.path(),
+                    name,
+                    &negation_cache,
+                )
+            {
+                return false;
+            }
+            true
+        });
+    Ok(builder)
 }
 
 fn is_default_skip_dir(name: &str) -> bool {
@@ -374,7 +417,8 @@ fn compile_ignore_globs(patterns: &[String]) -> Result<GlobSet, CoreError> {
         })
 }
 
-fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
+/// Reads a regular, non-symlink file, returning `Ok(None)` when it holds more than `max_bytes`.
+pub fn read_bounded(path: &Path, max_bytes: usize) -> std::io::Result<Option<Vec<u8>>> {
     let pre_meta = std::fs::symlink_metadata(path)?;
     if pre_meta.file_type().is_symlink() || !pre_meta.file_type().is_file() {
         return Err(std::io::Error::new(
@@ -586,6 +630,51 @@ mod tests {
         let out = walk_repo(dir.path(), &LookapqcConfig::default()).unwrap();
         let paths: Vec<&str> = out.files.iter().map(|f| f.rel_path.as_str()).collect();
         assert_eq!(paths, vec!["ok.go"]);
+    }
+
+    #[test]
+    fn list_repo_files_keeps_unclassified_files_under_the_same_ignore_rules() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        fs::write(dir.path().join(".git/config"), "[core]\n").unwrap();
+        fs::write(dir.path().join(".gitignore"), "ignored_by_git.sh\n").unwrap();
+        fs::write(dir.path().join(".lookapqcignore"), "ignored_by_looka.sh\n").unwrap();
+        for rel in [
+            "ignored_by_git.sh",
+            "ignored_by_looka.sh",
+            "vendor/lib.sh",
+            "target/out.txt",
+            "deploy/run.sh",
+            "app.ts",
+            "blob.bin",
+        ] {
+            let path = dir.path().join(rel);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "x").unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path().join("app.ts"), dir.path().join("link.ts")).unwrap();
+
+        let mut cfg = LookapqcConfig::default();
+        cfg.scan.ignore = vec!["vendor/**".into()];
+
+        let listed = list_repo_files(dir.path(), &cfg).unwrap();
+        let paths: Vec<&str> = listed.iter().map(|f| f.rel_path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                ".gitignore",
+                ".lookapqcignore",
+                "app.ts",
+                "blob.bin",
+                "deploy/run.sh"
+            ]
+        );
+        assert!(
+            listed
+                .iter()
+                .all(|f| f.abs_path == dir.path().join(&f.rel_path))
+        );
     }
 
     #[test]
