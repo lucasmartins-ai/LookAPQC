@@ -1,3 +1,4 @@
+pub mod csharp_tls;
 pub mod dockerfile_jvm;
 pub mod go_tls;
 pub mod jvm_tls;
@@ -113,6 +114,8 @@ pub fn run_codemod(
                     jvm_tls::plan_edit(&src, finding, lang).map(Some)
                 } else if dockerfile_jvm::is_dockerfile(&path) {
                     dockerfile_jvm::plan_edit(&src, finding).map(Some)
+                } else if csharp_tls::is_csharp_source(&path) {
+                    csharp_tls::plan_edit(&src, finding).map(Some)
                 } else {
                     Err("application-layer TLS pin requires refactor slice instead of infra codemod"
                         .to_string())
