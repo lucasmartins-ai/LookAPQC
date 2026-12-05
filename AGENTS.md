@@ -22,7 +22,9 @@ LookAPQC/
 │   └── lookapqc-cli/           # clap CLI binary (`lookapqc`)
 ├── compat/                     # Versioned compatibility database (*.toml, embedded via include_str!)
 ├── fixtures/                   # 12 synthetic test repositories
+├── scripts/benchmark.py        # Reproduces the README measurements (stdlib Python)
 ├── crates/lookapqc-core/tests/golden/  # Golden snapshots (LOOKAPQC_BLESS=1 regenerates)
+├── docs/benchmarks.md          # Benchmark method and recorded results
 └── docs/superpowers/           # Approved design specifications (specs/) and implementation plans (plans/)
 ```
 
