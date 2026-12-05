@@ -50,7 +50,7 @@
         "status": "size_overflow"
       },
       "safe_to_codemod": false,
-      "action": "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above 4757 B) before adopting ML-DSA-65 JWTs."
+      "action": "Raise Envoy `max_request_headers_kb` above 4757 B (to at least 5) before adopting ML-DSA-65 JWTs."
     },
     {
       "id": "f-0003",

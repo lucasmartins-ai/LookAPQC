@@ -130,7 +130,7 @@
           "ruleId": "LPQC011",
           "level": "error",
           "message": {
-            "text": "external_blocker (RS256 -> ML-DSA-65): Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above 4757 B) before adopting ML-DSA-65 JWTs."
+            "text": "external_blocker (RS256 -> ML-DSA-65): Raise Envoy `max_request_headers_kb` above 4757 B (to at least 5) before adopting ML-DSA-65 JWTs."
           },
           "locations": [
             {

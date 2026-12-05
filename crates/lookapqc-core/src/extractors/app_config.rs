@@ -303,20 +303,12 @@ fn extract_spring_properties(rel_path: &str, text: &str, store: &mut FactStore) 
         };
         let key = raw_key.trim();
         let val = raw_val.trim();
-        if !is_spring_header_limit_key(key) {
-            continue;
-        }
-        if let Some(bytes) = parse_spring_data_size(val) {
-            let scope_path = scope_path_from_key(key);
-            store.proxies.push(ProxyFact {
-                system: ProxySystem::SpringBoot,
-                scope_path,
-                directive: ProxyDirective::MaxRequestHeaderBytes,
-                values: vec![clean_scalar(val)],
-                effective_header_limit_bytes: Some(bytes),
-                span: SourceSpan::new(rel_path, line_no, line_no, 1, raw_line.len().max(1) as u32),
-            });
-        }
+        push_spring_header_limit(
+            key,
+            val,
+            SourceSpan::new(rel_path, line_no, line_no, 1, raw_line.len().max(1) as u32),
+            store,
+        );
     }
 }
 
@@ -410,7 +402,7 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
             continue;
         }
         if is_yaml_block_scalar_header(val) {
-            let tracked = if is_spring_header_limit_key(&full_key) {
+            let tracked = if spring_header_limit_key(&full_key).is_some() {
                 Some((full_key, line_no, raw_line.len().max(1) as u32))
             } else {
                 None
@@ -436,19 +428,12 @@ fn extract_spring_yaml(rel_path: &str, text: &str, store: &mut FactStore) {
             continue;
         }
 
-        if is_spring_header_limit_key(&full_key)
-            && let Some(bytes) = parse_spring_data_size(val)
-        {
-            let scope_path = scope_path_from_key(&full_key);
-            store.proxies.push(ProxyFact {
-                system: ProxySystem::SpringBoot,
-                scope_path,
-                directive: ProxyDirective::MaxRequestHeaderBytes,
-                values: vec![clean_scalar(val)],
-                effective_header_limit_bytes: Some(bytes),
-                span: SourceSpan::new(rel_path, line_no, line_no, 1, raw_line.len().max(1) as u32),
-            });
-        }
+        push_spring_header_limit(
+            &full_key,
+            val,
+            SourceSpan::new(rel_path, line_no, line_no, 1, raw_line.len().max(1) as u32),
+            store,
+        );
     }
 
     if let Some(finished) = pending_block {
@@ -468,16 +453,12 @@ fn flush_block_scalar(rel_path: &str, blk: PendingBlockScalar, store: &mut FactS
     let val = blk
         .captured_lines
         .join(if blk.is_folded { " " } else { "\n" });
-    if let Some(bytes) = parse_spring_data_size(&val) {
-        store.proxies.push(ProxyFact {
-            system: ProxySystem::SpringBoot,
-            scope_path: scope_path_from_key(&full_key),
-            directive: ProxyDirective::MaxRequestHeaderBytes,
-            values: vec![clean_scalar(&val)],
-            effective_header_limit_bytes: Some(bytes),
-            span: SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
-        });
-    }
+    push_spring_header_limit(
+        &full_key,
+        &val,
+        SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
+        store,
+    );
 }
 
 fn extract_inline_yaml_map(
@@ -520,17 +501,13 @@ fn extract_inline_yaml_map(
         };
         if v.starts_with('{') && v.ends_with('}') {
             extract_inline_yaml_map(rel_path, &full_key, v, line_no, end_col, depth + 1, store);
-        } else if is_spring_header_limit_key(&full_key)
-            && let Some(bytes) = parse_spring_data_size(v)
-        {
-            store.proxies.push(ProxyFact {
-                system: ProxySystem::SpringBoot,
-                scope_path: scope_path_from_key(&full_key),
-                directive: ProxyDirective::MaxRequestHeaderBytes,
-                values: vec![clean_scalar(v)],
-                effective_header_limit_bytes: Some(bytes),
-                span: SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
-            });
+        } else {
+            push_spring_header_limit(
+                &full_key,
+                v,
+                SourceSpan::new(rel_path, line_no, line_no, 1, end_col),
+                store,
+            );
         }
     }
 }
@@ -753,7 +730,10 @@ fn is_yaml_block_scalar_header(val: &str) -> bool {
     true
 }
 
-fn is_spring_header_limit_key(dotted_key: &str) -> bool {
+/// Canonical (kebab-case) name of a Spring Boot request-header limit property, under relaxed
+/// binding (`maxHttpHeaderSize`, `max_http_header_size`, ...). `server.max-http-header-size`
+/// and `server.tomcat.max-http-header-size` are the pre-3.0 names.
+fn spring_header_limit_key(dotted_key: &str) -> Option<&'static str> {
     let normalized: Vec<String> = dotted_key
         .split('.')
         .map(|seg| {
@@ -765,25 +745,43 @@ fn is_spring_header_limit_key(dotted_key: &str) -> bool {
         })
         .collect();
     let refs: Vec<&str> = normalized.iter().map(String::as_str).collect();
-    matches!(
-        refs.as_slice(),
-        ["server", "maxhttprequestheadersize"]
-            | ["server", "maxhttpheadersize"]
-            | ["server", "tomcat", "maxhttprequestheadersize"]
-            | ["server", "tomcat", "maxhttpheadersize"]
-    )
+    match refs.as_slice() {
+        ["server", "maxhttprequestheadersize"] => Some("server.max-http-request-header-size"),
+        ["server", "maxhttpheadersize"] => Some("server.max-http-header-size"),
+        ["server", "tomcat", "maxhttprequestheadersize"] => {
+            Some("server.tomcat.max-http-request-header-size")
+        }
+        ["server", "tomcat", "maxhttpheadersize"] => Some("server.tomcat.max-http-header-size"),
+        _ => None,
+    }
 }
 
-fn scope_path_from_key(dotted_key: &str) -> Vec<String> {
-    let mut parts: Vec<String> = dotted_key
-        .split('.')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if parts.len() > 1 {
-        parts.pop();
+/// Records a Spring Boot request-header limit set by `dotted_key = raw_val`, with the canonical
+/// property name as `scope_path`. A `${...}` placeholder is recorded as configured but
+/// unresolved (`effective_header_limit_bytes: None`), so the engine does not assume the
+/// framework default for it; any other value Spring's `DataSize` rejects yields no fact.
+fn push_spring_header_limit(
+    dotted_key: &str,
+    raw_val: &str,
+    span: SourceSpan,
+    store: &mut FactStore,
+) {
+    let Some(key) = spring_header_limit_key(dotted_key) else {
+        return;
+    };
+    let bytes = parse_spring_data_size(raw_val);
+    let value = clean_scalar(raw_val);
+    if bytes.is_none() && !value.contains("${") {
+        return;
     }
-    parts
+    store.proxies.push(ProxyFact {
+        system: ProxySystem::SpringBoot,
+        scope_path: key.split('.').map(str::to_string).collect(),
+        directive: ProxyDirective::MaxRequestHeaderBytes,
+        values: vec![value],
+        effective_header_limit_bytes: bytes,
+        span,
+    });
 }
 
 /// Parses Spring Boot `DataSize` values (`8KB`, `16384`, `1MB`, `32KB`, `8192B`, `1GB`, `1TB`).
@@ -1056,6 +1054,52 @@ fn find_yaml_syntax_break(text: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
     use crate::model::{DiagnosticKind, ProxyDirective, ProxySystem};
+
+    #[test]
+    fn records_the_matched_spring_key_and_unresolved_placeholders() {
+        let props = "server.maxHttpHeaderSize=4KB\n\
+                     server.max-http-request-header-size=${HEADER_LIMIT:64KB}\n\
+                     server.tomcat.max-http-header-size=8KiB\n";
+        let mut store = FactStore::default();
+        extract("application.properties", props.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        let facts: Vec<(String, Option<usize>)> = store
+            .proxies
+            .iter()
+            .map(|p| (p.scope_path.join("."), p.effective_header_limit_bytes))
+            .collect();
+        // The canonical key is kept; an invalid literal (`8KiB`) still yields no fact.
+        assert_eq!(
+            facts,
+            vec![
+                ("server.max-http-header-size".to_string(), Some(4_096)),
+                ("server.max-http-request-header-size".to_string(), None),
+            ]
+        );
+        assert_eq!(store.proxies[1].values, vec!["${HEADER_LIMIT:64KB}"]);
+
+        let yml = "server:\n  tomcat:\n    max-http-header-size: ${LIMIT}\n\
+                   ---\n\
+                   server: {\"max-http-request-header-size\": \"${OTHER:1KB}\"}\n\
+                   ---\n\
+                   server:\n  max-http-request-header-size: |-\n    ${BLOCK}\n";
+        let mut ystore = FactStore::default();
+        extract("application.yml", yml.as_bytes(), &mut ystore);
+        assert!(ystore.diagnostics.is_empty(), "{:?}", ystore.diagnostics);
+        let facts: Vec<(String, Option<usize>)> = ystore
+            .proxies
+            .iter()
+            .map(|p| (p.scope_path.join("."), p.effective_header_limit_bytes))
+            .collect();
+        assert_eq!(
+            facts,
+            vec![
+                ("server.tomcat.max-http-header-size".to_string(), None),
+                ("server.max-http-request-header-size".to_string(), None),
+                ("server.max-http-request-header-size".to_string(), None),
+            ]
+        );
+    }
 
     #[test]
     fn extracts_spring_properties_header_limits_with_units() {

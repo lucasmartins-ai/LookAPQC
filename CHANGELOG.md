@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - `agent-json` `schema_version` is now `1.1` (adds the two compatibility-database fields; nothing removed).
-- `LPQC011` budgets a JWT against the smallest request-header limit among nginx, Envoy, Spring Boot and Kestrel in its `ServiceScope` (previously nginx, then Envoy, by precedence). Without an explicit limit, the Spring Boot (8,192 B) and Kestrel (32,768 B) defaults come from `compat/app-servers.toml`, and only when Spring Boot or ASP.NET Core is a dependency in that scope. `LPQC012` and `LPQC013` now have test coverage for JPA/EF Core columns and JVM/.NET cookie setters.
+- `LPQC011` budgets a JWT against the smallest request-header limit among nginx, Envoy, Spring Boot and Kestrel in its `ServiceScope` (previously nginx, then Envoy, by precedence). Without an explicit limit, the Spring Boot (8,192 B) and Kestrel (32,768 B) defaults come from `compat/app-servers.toml`, and only when Spring Boot or ASP.NET Core is a dependency in that scope; a Spring limit set to a `${...}` placeholder counts as configured, so no default is assumed for it. The action names the hop that binds: Envoy's `max_request_headers_kb` when Envoy is the smallest limit (previously the nginx wording), and the Spring property that set the limit, including the pre-3.0 `server.max-http-header-size`. `LPQC012` and `LPQC013` now have test coverage for JPA/EF Core columns and JVM/.NET cookie setters.
 
 ## [0.2.0] - 2026-12-04
 

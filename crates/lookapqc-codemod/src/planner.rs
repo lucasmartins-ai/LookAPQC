@@ -200,7 +200,7 @@ pub fn build_plan(report: &Report, config: &LookapqcConfig) -> MigrationPlan {
                 let entry = blocker_groups.entry(key).or_insert_with(|| {
                     let mut governance_action = finding.action.clone();
                     if finding.rule == "LPQC007"
-                        && let Some(db) = supplier_db.get_or_init(|| scan_compat_db(config))
+                        && let Some(db) = supplier_db.get_or_init(|| scan_compat_db(config, report))
                         && let Some(status) = jwt_supplier_status(db, &supplier)
                     {
                         governance_action.push(' ');
@@ -400,16 +400,20 @@ fn is_source_code_path(path: &str) -> bool {
 
 /// The compatibility database the scan used: the preloaded override when `[compat] db_dir`
 /// was resolved (CLI config loading, MCP confinement), else the embedded database. An override
-/// that was configured but never resolved yields `None`, so supplier status is left out instead
-/// of being read silently from the embedded database.
-fn scan_compat_db(config: &LookapqcConfig) -> Option<Cow<'_, CompatDb>> {
-    if let Some(db) = config.compat.resolved_db() {
-        return Some(Cow::Borrowed(db));
-    }
-    if config.compat.db_dir.is_some() {
+/// that was configured but never resolved, or a database whose version or override flag
+/// differs from the one recorded in the report, yields `None`, so supplier status is left out
+/// instead of being read from another database than the scan's.
+fn scan_compat_db<'a>(config: &'a LookapqcConfig, report: &Report) -> Option<Cow<'a, CompatDb>> {
+    let db = if let Some(db) = config.compat.resolved_db() {
+        Cow::Borrowed(db)
+    } else if config.compat.db_dir.is_some() {
         return None;
-    }
-    CompatDb::load_embedded().ok().map(Cow::Owned)
+    } else {
+        Cow::Owned(CompatDb::load_embedded().ok()?)
+    };
+    (db.db_version() == report.compat_db_version
+        && db.is_overridden() == report.compat_db_overridden)
+        .then_some(db)
 }
 
 /// RFC 9964 (ML-DSA for JOSE) status of a JWT library from `compat/jwt-libraries.toml`, or
@@ -791,6 +795,23 @@ last_verified = "2026-12-05"
         assert_eq!(
             blocker(&plan, "io.jsonwebtoken:jjwt-api").governance_action,
             finding_action(&report, "io.jsonwebtoken:jjwt-api")
+        );
+
+        // A report computed with another database than the one the config yields (e.g.
+        // `engines::correlate` called with an override directly): no status either.
+        let mut foreign = jwt_report(&LookapqcConfig::default());
+        foreign.compat_db_overridden = true;
+        let plan = build_plan(&foreign, &LookapqcConfig::default());
+        assert_eq!(
+            blocker(&plan, "io.jsonwebtoken:jjwt-api").governance_action,
+            finding_action(&foreign, "io.jsonwebtoken:jjwt-api")
+        );
+        let mut other_version = jwt_report(&LookapqcConfig::default());
+        other_version.compat_db_version = "1999.01.01".into();
+        let plan = build_plan(&other_version, &LookapqcConfig::default());
+        assert_eq!(
+            blocker(&plan, "io.jsonwebtoken:jjwt-api").governance_action,
+            finding_action(&other_version, "io.jsonwebtoken:jjwt-api")
         );
     }
 }

@@ -390,7 +390,13 @@ fn check_http_jwt_header_budget(
             (Some(HeaderHop::Kestrel), None) => format!(
                 "Raise Kestrel `Limits.MaxRequestHeadersTotalSize` above {projected} B before adopting {target} JWTs."
             ),
-            (Some(HeaderHop::Nginx | HeaderHop::Envoy), _) | (None, _) => format!(
+            (Some(HeaderHop::Envoy), _) => {
+                let kib = projected / 1024 + 1;
+                format!(
+                    "Raise Envoy `max_request_headers_kb` above {projected} B (to at least {kib}) before adopting {target} JWTs."
+                )
+            }
+            (Some(HeaderHop::Nginx), _) | (None, _) => format!(
                 "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above {projected} B) before adopting {target} JWTs."
             ),
         };
@@ -415,7 +421,8 @@ fn check_http_jwt_header_budget(
 
 /// Effective request-header limit of an application server (Spring Boot, Kestrel) in one scope:
 /// the smallest explicit `MaxRequestHeaderBytes` fact, or else the compat DB default when the
-/// framework is a scoped dependency. A missing or mismatched DB entry yields no default.
+/// framework is a scoped dependency. A limit that is configured but unresolved (a `${...}`
+/// placeholder), or a missing or mismatched DB entry, yields no limit rather than the default.
 fn app_server_header_limit(
     scoped_proxies: &[crate::model::ProxyFact],
     scoped_deps: &[&RuntimeFact],
@@ -430,13 +437,14 @@ fn app_server_header_limit(
         _ => HeaderHop::SpringBoot(spring_header_key(fact)),
     };
 
-    let explicit: Vec<&crate::model::ProxyFact> = scoped_proxies
+    let configured: Vec<&crate::model::ProxyFact> = scoped_proxies
         .iter()
-        .filter(|p| {
-            p.system == system
-                && p.directive == ProxyDirective::MaxRequestHeaderBytes
-                && p.effective_header_limit_bytes.is_some()
-        })
+        .filter(|p| p.system == system && p.directive == ProxyDirective::MaxRequestHeaderBytes)
+        .collect();
+    let explicit: Vec<&crate::model::ProxyFact> = configured
+        .iter()
+        .copied()
+        .filter(|p| p.effective_header_limit_bytes.is_some())
         .collect();
     let binding_explicit = explicit
         .iter()
@@ -449,6 +457,9 @@ fn app_server_header_limit(
             default_entry: None,
             related: explicit.iter().map(|p| p.span.clone()).collect(),
         });
+    }
+    if !configured.is_empty() {
+        return None;
     }
 
     let framework_deps: Vec<SourceSpan> = scoped_deps
@@ -472,16 +483,23 @@ fn app_server_header_limit(
     })
 }
 
+/// Spring Boot properties that set the request-header limit, current name first. The extractor
+/// records the canonical name it matched as the fact's `scope_path`.
+const SPRING_HEADER_KEYS: [&str; 4] = [
+    "server.max-http-request-header-size",
+    "server.max-http-header-size",
+    "server.tomcat.max-http-request-header-size",
+    "server.tomcat.max-http-header-size",
+];
+
+/// The property that set an explicit Spring Boot limit, or the current name for the default.
 fn spring_header_key(fact: Option<&crate::model::ProxyFact>) -> &'static str {
-    if fact.is_some_and(|p| {
-        p.scope_path
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case("tomcat"))
-    }) {
-        "server.tomcat.max-http-request-header-size"
-    } else {
-        "server.max-http-request-header-size"
-    }
+    let written = fact.map(|p| p.scope_path.join("."));
+    SPRING_HEADER_KEYS
+        .iter()
+        .copied()
+        .find(|key| written.as_deref() == Some(*key))
+        .unwrap_or(SPRING_HEADER_KEYS[0])
 }
 
 fn is_spring_boot_dependency(name: &str) -> bool {
@@ -1071,6 +1089,88 @@ mod tests {
             hits[0].related,
             vec![SourceSpan::new("deploy/envoy.yaml", 9, 9, 1, 40)]
         );
+        // The action names the hop that binds, not the nginx buffer that is already large enough.
+        assert_eq!(
+            hits[0].action,
+            "Raise Envoy `max_request_headers_kb` above 4757 B (to at least 5) before adopting ML-DSA-65 JWTs."
+        );
+    }
+
+    #[test]
+    fn lpqc011_names_the_spring_key_that_set_the_limit() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "src/Auth.java",
+            12,
+        ));
+        for key in [
+            "server.max-http-header-size",
+            "server.tomcat.max-http-header-size",
+            "server.tomcat.max-http-request-header-size",
+        ] {
+            let mut limit = header_fact(
+                ProxySystem::SpringBoot,
+                ProxyDirective::MaxRequestHeaderBytes,
+                4_096,
+                "src/main/resources/application.properties",
+                1,
+            );
+            limit.scope_path = key.split('.').map(str::to_string).collect();
+            store.proxies = vec![limit];
+            let f = evaluate(&store, &LookapqcConfig::default(), &scope, &embedded_db());
+            let hits = lpqc011(&f);
+            assert_eq!(hits.len(), 1, "{key}");
+            assert_eq!(
+                hits[0].action,
+                format!("Raise Spring Boot `{key}` above 4757 B before adopting ML-DSA-65 JWTs.")
+            );
+        }
+    }
+
+    #[test]
+    fn lpqc011_unresolved_spring_limit_disables_the_db_default() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let cfg87 = cfg_for(TargetDsa::MlDsa87);
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "src/Auth.java",
+            12,
+        ));
+        store.runtimes.push(dep_fact(
+            "org.springframework.boot:spring-boot-starter-web",
+            "pom.xml",
+            30,
+        ));
+        // `server.max-http-request-header-size=${HEADER_LIMIT:64KB}`: configured, value unknown.
+        let mut unresolved = header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            0,
+            "src/main/resources/application.properties",
+            1,
+        );
+        unresolved.values = vec!["${HEADER_LIMIT:64KB}".into()];
+        unresolved.effective_header_limit_bytes = None;
+        store.proxies.push(unresolved);
+        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &embedded_db())).is_empty());
+
+        // A resolved limit next to it still binds.
+        store.proxies.push(header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            4_096,
+            "src/main/resources/application-prod.properties",
+            1,
+        ));
+        let f = evaluate(&store, &cfg87, &scope, &embedded_db());
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 4_096);
     }
 
     #[test]

@@ -12,7 +12,7 @@ LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
 
 [3/4] Byte-Budget Blast Radius
   [CRITICAL] LPQC011 auth.ts:6 [http_header] 4757 B -> limit 4096 B (ratio 1.16, size_overflow) | related: envoy.yaml:22
-    action: Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above 4757 B) before adopting ML-DSA-65 JWTs.
+    action: Raise Envoy `max_request_headers_kb` above 4757 B (to at least 5) before adopting ML-DSA-65 JWTs.
   [LOW] LPQC009 envoy.yaml:15 [tls_client_hello_mtu] 1620 B -> limit 1500 B (ratio 1.08, size_advisory) | related: envoy.yaml:16, envoy.yaml:17
     action: Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging.
 
