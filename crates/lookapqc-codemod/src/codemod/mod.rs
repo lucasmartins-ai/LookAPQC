@@ -1,4 +1,5 @@
 pub mod go_tls;
+pub mod jvm_tls;
 pub mod nginx;
 pub mod openssh;
 pub mod patch;
@@ -107,6 +108,8 @@ pub fn run_codemod(
                     nginx::plan_edit(&src, finding, finding.primary.start_line)
                 } else if path.ends_with(".go") {
                     go_tls::plan_edit(&src, finding)
+                } else if let Some(lang) = jvm_tls::JvmLang::from_path(&path) {
+                    jvm_tls::plan_edit(&src, finding, lang).map(Some)
                 } else {
                     Err("application-layer TLS pin requires refactor slice instead of infra codemod"
                         .to_string())
