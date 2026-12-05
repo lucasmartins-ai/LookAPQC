@@ -1524,6 +1524,32 @@ ENTRYPOINT ["java", "-Djdk.tls.namedGroups=secp256r1,x25519", "-jar", "/app.jar"
     }
 
     #[test]
+    fn flags_dockerfile_jsse_hybrid_kyber_draft_group_pin_as_obsolete_draft() {
+        let df = r#"
+FROM eclipse-temurin:21-jre
+ENV JAVA_TOOL_OPTIONS="-Djdk.tls.namedGroups=X25519MLKEM768,x25519"
+ENTRYPOINT ["java", "-Djdk.tls.namedGroups=X25519Kyber768Draft00,x25519", "-jar", "/app.jar"]
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "Dockerfile",
+            df.as_bytes(),
+            FileKind::Dockerfile,
+            &mut store,
+        );
+
+        assert_eq!(store.cryptos.len(), 2, "{:?}", store.cryptos);
+        let drafts: Vec<_> = store
+            .cryptos
+            .iter()
+            .filter(|c| c.is_obsolete_draft)
+            .collect();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].api_symbol, "ENTRYPOINT (-Djdk.tls.namedGroups)");
+        assert_eq!(drafts[0].algorithm, "X25519Kyber768Draft00,x25519");
+    }
+
+    #[test]
     fn recognizes_jvm_base_images_prerelease_tags_and_env_cmd_variants() {
         let df_gradle = r#"
 FROM gradle:8.10-jdk21-alpine AS build

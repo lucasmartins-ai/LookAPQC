@@ -1396,4 +1396,50 @@ class HardenedScala {
         assert_eq!(store.schemas[0].column_name, "publicKey");
         assert_eq!(store.schemas[0].max_length, Some(4096));
     }
+
+    #[test]
+    fn scala_flags_hybrid_draft_group_literal_as_obsolete_draft() {
+        let positive = r#"
+package com.acme.edge
+
+import javax.net.ssl.SSLParameters
+
+object Groups {
+  def pin(params: SSLParameters): Unit =
+    params.setNamedGroups(Array("X25519Kyber768Draft00", "x25519"))
+}
+"#;
+        let mut store = FactStore::default();
+        extract("Groups.scala", positive.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        let drafts: Vec<_> = store
+            .cryptos
+            .iter()
+            .filter(|c| c.is_obsolete_draft)
+            .collect();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].algorithm, "Kyber768");
+        assert_eq!(drafts[0].span.start_line, 8);
+
+        let negative = r#"
+package com.acme.edge
+
+import javax.net.ssl.SSLParameters
+
+object Groups {
+  final val Kem = "ML-KEM-768"
+
+  def pin(params: SSLParameters): Unit =
+    params.setNamedGroups(Array("X25519MLKEM768", "x25519"))
+}
+"#;
+        let mut store = FactStore::default();
+        extract("Groups.scala", negative.as_bytes(), &mut store);
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert!(
+            !store.cryptos.iter().any(|c| c.is_obsolete_draft),
+            "{:?}",
+            store.cryptos
+        );
+    }
 }

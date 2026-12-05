@@ -893,4 +893,45 @@ export async function handler(res: any, c: any, jwt: string, getCookieName: () =
         assert_eq!(store.cookies[2].api_symbol, "setCookie");
         assert!(store.cookies.iter().all(|c| c.is_explicit_jwt_cookie));
     }
+
+    #[test]
+    fn ts_flags_hybrid_draft_group_literal_as_obsolete_draft() {
+        let positive = r#"
+export const groups = ['X25519Kyber768Draft00', 'x25519'];
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "src/groups.ts",
+            positive.as_bytes(),
+            FileKind::TypeScript,
+            &mut store,
+        );
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        let drafts: Vec<_> = store
+            .cryptos
+            .iter()
+            .filter(|c| c.is_obsolete_draft)
+            .collect();
+        assert_eq!(drafts.len(), 1, "{drafts:?}");
+        assert_eq!(drafts[0].algorithm, "Kyber768");
+        assert_eq!(drafts[0].span.start_line, 2);
+
+        let negative = r#"
+export const groups = ['X25519MLKEM768', 'x25519'];
+export const kem = 'ML-KEM-768';
+"#;
+        let mut store = FactStore::default();
+        extract(
+            "src/groups.ts",
+            negative.as_bytes(),
+            FileKind::TypeScript,
+            &mut store,
+        );
+        assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
+        assert!(
+            !store.cryptos.iter().any(|c| c.is_obsolete_draft),
+            "{:?}",
+            store.cryptos
+        );
+    }
 }

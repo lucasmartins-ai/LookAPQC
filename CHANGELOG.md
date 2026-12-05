@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- The shared obsolete-draft detector now matches hybrid draft TLS group names whose `Draft<NN>` tag follows the KEM token directly (`X25519Kyber768Draft00`, `SecP256r1Kyber768Draft00`, `P256Kyber768Draft00`, `X25519Kyber512Draft00`). They are reported as `LPQC001` in Java, Kotlin, Scala, C#, Go, Python and TypeScript/JavaScript sources, with the base draft as the algorithm (`Kyber768`), as `x25519_kyber768` already was. A Dockerfile `-Djdk.tls.namedGroups=` pin that lists one is now an obsolete-draft fact (`LPQC001`) instead of a plain key-exchange pin. Before, only the Envoy extractor matched these names, so `verify` let a Kotlin named-group pin swapped for `X25519Kyber768Draft00` through. The tag is accepted only after a sized Kyber name. Standard names (`X25519MLKEM768`, `ML-KEM-768`), words that only start with the tag (`Kyber768Drafting`) and the tag after any other draft name (`dilithiumDraft`) still do not match.
+
 ## [0.3.0] - 2026-12-05
 
 Wave 1 of the language expansion: a versioned compatibility database, Java/Kotlin/Scala and C# coverage across all five primitives, and three new end-to-end fixtures. No new rule IDs: every JVM and .NET signal maps onto `LPQC001`–`LPQC013`.

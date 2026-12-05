@@ -215,6 +215,57 @@ fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
     }
 }
 
+#[test]
+fn verify_blocks_kotlin_named_group_swapped_for_hybrid_kyber_draft() {
+    const KOTLIN: &str = "src/main/kotlin/com/acme/edge/TlsClient.kt";
+    let dir = TempDir::new().unwrap();
+    copy_fixture("jvm-kotlin-scala-pinned", dir.path());
+    init_git_repo(dir.path());
+
+    let kotlin = dir.path().join(KOTLIN);
+    let original = fs::read_to_string(&kotlin).unwrap();
+    let mutated = original.replace(
+        r#"arrayOf("secp256r1", "x25519")"#,
+        r#"arrayOf("X25519Kyber768Draft00", "x25519")"#,
+    );
+    assert_ne!(
+        mutated, original,
+        "fixture no longer has the named-group pin"
+    );
+    fs::write(&kotlin, mutated).unwrap();
+
+    // No `changed_files`: the lexical token scan stays off, so only an `LPQC001` finding from
+    // the Kotlin AST extractor can block this mutation.
+    let cfg = LookapqcConfig::default();
+    let verified = verify_sandbox(
+        dir.path(),
+        &cfg,
+        &VerifyOptions {
+            baseline_ref: Some("HEAD".to_string()),
+            ..VerifyOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(!verified.passed, "{verified:#?}");
+    let gate = verified
+        .gates
+        .iter()
+        .find(|g| g.gate == "no_obsolete_drafts")
+        .expect("no_obsolete_drafts gate is always evaluated");
+    assert_eq!(gate.status, GateStatus::Fail, "{gate:#?}");
+    assert_eq!(gate.violations.len(), 1, "{gate:#?}");
+    let violation = &gate.violations[0];
+    assert_eq!(violation.rule, "LPQC001");
+    assert_eq!(violation.path, KOTLIN);
+    assert_eq!(violation.line, 7);
+    assert!(
+        violation
+            .message
+            .starts_with("obsolete draft identifier `Kyber768`"),
+        "{violation:#?}"
+    );
+}
+
 fn git_stdout(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .arg("-C")
