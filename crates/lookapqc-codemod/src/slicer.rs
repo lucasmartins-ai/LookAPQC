@@ -9,6 +9,8 @@ use lookapqc_core::{
     Finding, LookapqcConfig, ReadinessStatus, Report, SizeBudgetKind, ThreatClass,
 };
 
+use crate::codemod::csharp_tls;
+use crate::codemod::jvm_tls::JvmLang;
 use crate::codemod::patch::read_repo_file_utf8;
 use crate::error::RemediateError;
 use crate::planner;
@@ -257,7 +259,11 @@ struct ExtractedRaw {
 
 fn extract_surface_slice(rel_path: &str, text: &str, target_line: u32) -> ExtractedRaw {
     let lower = rel_path.to_ascii_lowercase();
-    if lower.ends_with(".ts")
+    if let Some((flavor, language)) = MemberFlavor::from_path(rel_path) {
+        if let Some(res) = extract_member_slice(text, target_line, language, flavor) {
+            return res;
+        }
+    } else if lower.ends_with(".ts")
         || lower.ends_with(".tsx")
         || lower.ends_with(".mts")
         || lower.ends_with(".cts")
@@ -369,6 +375,396 @@ fn extract_ast_slice(
         local_constants,
         code,
     })
+}
+
+/// JVM and C# grammars, whose slices are member-scoped: the enclosing method (fallback: the
+/// enclosing type) plus the imports/usings and the immutable fields it references.
+#[derive(Clone, Copy)]
+enum MemberFlavor {
+    Java,
+    Kotlin,
+    Scala,
+    CSharp,
+}
+
+impl MemberFlavor {
+    fn from_path(rel_path: &str) -> Option<(Self, tree_sitter::Language)> {
+        if let Some(lang) = JvmLang::from_path(rel_path) {
+            let flavor = match lang {
+                JvmLang::Java => Self::Java,
+                JvmLang::Kotlin => Self::Kotlin,
+                JvmLang::Scala => Self::Scala,
+            };
+            return Some((flavor, lang.grammar()));
+        }
+        csharp_tls::is_csharp_source(rel_path).then(|| (Self::CSharp, csharp_tls::grammar()))
+    }
+
+    /// Method-level scopes; the walk for context never descends into one.
+    fn member_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Java => &[
+                "method_declaration",
+                "constructor_declaration",
+                "compact_constructor_declaration",
+                "static_initializer",
+            ],
+            Self::Kotlin => &[
+                "function_declaration",
+                "secondary_constructor",
+                "anonymous_initializer",
+            ],
+            Self::Scala => &["function_definition"],
+            Self::CSharp => &[
+                "method_declaration",
+                "constructor_declaration",
+                "destructor_declaration",
+                "operator_declaration",
+                "conversion_operator_declaration",
+                "property_declaration",
+                "indexer_declaration",
+            ],
+        }
+    }
+
+    /// Type-level scopes used when the finding sits outside any method.
+    fn type_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Java => &[
+                "class_declaration",
+                "interface_declaration",
+                "enum_declaration",
+                "record_declaration",
+            ],
+            Self::Kotlin => &[
+                "class_declaration",
+                "object_declaration",
+                "companion_object",
+            ],
+            Self::Scala => &[
+                "class_definition",
+                "object_definition",
+                "trait_definition",
+                "enum_definition",
+            ],
+            Self::CSharp => &[
+                "class_declaration",
+                "struct_declaration",
+                "record_declaration",
+                "interface_declaration",
+            ],
+        }
+    }
+
+    fn import_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Java | Self::Scala => &["import_declaration"],
+            Self::Kotlin => &["import", "import_header"],
+            Self::CSharp => &["using_directive"],
+        }
+    }
+
+    fn constant_kinds(self) -> &'static [&'static str] {
+        match self {
+            Self::Java => &["field_declaration", "constant_declaration"],
+            Self::Kotlin => &["property_declaration"],
+            Self::Scala => &["val_definition"],
+            Self::CSharp => &["field_declaration"],
+        }
+    }
+}
+
+fn extract_member_slice(
+    text: &str,
+    target_line: u32,
+    language: tree_sitter::Language,
+    flavor: MemberFlavor,
+) -> Option<ExtractedRaw> {
+    let mut parser = Parser::new();
+    parser.set_language(&language).ok()?;
+    let tree = parser.parse(text, None)?;
+    let root = tree.root_node();
+
+    let row = target_line.saturating_sub(1) as usize;
+    let leaf = deepest_node_on_row(root, row)?;
+    let scope_node = find_member_or_type_scope(leaf, flavor)?;
+
+    let start_line = (scope_node.start_position().row + 1) as u32;
+    let end_line = (scope_node.end_position().row + 1) as u32;
+    let code = slice_lines_inclusive(text, start_line, end_line);
+    let (imports, local_constants) = collect_member_context(root, text, scope_node, &code, flavor);
+
+    Some(ExtractedRaw {
+        range: SliceRange {
+            start_line,
+            end_line,
+        },
+        imports,
+        local_constants,
+        code,
+    })
+}
+
+fn find_member_or_type_scope<'a>(mut node: Node<'a>, flavor: MemberFlavor) -> Option<Node<'a>> {
+    let mut nearest_type = None;
+    loop {
+        let kind = node.kind();
+        if flavor.member_kinds().contains(&kind) {
+            return Some(node);
+        }
+        if nearest_type.is_none() && flavor.type_kinds().contains(&kind) {
+            nearest_type = Some(node);
+        }
+        match node.parent() {
+            Some(parent) => node = parent,
+            None => return nearest_type,
+        }
+    }
+}
+
+/// Collects the imports/usings and immutable fields declared outside `scope` that the slice
+/// references. Iterative so deeply nested types cannot exhaust the stack; never descends into
+/// another method body, so locals are never reported as constants.
+fn collect_member_context(
+    root: Node<'_>,
+    src: &str,
+    scope: Node<'_>,
+    scope_code: &str,
+    flavor: MemberFlavor,
+) -> (Vec<String>, Vec<String>) {
+    let mut imports = BTreeSet::new();
+    let mut consts = BTreeSet::new();
+    let scope_range = scope.byte_range();
+
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let range = node.byte_range();
+        if range.start >= scope_range.start && range.end <= scope_range.end {
+            continue;
+        }
+        let kind = node.kind();
+        if flavor.import_kinds().contains(&kind) {
+            let stmt = node_text(node, src).trim();
+            let keep = match import_bound_names(stmt, flavor) {
+                None => true,
+                Some(names) => names.iter().any(|n| contains_identifier(scope_code, n)),
+            };
+            if keep {
+                imports.insert(stmt.to_string());
+            }
+            continue;
+        }
+        if flavor.member_kinds().contains(&kind) {
+            continue;
+        }
+        if flavor.constant_kinds().contains(&kind) {
+            let names = immutable_field_names(node, src, flavor);
+            if names.iter().any(|n| contains_identifier(scope_code, n)) {
+                consts.insert(node_text(node, src).trim().to_string());
+            }
+            continue;
+        }
+        let mut cursor = node.walk();
+        stack.extend(node.named_children(&mut cursor));
+    }
+
+    (imports.into_iter().collect(), consts.into_iter().collect())
+}
+
+/// Names an import or using directive binds. `None` means it brings a whole namespace or a
+/// wildcard into scope, which cannot be matched by name, so it is always kept.
+fn import_bound_names(stmt: &str, flavor: MemberFlavor) -> Option<Vec<String>> {
+    let body = stmt.trim().trim_end_matches(';');
+    let mut tokens = body.split_whitespace().peekable();
+    match flavor {
+        MemberFlavor::Java => {
+            tokens.next();
+            if tokens.peek() == Some(&"static") {
+                tokens.next();
+            }
+            let path: String = tokens.collect();
+            if path.ends_with('*') {
+                return None;
+            }
+            Some(vec![last_path_segment(&path)])
+        }
+        MemberFlavor::Kotlin => {
+            tokens.next();
+            let rest: Vec<&str> = tokens.collect();
+            if let Some(pos) = rest.iter().position(|t| *t == "as") {
+                return rest
+                    .get(pos + 1)
+                    .map(|alias| vec![alias.trim_matches('`').to_string()]);
+            }
+            let path: String = rest.concat();
+            if path.ends_with('*') {
+                return None;
+            }
+            Some(vec![last_path_segment(&path)])
+        }
+        MemberFlavor::Scala => scala_import_bound_names(body.strip_prefix("import")?.trim()),
+        MemberFlavor::CSharp => {
+            let rest = body.trim_start_matches("global").trim_start();
+            let rest = rest.strip_prefix("using").unwrap_or(rest);
+            rest.split_once('=')
+                .map(|(alias, _)| vec![alias.trim().to_string()])
+        }
+    }
+}
+
+fn scala_import_bound_names(exprs: &str) -> Option<Vec<String>> {
+    let mut names = Vec::new();
+    let mut wildcard = false;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut parts = Vec::new();
+    for (idx, ch) in exprs.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&exprs[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&exprs[start..]);
+
+    let mut bind = |selector: &str, names: &mut Vec<String>| {
+        let selector = selector.trim();
+        let renamed = selector
+            .split_once("=>")
+            .or_else(|| selector.split_once(" as "))
+            .map(|(_, to)| to.trim());
+        match renamed {
+            Some("_") => {}
+            Some(to) => names.push(to.trim_matches('`').to_string()),
+            None if selector == "_" || selector == "*" || selector.starts_with("given") => {
+                wildcard = true;
+            }
+            None if !selector.is_empty() => names.push(selector.trim_matches('`').to_string()),
+            None => {}
+        }
+    };
+
+    for part in parts {
+        let part = part.trim();
+        if let Some(open) = part.find('{') {
+            let close = part.rfind('}').unwrap_or(part.len());
+            for selector in part.get(open + 1..close).unwrap_or("").split(',') {
+                bind(selector, &mut names);
+            }
+        } else {
+            let last = match part.split_once(" as ") {
+                Some((path, alias)) => format!("{} => {alias}", last_path_segment(path)),
+                None => last_path_segment(part),
+            };
+            bind(&last, &mut names);
+        }
+    }
+    if wildcard { None } else { Some(names) }
+}
+
+fn last_path_segment(path: &str) -> String {
+    path.rsplit('.')
+        .next()
+        .unwrap_or(path)
+        .trim()
+        .trim_matches('`')
+        .to_string()
+}
+
+/// Names declared by an immutable field with an initializer (`final`, `const`/`readonly`,
+/// `val`); empty for anything mutable or uninitialized.
+fn immutable_field_names(node: Node<'_>, src: &str, flavor: MemberFlavor) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cursor = node.walk();
+    match flavor {
+        MemberFlavor::Java => {
+            let is_final = node.kind() == "constant_declaration"
+                || node.children(&mut cursor).any(|ch| {
+                    ch.kind() == "modifiers"
+                        && node_text(ch, src).split_whitespace().any(|t| t == "final")
+                });
+            if !is_final {
+                return names;
+            }
+            for decl in node.named_children(&mut cursor) {
+                if decl.kind() == "variable_declarator"
+                    && decl.child_by_field_name("value").is_some()
+                    && let Some(name) = decl.child_by_field_name("name")
+                {
+                    names.push(node_text(name, src).to_string());
+                }
+            }
+        }
+        MemberFlavor::Kotlin => {
+            let is_val = node.children(&mut cursor).any(|ch| ch.kind() == "val");
+            let has_init = node.children(&mut cursor).any(|ch| ch.kind() == "=");
+            if !is_val || !has_init {
+                return names;
+            }
+            for decl in node.named_children(&mut cursor) {
+                if decl.kind() == "variable_declaration" {
+                    let mut dc = decl.walk();
+                    if let Some(id) = decl
+                        .named_children(&mut dc)
+                        .find(|ch| ch.kind() == "identifier")
+                    {
+                        names.push(node_text(id, src).to_string());
+                    }
+                }
+            }
+        }
+        MemberFlavor::Scala => {
+            if node.child_by_field_name("value").is_none() {
+                return names;
+            }
+            if let Some(pattern) = node.child_by_field_name("pattern") {
+                match pattern.kind() {
+                    "identifier" => names.push(node_text(pattern, src).to_string()),
+                    "identifiers" => {
+                        let mut pc = pattern.walk();
+                        for id in pattern.named_children(&mut pc) {
+                            if id.kind() == "identifier" {
+                                names.push(node_text(id, src).to_string());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        MemberFlavor::CSharp => {
+            let immutable = node.children(&mut cursor).any(|ch| {
+                ch.kind() == "modifier" && matches!(node_text(ch, src), "const" | "readonly")
+            });
+            if !immutable {
+                return names;
+            }
+            for decl_list in node.named_children(&mut cursor) {
+                if decl_list.kind() != "variable_declaration" {
+                    continue;
+                }
+                let mut lc = decl_list.walk();
+                for decl in decl_list.named_children(&mut lc) {
+                    if decl.kind() != "variable_declarator" {
+                        continue;
+                    }
+                    let mut dc = decl.walk();
+                    let has_init = decl.children(&mut dc).any(|ch| ch.kind() == "=");
+                    let name = decl
+                        .child_by_field_name("name")
+                        .or_else(|| decl.named_child(0).filter(|n| n.kind() == "identifier"));
+                    if has_init && let Some(name) = name {
+                        names.push(node_text(name, src).to_string());
+                    }
+                }
+            }
+        }
+    }
+    names
 }
 
 fn deepest_node_on_row<'a>(node: Node<'a>, target_row: usize) -> Option<Node<'a>> {
@@ -1087,5 +1483,281 @@ model AuditLog {
         assert_eq!(slice.code, "[REDACTED PRIVATE KEY FILE]");
         let json = render_slice_json(&slice).unwrap();
         assert!(!json.contains("SECRET_SLICE_SENTINEL"));
+    }
+
+    fn padded(
+        head: &str,
+        before: &str,
+        target: &str,
+        after: &str,
+        tail: &str,
+        helper: impl Fn(usize) -> String,
+    ) -> String {
+        let mut src = String::from(head);
+        src.push_str(before);
+        for i in 0..40 {
+            src.push_str(&helper(i));
+        }
+        src.push_str(target);
+        for i in 40..60 {
+            src.push_str(&helper(i));
+        }
+        src.push_str(after);
+        src.push_str(tail);
+        src
+    }
+
+    fn line_of(src: &str, needle: &str) -> u32 {
+        src.lines()
+            .position(|l| l.contains(needle))
+            .map(|i| i as u32 + 1)
+            .expect("needle present")
+    }
+
+    struct SliceCase<'a> {
+        file: &'a str,
+        src: String,
+        anchor: &'a str,
+        scope_first_line: &'a str,
+        imports: &'a [&'a str],
+        constants: &'a [&'a str],
+    }
+
+    fn assert_signer_slice(case: SliceCase<'_>) {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join(case.file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, &case.src).unwrap();
+        let cfg = LookapqcConfig::default();
+        let report = scan_repo(dir.path(), &cfg, None).unwrap();
+        let anchor_line = line_of(&case.src, case.anchor);
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| {
+                f.rule == "LPQC008"
+                    && f.primary.path == case.file
+                    && f.primary.start_line == anchor_line
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no LPQC008 at {}:{anchor_line}: {:#?}",
+                    case.file, report.findings
+                )
+            });
+
+        let slice = extract_slice(dir.path(), &report, &cfg, &finding.id).unwrap();
+        assert!(!slice.redacted);
+        assert_eq!(
+            slice.slice_range.start_line,
+            line_of(&case.src, case.scope_first_line)
+        );
+        assert!(slice.code.contains(case.anchor), "{}", slice.code);
+        assert!(!slice.code.contains("elper0"), "{}", slice.code);
+        assert!(!slice.code.contains("elper59"), "{}", slice.code);
+        assert_eq!(slice.imports, case.imports);
+        assert_eq!(slice.local_constants, case.constants);
+        assert!(slice.code.len() < case.src.len());
+        assert!(
+            slice.metrics.reduction_pct >= 50.0,
+            "expected >=50% token reduction, got {}",
+            slice.metrics.reduction_pct
+        );
+    }
+
+    #[test]
+    fn slices_java_signer_method_with_used_imports_and_resolved_constant() {
+        let src = padded(
+            "package com.acme.sign;\n\nimport java.security.PrivateKey;\nimport java.security.Signature;\nimport java.util.List;\nimport javax.crypto.*;\n\npublic class TokenSigner {\n    private static final String SIGN_ALG = \"SHA256withRSA\";\n    private static final String UNUSED_ALG = \"noop\";\n\n",
+            "",
+            "    public byte[] sign(byte[] data, PrivateKey key) throws Exception {\n        Signature signer = Signature.getInstance(SIGN_ALG);\n        signer.initSign(key);\n        signer.update(data);\n        return signer.sign();\n    }\n",
+            "",
+            "}\n",
+            |i| format!("    public int helper{i}(int x) {{ return x + {i}; }}\n"),
+        );
+        assert_signer_slice(SliceCase {
+            file: "src/main/java/com/acme/sign/TokenSigner.java",
+            src,
+            anchor: "Signature.getInstance(SIGN_ALG)",
+            scope_first_line: "public byte[] sign(",
+            imports: &[
+                "import java.security.PrivateKey;",
+                "import java.security.Signature;",
+                "import javax.crypto.*;",
+            ],
+            constants: &["private static final String SIGN_ALG = \"SHA256withRSA\";"],
+        });
+    }
+
+    #[test]
+    fn slices_kotlin_signer_function_with_aliased_import_and_top_level_const() {
+        let src = padded(
+            "package com.acme.sign\n\nimport java.security.PrivateKey\nimport java.security.Signature\nimport java.util.Base64 as B64\nimport java.util.UUID\n\nconst val SIGN_ALG = \"SHA256withRSA\"\nconst val UNUSED_ALG = \"noop\"\n\nclass TokenSigner {\n",
+            "",
+            "    fun sign(data: ByteArray, key: PrivateKey): ByteArray {\n        val signer = Signature.getInstance(SIGN_ALG)\n        signer.initSign(key)\n        signer.update(data)\n        return B64.getEncoder().encode(signer.sign())\n    }\n",
+            "",
+            "}\n",
+            |i| format!("    fun helper{i}(x: Int): Int = x + {i}\n"),
+        );
+        assert_signer_slice(SliceCase {
+            file: "src/main/kotlin/TokenSigner.kt",
+            src,
+            anchor: "Signature.getInstance(SIGN_ALG)",
+            scope_first_line: "fun sign(",
+            imports: &[
+                "import java.security.PrivateKey",
+                "import java.security.Signature",
+                "import java.util.Base64 as B64",
+            ],
+            constants: &["const val SIGN_ALG = \"SHA256withRSA\""],
+        });
+    }
+
+    #[test]
+    fn slices_scala_signer_def_with_selector_import_and_object_val() {
+        let src = padded(
+            "package com.acme.sign\n\nimport java.security.{PrivateKey, Signature}\nimport java.util.{UUID => Uid}\n\nobject TokenSigner {\n  final val SignAlg = \"SHA256withRSA\"\n  final val UnusedAlg = \"noop\"\n\n",
+            "",
+            "  def sign(data: Array[Byte], key: PrivateKey): Array[Byte] = {\n    val signer = Signature.getInstance(SignAlg)\n    signer.initSign(key)\n    signer.update(data)\n    signer.sign()\n  }\n",
+            "",
+            "}\n",
+            |i| format!("  def helper{i}(x: Int): Int = x + {i}\n"),
+        );
+        assert_signer_slice(SliceCase {
+            file: "src/main/scala/TokenSigner.scala",
+            src,
+            anchor: "Signature.getInstance(SignAlg)",
+            scope_first_line: "def sign(",
+            imports: &["import java.security.{PrivateKey, Signature}"],
+            constants: &["final val SignAlg = \"SHA256withRSA\""],
+        });
+    }
+
+    #[test]
+    fn slices_csharp_signer_method_with_usings_and_const_in_file_scoped_namespace() {
+        let src = padded(
+            "using System;\nusing System.Security.Cryptography;\nusing Hash = System.Security.Cryptography.HashAlgorithmName;\nusing Unused = System.Text.StringBuilder;\n\nnamespace Acme.Signing;\n\npublic class TokenSigner\n{\n    private const int KeyBits = 3072;\n    private const int UnusedBits = 1024;\n\n",
+            "",
+            "    public byte[] Sign(byte[] data)\n    {\n        using var rsa = RSA.Create(KeyBits);\n        return rsa.SignData(data, Hash.SHA256, RSASignaturePadding.Pkcs1);\n    }\n",
+            "",
+            "}\n",
+            |i| format!("    public int Helper{i}(int x) {{ return x + {i}; }}\n"),
+        );
+        assert_signer_slice(SliceCase {
+            file: "src/Acme/TokenSigner.cs",
+            src,
+            anchor: "RSA.Create(KeyBits)",
+            scope_first_line: "public byte[] Sign(",
+            imports: &[
+                "using Hash = System.Security.Cryptography.HashAlgorithmName;",
+                "using System.Security.Cryptography;",
+                "using System;",
+            ],
+            constants: &["private const int KeyBits = 3072;"],
+        });
+    }
+
+    #[test]
+    fn jvm_field_initializer_falls_back_to_the_enclosing_class() {
+        let dir = tempdir().unwrap();
+        let src = "package a;\n\nimport java.security.Signature;\n\npublic class Holder {\n    private static final Signature SIGNER = Signature.getInstance(\"SHA256withRSA\");\n}\n";
+        fs::write(dir.path().join("Holder.java"), src).unwrap();
+        let cfg = LookapqcConfig::default();
+        let report = scan_repo(dir.path(), &cfg, None).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC008" && f.primary.path == "Holder.java")
+            .expect("LPQC008 on the field initializer");
+        let slice = extract_slice(dir.path(), &report, &cfg, &finding.id).unwrap();
+        assert_eq!(slice.slice_range.start_line, 5);
+        assert_eq!(slice.slice_range.end_line, 7);
+        assert_eq!(slice.imports, vec!["import java.security.Signature;"]);
+    }
+
+    #[test]
+    fn redacts_jvm_and_csharp_sources_that_embed_a_private_key() {
+        let pem =
+            "-----BEGIN PRIVATE KEY-----\\nSECRET_JVM_SLICE_SENTINEL\\n-----END PRIVATE KEY-----";
+        let cases = [
+            (
+                "Signer.java",
+                format!(
+                    "import java.security.Signature;\nclass Signer {{\n    static final String KEY = \"{pem}\";\n    void s() throws Exception {{ Signature.getInstance(\"SHA256withRSA\"); }}\n}}\n"
+                ),
+            ),
+            (
+                "Signer.cs",
+                format!(
+                    "using System.Security.Cryptography;\nclass Signer {{\n    const string Key = \"{pem}\";\n    void S() {{ RSA.Create(2048); }}\n}}\n"
+                ),
+            ),
+        ];
+        for (file, src) in cases {
+            let dir = tempdir().unwrap();
+            fs::write(dir.path().join(file), &src).unwrap();
+            let cfg = LookapqcConfig::default();
+            let report = scan_repo(dir.path(), &cfg, None).unwrap();
+            let finding = report
+                .findings
+                .iter()
+                .find(|f| f.rule == "LPQC008" && f.primary.path == file)
+                .unwrap_or_else(|| panic!("no LPQC008 in {file}: {:#?}", report.findings));
+            let slice = extract_slice(dir.path(), &report, &cfg, &finding.id).unwrap();
+            assert!(slice.redacted, "{file}");
+            assert_eq!(slice.code, "[REDACTED PRIVATE KEY FILE]");
+            assert!(slice.imports.is_empty() && slice.local_constants.is_empty());
+            let json = render_slice_json(&slice).unwrap();
+            assert!(!json.contains("SECRET_JVM_SLICE_SENTINEL"), "{file}");
+        }
+    }
+
+    #[test]
+    fn import_binding_rules_for_jvm_and_csharp() {
+        let names = |stmt: &str, flavor| import_bound_names(stmt, flavor);
+        let v = |xs: &[&str]| Some(xs.iter().map(|x| x.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            names("import java.security.Signature;", MemberFlavor::Java),
+            v(&["Signature"])
+        );
+        assert_eq!(
+            names(
+                "import static java.util.Objects.requireNonNull;",
+                MemberFlavor::Java
+            ),
+            v(&["requireNonNull"])
+        );
+        assert_eq!(names("import java.util.*;", MemberFlavor::Java), None);
+        assert_eq!(names("import a.b.C as D", MemberFlavor::Kotlin), v(&["D"]));
+        assert_eq!(names("import a.b.*", MemberFlavor::Kotlin), None);
+        assert_eq!(
+            names(
+                "import java.security.{KeyPairGenerator => Kpg, Cipher, Mac => _}",
+                MemberFlavor::Scala
+            ),
+            v(&["Kpg", "Cipher"])
+        );
+        assert_eq!(names("import a.b.C as D", MemberFlavor::Scala), v(&["D"]));
+        assert_eq!(
+            names("import a.b.C, x.y.Z", MemberFlavor::Scala),
+            v(&["C", "Z"])
+        );
+        assert_eq!(names("import java.util._", MemberFlavor::Scala), None);
+        assert_eq!(names("import a.b.{given, C}", MemberFlavor::Scala), None);
+        assert_eq!(
+            names("using System.Security.Cryptography;", MemberFlavor::CSharp),
+            None
+        );
+        assert_eq!(
+            names("using static System.Math;", MemberFlavor::CSharp),
+            None
+        );
+        assert_eq!(
+            names(
+                "global using H = X.HashAlgorithmName;",
+                MemberFlavor::CSharp
+            ),
+            v(&["H"])
+        );
     }
 }
