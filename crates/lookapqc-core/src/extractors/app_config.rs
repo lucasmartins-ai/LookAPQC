@@ -757,9 +757,10 @@ fn spring_header_limit_key(dotted_key: &str) -> Option<&'static str> {
 }
 
 /// Records a Spring Boot request-header limit set by `dotted_key = raw_val`, with the canonical
-/// property name as `scope_path`. A `${...}` placeholder is recorded as configured but
-/// unresolved (`effective_header_limit_bytes: None`), so the engine does not assume the
-/// framework default for it; any other value Spring's `DataSize` rejects yields no fact.
+/// property name as `scope_path`. A single-line scalar holding a `${...}` placeholder is
+/// recorded as configured but unresolved (`effective_header_limit_bytes: None`, no value text
+/// kept), so the engine does not assume the framework default for it; any other value Spring's
+/// `DataSize` rejects yields no fact.
 fn push_spring_header_limit(
     dotted_key: &str,
     raw_val: &str,
@@ -769,19 +770,30 @@ fn push_spring_header_limit(
     let Some(key) = spring_header_limit_key(dotted_key) else {
         return;
     };
-    let bytes = parse_spring_data_size(raw_val);
-    let value = clean_scalar(raw_val);
-    if bytes.is_none() && !value.contains("${") {
-        return;
-    }
+    let (bytes, values) = match parse_spring_data_size(raw_val) {
+        Some(bytes) => (Some(bytes), vec![clean_scalar(raw_val)]),
+        None if is_spring_placeholder(&clean_scalar(raw_val)) => (None, Vec::new()),
+        None => return,
+    };
     store.proxies.push(ProxyFact {
         system: ProxySystem::SpringBoot,
         scope_path: key.split('.').map(str::to_string).collect(),
         directive: ProxyDirective::MaxRequestHeaderBytes,
-        values: vec![value],
+        values,
         effective_header_limit_bytes: bytes,
         span,
     });
+}
+
+/// A single-line scalar with a closed `${...}` property placeholder. Flow collections
+/// (`[...]`, `{...}`) and multi-line values are not scalars Spring binds to a `DataSize`.
+fn is_spring_placeholder(value: &str) -> bool {
+    if value.contains('\n') || value.starts_with('[') || value.starts_with('{') {
+        return false;
+    }
+    value
+        .find("${")
+        .is_some_and(|open| value[open + 2..].contains('}'))
 }
 
 /// Parses Spring Boot `DataSize` values (`8KB`, `16384`, `1MB`, `32KB`, `8192B`, `1GB`, `1TB`).
@@ -1059,7 +1071,8 @@ mod tests {
     fn records_the_matched_spring_key_and_unresolved_placeholders() {
         let props = "server.maxHttpHeaderSize=4KB\n\
                      server.max-http-request-header-size=${HEADER_LIMIT:64KB}\n\
-                     server.tomcat.max-http-header-size=8KiB\n";
+                     server.tomcat.max-http-header-size=8KiB\n\
+                     server.tomcat.max-http-request-header-size=${UNCLOSED\n";
         let mut store = FactStore::default();
         extract("application.properties", props.as_bytes(), &mut store);
         assert!(store.diagnostics.is_empty(), "{:?}", store.diagnostics);
@@ -1068,7 +1081,8 @@ mod tests {
             .iter()
             .map(|p| (p.scope_path.join("."), p.effective_header_limit_bytes))
             .collect();
-        // The canonical key is kept; an invalid literal (`8KiB`) still yields no fact.
+        // The canonical key is kept; an invalid literal (`8KiB`) or an unclosed placeholder
+        // still yields no fact.
         assert_eq!(
             facts,
             vec![
@@ -1076,13 +1090,18 @@ mod tests {
                 ("server.max-http-request-header-size".to_string(), None),
             ]
         );
-        assert_eq!(store.proxies[1].values, vec!["${HEADER_LIMIT:64KB}"]);
+        // No text of an unresolved value is kept (it could carry anything, secrets included).
+        assert!(store.proxies[1].values.is_empty());
 
         let yml = "server:\n  tomcat:\n    max-http-header-size: ${LIMIT}\n\
                    ---\n\
                    server: {\"max-http-request-header-size\": \"${OTHER:1KB}\"}\n\
                    ---\n\
-                   server:\n  max-http-request-header-size: |-\n    ${BLOCK}\n";
+                   server:\n  max-http-request-header-size: |-\n    ${BLOCK}\n\
+                   ---\n\
+                   server:\n  max-http-header-size: [\"${LIST}\"]\n\
+                   ---\n\
+                   server:\n  max-http-header-size: |-\n    ${A}\n    extra\n";
         let mut ystore = FactStore::default();
         extract("application.yml", yml.as_bytes(), &mut ystore);
         assert!(ystore.diagnostics.is_empty(), "{:?}", ystore.diagnostics);
