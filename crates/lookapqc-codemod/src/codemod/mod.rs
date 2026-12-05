@@ -211,10 +211,6 @@ pub fn run_codemod(
         }
     }
 
-    let mut patches: Vec<FilePatch> = Vec::new();
-    let mut patched_contents: BTreeMap<String, String> = BTreeMap::new();
-    let mut overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-
     if stale_downgrade_detected && opts.apply {
         return Err(RemediateError::VerificationFailed {
             path: ".".to_string(),
@@ -223,40 +219,17 @@ pub fn run_codemod(
         });
     }
 
-    for (rel_path, edits) in &edits_by_file {
-        let original = cached_files.get(rel_path).cloned().unwrap_or_default();
-        let patched = apply_edits_in_memory(rel_path, &original, edits)?;
-        if patched == original {
-            continue;
-        }
-
-        let unified_diff = render_unified_diff(rel_path, &original, &patched);
-        let mut finding_ids: Vec<String> = edits.iter().map(|e| e.finding_id.clone()).collect();
-        finding_ids.sort();
-        finding_ids.dedup();
-
-        overrides.insert(rel_path.clone(), patched.as_bytes().to_vec());
-        patched_contents.insert(rel_path.clone(), patched);
-        patches.push(FilePatch {
-            path: rel_path.clone(),
-            finding_ids,
-            edits: edits.clone(),
-            unified_diff,
-        });
-    }
-
-    // Layer-1 Mandatory In-Memory Verification BEFORE any disk write.
-    if !overrides.is_empty() {
-        verify_in_memory_with_edits(
-            repo_root,
-            &fresh_report,
-            config,
-            &overrides,
-            &targeted_findings,
-            &cached_files,
-            &edits_by_file,
-        )?;
-    }
+    let VerifiedPatches {
+        patches,
+        patched_contents,
+    } = build_verified_patches(
+        repo_root,
+        &fresh_report,
+        config,
+        &cached_files,
+        &edits_by_file,
+        &targeted_findings,
+    )?;
 
     // Layer-2 Staging Tool Verification BEFORE touching disk (`--apply --verify-tools`).
     let tool_checks = if opts.verify_tools && opts.apply && !patched_contents.is_empty() {
@@ -316,6 +289,102 @@ pub fn run_codemod(
         verification_passed: true,
         tool_checks,
     })
+}
+
+/// Patched file contents that passed the re-parse gate and Layer-1 verification.
+struct VerifiedPatches {
+    patches: Vec<FilePatch>,
+    patched_contents: BTreeMap<String, String>,
+}
+
+/// Applies planned edits in memory, then runs the gates that must pass BEFORE any disk write:
+/// the tree-sitter re-parse gate for JVM/C# sources, then Layer-1 in-memory re-scan.
+fn build_verified_patches(
+    repo_root: &Path,
+    fresh_report: &Report,
+    config: &LookapqcConfig,
+    cached_files: &BTreeMap<String, String>,
+    edits_by_file: &BTreeMap<String, Vec<TextEdit>>,
+    targeted_findings: &[&Finding],
+) -> Result<VerifiedPatches, RemediateError> {
+    let mut patches: Vec<FilePatch> = Vec::new();
+    let mut patched_contents: BTreeMap<String, String> = BTreeMap::new();
+    let mut overrides: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+
+    for (rel_path, edits) in edits_by_file {
+        let original = cached_files.get(rel_path).cloned().unwrap_or_default();
+        let patched = apply_edits_in_memory(rel_path, &original, edits)?;
+        if patched == original {
+            continue;
+        }
+
+        let unified_diff = render_unified_diff(rel_path, &original, &patched);
+        let mut finding_ids: Vec<String> = edits.iter().map(|e| e.finding_id.clone()).collect();
+        finding_ids.sort();
+        finding_ids.dedup();
+
+        overrides.insert(rel_path.clone(), patched.as_bytes().to_vec());
+        patched_contents.insert(rel_path.clone(), patched);
+        patches.push(FilePatch {
+            path: rel_path.clone(),
+            finding_ids,
+            edits: edits.clone(),
+            unified_diff,
+        });
+    }
+
+    // Re-parse gate: an edited Java/Kotlin/Scala/C# file must parse with zero error nodes.
+    verify_reparse(&patched_contents)?;
+
+    // Layer-1 Mandatory In-Memory Verification BEFORE any disk write.
+    if !overrides.is_empty() {
+        verify_in_memory_with_edits(
+            repo_root,
+            fresh_report,
+            config,
+            &overrides,
+            targeted_findings,
+            cached_files,
+            edits_by_file,
+        )?;
+    }
+
+    Ok(VerifiedPatches {
+        patches,
+        patched_contents,
+    })
+}
+
+/// Returns the language name and grammar of source files whose edits must re-parse cleanly.
+fn reparse_grammar(rel_path: &str) -> Option<(&'static str, tree_sitter::Language)> {
+    if let Some(lang) = jvm_tls::JvmLang::from_path(rel_path) {
+        return Some((lang.name(), lang.grammar()));
+    }
+    csharp_tls::is_csharp_source(rel_path).then(|| ("C#", csharp_tls::grammar()))
+}
+
+/// Refuses any patched JVM or C# source that no longer parses with zero tree-sitter error or
+/// missing nodes.
+fn verify_reparse(patched_contents: &BTreeMap<String, String>) -> Result<(), RemediateError> {
+    for (rel_path, content) in patched_contents {
+        let Some((lang_name, grammar)) = reparse_grammar(rel_path) else {
+            continue;
+        };
+        let mut parser = tree_sitter::Parser::new();
+        let clean = parser.set_language(&grammar).is_ok()
+            && parser
+                .parse(content, None)
+                .is_some_and(|tree| !tree.root_node().has_error());
+        if !clean {
+            return Err(RemediateError::VerificationFailed {
+                path: rel_path.clone(),
+                reason: format!(
+                    "patched {lang_name} file does not re-parse cleanly (tree-sitter error nodes); refusing to write"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn is_still_safe_on_disk(fresh_report: &Report, old_finding: &Finding) -> bool {
@@ -972,5 +1041,149 @@ mod tests {
             description: "insert 1 newline before line 3".to_string(),
         };
         assert_eq!(shifted_start_line(3, Some(src), &[edit]), 4);
+    }
+
+    const JAVA_TLS_PATH: &str = "src/main/java/com/acme/TlsConfig.java";
+    const JAVA_TLS_SRC: &str = r#"package com.acme;
+
+import javax.net.ssl.SSLParameters;
+
+public class TlsConfig {
+    void configure(SSLParameters params) {
+        params.setNamedGroups(new String[] {"secp256r1"});
+    }
+}
+"#;
+
+    /// Scans a JDK 27 repo holding `JAVA_TLS_SRC` and returns its single `LPQC003` finding.
+    fn java_tls_repo() -> (tempfile::TempDir, Report, Finding) {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("Dockerfile"),
+            "FROM eclipse-temurin:27-jre\n",
+        )
+        .unwrap();
+        let java_path = dir.path().join(JAVA_TLS_PATH);
+        fs::create_dir_all(java_path.parent().unwrap()).unwrap();
+        fs::write(&java_path, JAVA_TLS_SRC).unwrap();
+        let report = scan_repo(dir.path(), &LookapqcConfig::default(), None).unwrap();
+        let finding = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC003" && f.primary.path == JAVA_TLS_PATH)
+            .cloned()
+            .unwrap();
+        (dir, report, finding)
+    }
+
+    /// Runs the post-planning gates on one injected edit, exactly as `run_codemod` would.
+    fn verify_injected_edit(
+        dir: &Path,
+        report: &Report,
+        finding: &Finding,
+        needle: &str,
+        replacement: &str,
+    ) -> Result<VerifiedPatches, RemediateError> {
+        let at = JAVA_TLS_SRC.find(needle).unwrap();
+        let edit = TextEdit {
+            start_byte: at,
+            end_byte: at,
+            replacement: replacement.to_string(),
+            finding_id: finding.id.clone(),
+            description: "injected test edit".to_string(),
+        };
+        let cached = BTreeMap::from([(JAVA_TLS_PATH.to_string(), JAVA_TLS_SRC.to_string())]);
+        let edits = BTreeMap::from([(JAVA_TLS_PATH.to_string(), vec![edit])]);
+        build_verified_patches(
+            dir,
+            report,
+            &LookapqcConfig::default(),
+            &cached,
+            &edits,
+            &[finding],
+        )
+    }
+
+    #[test]
+    fn reparse_gate_rejects_a_broken_jvm_edit_before_any_write() {
+        let (dir, report, finding) = java_tls_repo();
+        // Missing comma between array elements: a syntax error only the re-parse gate names.
+        let err = verify_injected_edit(
+            dir.path(),
+            &report,
+            &finding,
+            "\"secp256r1\"",
+            "\"X25519MLKEM768\" ",
+        )
+        .err()
+        .unwrap();
+        match err {
+            RemediateError::VerificationFailed { path, reason } => {
+                assert_eq!(path, JAVA_TLS_PATH);
+                assert!(reason.contains("re-parse"), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(JAVA_TLS_PATH)).unwrap(),
+            JAVA_TLS_SRC
+        );
+    }
+
+    #[test]
+    fn layer1_verification_aborts_a_java_patch_that_leaves_the_finding_unresolved() {
+        let (dir, report, finding) = java_tls_repo();
+        // Parses cleanly but leaves the classical-only pin in place.
+        let err = verify_injected_edit(
+            dir.path(),
+            &report,
+            &finding,
+            "\"secp256r1\"",
+            "/* reviewed */ ",
+        )
+        .err()
+        .unwrap();
+        match err {
+            RemediateError::VerificationFailed { path, reason } => {
+                assert_eq!(path, JAVA_TLS_PATH);
+                assert!(reason.contains("LPQC003"), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join(JAVA_TLS_PATH)).unwrap(),
+            JAVA_TLS_SRC
+        );
+    }
+
+    #[test]
+    fn reparse_gate_checks_jvm_and_csharp_sources_only() {
+        let broken = BTreeMap::from([
+            (
+                "src/Tls.cs".to_string(),
+                "class A { void F(SslClientAuthenticationOptions o) { o.EnabledSslProtocols = SslProtocols.Tls12 |; } }\n".to_string(),
+            ),
+        ]);
+        assert!(matches!(
+            verify_reparse(&broken),
+            Err(RemediateError::VerificationFailed { .. })
+        ));
+
+        let kotlin = BTreeMap::from([(
+            "src/Tls.kt".to_string(),
+            "fun f(p: SSLParameters) { p.namedGroups = arrayOf(\"X25519MLKEM768\", ) ) }\n"
+                .to_string(),
+        )]);
+        assert!(verify_reparse(&kotlin).is_err());
+
+        let clean = BTreeMap::from([
+            (
+                "src/Tls.cs".to_string(),
+                "class A { void F(SslClientAuthenticationOptions o) { o.EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13; } }\n".to_string(),
+            ),
+            ("Dockerfile".to_string(), "FROM ((( not parsed here\n".to_string()),
+            ("build.gradle.kts".to_string(), "plugins { (((\n".to_string()),
+        ]);
+        assert!(verify_reparse(&clean).is_ok());
     }
 }
