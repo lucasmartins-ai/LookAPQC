@@ -226,6 +226,9 @@ struct HeaderLimit {
     bytes: usize,
     /// Compat DB entry the limit came from when the repository does not set it.
     default_entry: Option<&'static str>,
+    /// The repository sets the limit only through `${...}` placeholders, so the default is
+    /// what applies wherever they are unset.
+    placeholder: bool,
     related: Vec<SourceSpan>,
 }
 
@@ -299,6 +302,7 @@ fn check_http_jwt_header_budget(
                 hop: HeaderHop::Nginx,
                 bytes,
                 default_entry: None,
+                placeholder: false,
                 related,
             });
         }
@@ -317,6 +321,7 @@ fn check_http_jwt_header_budget(
                 hop: HeaderHop::Envoy,
                 bytes,
                 default_entry: None,
+                placeholder: false,
                 related: envoy_headers.iter().map(|p| p.span.clone()).collect(),
             });
         }
@@ -340,9 +345,15 @@ fn check_http_jwt_header_budget(
         ));
 
         let binding = hops.into_iter().min_by_key(|h| h.bytes);
-        let (limit_bytes, mut related_spans, hop, default_entry) = match binding {
-            Some(h) => (h.bytes, h.related, Some(h.hop), h.default_entry),
-            None if has_node_jwt => (NODE_DEFAULT_HEADER_BYTES, vec![], None, None),
+        let (limit_bytes, mut related_spans, hop, default_entry, placeholder) = match binding {
+            Some(h) => (
+                h.bytes,
+                h.related,
+                Some(h.hop),
+                h.default_entry,
+                h.placeholder,
+            ),
+            None if has_node_jwt => (NODE_DEFAULT_HEADER_BYTES, vec![], None, None, false),
             None => continue,
         };
 
@@ -378,6 +389,9 @@ fn check_http_jwt_header_budget(
         };
         let target = config.policy.target_dsa.as_str();
         let action = match (hop, default_entry) {
+            (Some(HeaderHop::SpringBoot(key)), Some(entry)) if placeholder => format!(
+                "Spring Boot `{key}` is set from a `${{...}}` placeholder whose value cannot be resolved statically; the {limit_bytes} B default (compat DB `{entry}`) applies only where the property is not configured. Make sure the resolved value, including any placeholder fallback, is above {projected} B before adopting {target} JWTs."
+            ),
             (Some(HeaderHop::SpringBoot(key)), Some(entry)) => format!(
                 "Spring Boot's default `{key}` is {limit_bytes} B (compat DB `{entry}`); set it above {projected} B before adopting {target} JWTs."
             ),
@@ -421,8 +435,9 @@ fn check_http_jwt_header_budget(
 
 /// Effective request-header limit of an application server (Spring Boot, Kestrel) in one scope:
 /// the smallest explicit `MaxRequestHeaderBytes` fact, or else the compat DB default when the
-/// framework is a scoped dependency. A limit that is configured but unresolved (a `${...}`
-/// placeholder), or a missing or mismatched DB entry, yields no limit rather than the default.
+/// framework is a scoped dependency. A limit set only through `${...}` placeholders is unknown
+/// statically, so the default is still budgeted and the finding says so. A missing or
+/// mismatched DB entry yields no default.
 fn app_server_header_limit(
     scoped_proxies: &[crate::model::ProxyFact],
     scoped_deps: &[&RuntimeFact],
@@ -455,11 +470,9 @@ fn app_server_header_limit(
             hop: hop_for(Some(fact)),
             bytes: fact.effective_header_limit_bytes?,
             default_entry: None,
+            placeholder: false,
             related: explicit.iter().map(|p| p.span.clone()).collect(),
         });
-    }
-    if !configured.is_empty() {
-        return None;
     }
 
     let framework_deps: Vec<SourceSpan> = scoped_deps
@@ -475,11 +488,15 @@ fn app_server_header_limit(
         .filter(|e| e.owner == default_owner)
         .and_then(|e| e.default_value)
         .and_then(|v| usize::try_from(v).ok())?;
+    // Only unresolved facts remain in `configured` here: they are the evidence, then the deps.
+    let mut related: Vec<SourceSpan> = configured.iter().map(|p| p.span.clone()).collect();
+    related.extend(framework_deps);
     Some(HeaderLimit {
-        hop: hop_for(None),
+        hop: hop_for(configured.first().copied()),
         bytes,
         default_entry: Some(default_entry_id),
-        related: framework_deps,
+        placeholder: !configured.is_empty(),
+        related,
     })
 }
 
@@ -1131,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn lpqc011_unresolved_spring_limit_disables_the_db_default() {
+    fn lpqc011_unresolved_spring_limit_still_budgets_the_db_default_and_says_so() {
         let scope = ServiceScopeResolver::new(&[]).unwrap();
         let cfg87 = cfg_for(TargetDsa::MlDsa87);
         let mut store = FactStore::default();
@@ -1141,23 +1158,46 @@ mod tests {
             "src/Auth.java",
             12,
         ));
+        // `server.max-http-header-size=${HEADER_LIMIT:64KB}`, e.g. only in a dev profile: the
+        // value is unknown statically, and profiles that leave it unset use the default.
+        let mut unresolved = header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            0,
+            "src/main/resources/application-dev.properties",
+            1,
+        );
+        unresolved.scope_path = vec!["server".into(), "max-http-header-size".into()];
+        unresolved.values = vec![];
+        unresolved.effective_header_limit_bytes = None;
+        store.proxies.push(unresolved);
+
+        // Without a scoped Spring Boot dependency there is still no default to budget against.
+        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &embedded_db())).is_empty());
+
         store.runtimes.push(dep_fact(
             "org.springframework.boot:spring-boot-starter-web",
             "pom.xml",
             30,
         ));
-        // `server.max-http-request-header-size=${HEADER_LIMIT:64KB}`: configured, value unknown.
-        let mut unresolved = header_fact(
-            ProxySystem::SpringBoot,
-            ProxyDirective::MaxRequestHeaderBytes,
-            0,
-            "src/main/resources/application.properties",
-            1,
+        let f = evaluate(&store, &cfg87, &scope, &embedded_db());
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        let budget = hits[0].size_budget.as_ref().unwrap();
+        assert_eq!(budget.limit_bytes, 8_192);
+        assert_eq!(budget.status, SizeBudgetStatus::SizeTight);
+        assert_eq!(hits[0].severity, Severity::Medium);
+        assert_eq!(
+            hits[0].related,
+            vec![
+                SourceSpan::new("src/main/resources/application-dev.properties", 1, 1, 1, 40),
+                SourceSpan::new("pom.xml", 30, 30, 1, 40),
+            ]
         );
-        unresolved.values = vec!["${HEADER_LIMIT:64KB}".into()];
-        unresolved.effective_header_limit_bytes = None;
-        store.proxies.push(unresolved);
-        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &embedded_db())).is_empty());
+        assert_eq!(
+            hits[0].action,
+            "Spring Boot `server.max-http-header-size` is set from a `${...}` placeholder whose value cannot be resolved statically; the 8192 B default (compat DB `spring-boot-max-http-request-header-size`) applies only where the property is not configured. Make sure the resolved value, including any placeholder fallback, is above 6507 B before adopting ML-DSA-87 JWTs."
+        );
 
         // A resolved limit next to it still binds.
         store.proxies.push(header_fact(
@@ -1171,6 +1211,10 @@ mod tests {
         let hits = lpqc011(&f);
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 4_096);
+        assert_eq!(
+            hits[0].action,
+            "Raise Spring Boot `server.max-http-request-header-size` above 6507 B before adopting ML-DSA-87 JWTs."
+        );
     }
 
     #[test]
