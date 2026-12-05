@@ -11,8 +11,8 @@ use lookapqc_core::{
     SourceSpan, ThreatClass, scan_repo,
 };
 use lookapqc_verify::{
-    GateStatus, ProbePolicy, TlsProbeOutcome, VerifyError, VerifyOptions, is_ip_allowed,
-    verify_sandbox,
+    BaselineSource, GateStatus, ProbePolicy, TlsProbeOutcome, VerifyError, VerifyOptions,
+    is_ip_allowed, verify_sandbox,
 };
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::crypto::aws_lc_rs::{self, kx_group};
@@ -181,6 +181,13 @@ fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
         );
         let patched: Vec<&str> = codemod.patches.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(patched, [patched_file], "{fixture}");
+        // The tree under verification differs from the HEAD baseline in exactly the patched file.
+        assert_eq!(
+            git_stdout(dir.path(), &["diff", "--name-only", "HEAD"]),
+            format!("{patched_file}\n"),
+            "{fixture}"
+        );
+        let head_oid = git_stdout(dir.path(), &["rev-parse", "HEAD"]);
 
         let verified = verify_sandbox(
             dir.path(),
@@ -191,6 +198,14 @@ fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
             },
         )
         .unwrap();
+        assert_eq!(
+            verified.baseline_source,
+            BaselineSource::GitRef {
+                reference: "HEAD".to_string(),
+                commit_oid: head_oid.trim().to_string(),
+            },
+            "{fixture}"
+        );
         assert!(verified.passed, "{fixture}: {verified:#?}");
         assert!(
             verified.gates.iter().all(|g| g.status != GateStatus::Fail),
@@ -198,6 +213,17 @@ fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
             verified.gates
         );
     }
+}
+
+fn git_stdout(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("git command should run");
+    assert!(out.status.success(), "git {args:?} failed");
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 /// Base64-alphabet marker shared by every injected private-key body line.
@@ -320,13 +346,44 @@ fn no_output_of_any_fixture_leaks_planted_private_key_bytes() {
         ] {
             outputs.push(("scan", render(&report, format, true).unwrap()));
         }
+        let markers = leak_markers();
         for (name, text) in outputs {
-            assert!(
-                !text.contains(KEY_BODY_SENTINEL),
-                "{fixture}: {name} output leaks private-key body bytes"
-            );
+            for marker in &markers {
+                assert!(
+                    !text.contains(marker.as_str()),
+                    "{fixture}: {name} output leaks private-key body bytes ({marker})"
+                );
+            }
         }
     }
+}
+
+/// Shortest private-key body fragment the leak test looks for.
+const LEAK_WINDOW: usize = 12;
+
+/// Every `LEAK_WINDOW`-byte window of every planted key body line, so an output that leaks only
+/// part of a line (not just its sentinel prefix) is still caught.
+fn leak_markers() -> Vec<String> {
+    let mut markers = Vec::new();
+    let mut body_lines = 0;
+    for (_, file) in PLANTED_KEYS {
+        for line in file.lines().map(str::trim) {
+            if !line.starts_with(KEY_BODY_SENTINEL) {
+                continue;
+            }
+            body_lines += 1;
+            for start in 0..=line.len() - LEAK_WINDOW {
+                markers.push(line[start..start + LEAK_WINDOW].to_string());
+            }
+        }
+    }
+    assert_eq!(
+        body_lines, 4,
+        "every planted key body line must carry the sentinel"
+    );
+    markers.sort();
+    markers.dedup();
+    markers
 }
 
 #[test]

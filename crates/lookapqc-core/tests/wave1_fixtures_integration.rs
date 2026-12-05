@@ -204,4 +204,7 @@ fn dotnet_kestrel_efcore_pins_tls12_safely_and_records_the_mldsa_asset() {
         .collect();
     assert_eq!(quantum_safe.len(), 1, "{:#?}", report.assets);
     assert_eq!(quantum_safe[0].span.path, "Crypto/PqcSigner.cs");
+    // `MLDsaAlgorithm.MLDsa65` must keep its parameter set.
+    assert_eq!(quantum_safe[0].name, "ML-DSA-65");
+    assert_eq!(quantum_safe[0].parameter_set.as_deref(), Some("ML-DSA-65"));
 }

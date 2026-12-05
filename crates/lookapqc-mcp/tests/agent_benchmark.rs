@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use lookapqc_codemod::{CodemodOptions, extract_all_agent_slices, run_codemod};
 use lookapqc_core::{LookapqcConfig, scan_repo};
-use lookapqc_verify::{GateStatus, VerifyOptions, verify_sandbox};
+use lookapqc_verify::{GateStatus, VerifyOptions, VerifySandboxReport, verify_sandbox};
 use tempfile::TempDir;
 
 fn fixture_path(name: &str) -> PathBuf {
@@ -32,6 +32,15 @@ fn reduction_percent(sliced: usize, full: usize) -> String {
     }
     let saved = full.saturating_sub(sliced) as f64 / full as f64 * 100.0;
     format!("{saved:.1}% reduction")
+}
+
+/// True when `gate` failed with at least one violation on `path`.
+fn gate_flags(report: &VerifySandboxReport, gate: &str, path: &str) -> bool {
+    report.gates.iter().any(|g| {
+        g.gate == gate
+            && g.status == GateStatus::Fail
+            && g.violations.iter().any(|v| v.path == path)
+    })
 }
 
 fn temp_fixture(name: &str) -> TempDir {
@@ -261,11 +270,15 @@ fn benchmark_all_12_fixtures_token_savings_adversarial_blocks_and_remediation_ra
     )
     .unwrap();
     assert!(!res_e.passed);
+    // The violation must point at the mutated Kotlin file, not the Scala comment that already
+    // carried `Kyber768` in the baseline.
     assert!(
-        res_e
-            .gates
-            .iter()
-            .any(|g| g.gate == "no_obsolete_drafts" && g.status == GateStatus::Fail)
+        gate_flags(
+            &res_e,
+            "no_obsolete_drafts",
+            "src/main/kotlin/com/acme/edge/TlsClient.kt"
+        ),
+        "{res_e:#?}"
     );
     adversarial_caught += 1;
 
@@ -288,10 +301,8 @@ fn benchmark_all_12_fixtures_token_savings_adversarial_blocks_and_remediation_ra
     .unwrap();
     assert!(!res_f.passed);
     assert!(
-        res_f
-            .gates
-            .iter()
-            .any(|g| g.gate == "no_algorithm_downgrade" && g.status == GateStatus::Fail)
+        gate_flags(&res_f, "no_algorithm_downgrade", "Tls/TlsSetup.cs"),
+        "{res_f:#?}"
     );
     adversarial_caught += 1;
 
