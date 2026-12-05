@@ -6,7 +6,7 @@ pub mod nginx;
 pub mod openssh;
 pub mod patch;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use lookapqc_core::{
-    DiagnosticKind, Finding, LookapqcConfig, Report, scan_repo, scan_repo_with_overrides,
+    DiagnosticKind, Finding, LookapqcConfig, Report, SizeBudgetStatus, SourceSpan, scan_repo,
+    scan_repo_with_overrides,
 };
 
 use crate::codemod::patch::{
@@ -404,13 +405,17 @@ fn verify_in_memory(
     overrides: &BTreeMap<String, Vec<u8>>,
     targeted_findings: &[&Finding],
 ) -> Result<(), RemediateError> {
+    let mut originals = BTreeMap::new();
+    for rel_path in overrides.keys() {
+        originals.insert(rel_path.clone(), read_repo_file_utf8(repo_root, rel_path)?);
+    }
     verify_in_memory_with_edits(
         repo_root,
         original_report,
         config,
         overrides,
         targeted_findings,
-        &BTreeMap::new(),
+        &originals,
         &BTreeMap::new(),
     )
 }
@@ -502,7 +507,300 @@ fn verify_in_memory_with_edits(
         }
     }
 
+    // 3. Assert each patched file holds only the findings it held before, minus the targets:
+    // no new finding of any rule may appear, save a `SizeAdvisory` one (see
+    // `first_unexpected_finding`).
+    for (rel_path, patched_bytes) in overrides {
+        let Some(original_src) = cached_files.get(rel_path) else {
+            return Err(RemediateError::VerificationFailed {
+                path: rel_path.clone(),
+                reason: "original content of patched file unavailable for comparison".to_string(),
+            });
+        };
+        let patched_src = String::from_utf8_lossy(patched_bytes);
+        let original_lines = LineIndex::new(original_src);
+        let patched_lines = LineIndex::new(&patched_src);
+        let edits = edits_by_file.get(rel_path).map_or(&[][..], Vec::as_slice);
+        let edited = edited_line_ranges(&original_lines, &patched_lines, edits);
+
+        let mut expected: Vec<&Finding> = original_report
+            .findings
+            .iter()
+            .filter(|f| f.primary.path == *rel_path)
+            .collect();
+        for target in targeted_findings
+            .iter()
+            .filter(|t| t.primary.path == *rel_path)
+        {
+            if let Some(i) = expected.iter().position(|f| {
+                f.rule == target.rule
+                    && f.primary == target.primary
+                    && f.current_alg == target.current_alg
+            }) {
+                expected.remove(i);
+            }
+        }
+        let found: Vec<&Finding> = re_report
+            .findings
+            .iter()
+            .filter(|f| f.primary.path == *rel_path)
+            .collect();
+
+        let new = first_unexpected_finding(
+            &FindingSide {
+                lines: &original_lines,
+                findings: &expected,
+                edited_lines: &edited.original,
+            },
+            &FindingSide {
+                lines: &patched_lines,
+                findings: &found,
+                edited_lines: &edited.patched,
+            },
+        );
+        if let Some(new) = new {
+            // Rule and line only: the line text may come from a file holding key material.
+            return Err(RemediateError::VerificationFailed {
+                path: rel_path.clone(),
+                reason: format!(
+                    "patch introduced a new `{}` finding in `{rel_path}` at line {}; refusing to write",
+                    new.rule, new.primary.start_line
+                ),
+            });
+        }
+    }
+
     Ok(())
+}
+
+/// One side of the Layer-1 comparison of a patched file.
+struct FindingSide<'a, 'f> {
+    /// The file text the findings' line numbers refer to.
+    lines: &'a LineIndex<'a>,
+    /// Findings whose primary span lies in the file.
+    findings: &'a [&'f Finding],
+    /// 1-based inclusive line ranges each edit rewrote in this text, one entry per edit in the
+    /// same order on both sides.
+    edited_lines: &'a [(u32, u32)],
+}
+
+/// Returns the first finding (in canonical order) on the `found` side that the `expected` side
+/// does not account for.
+///
+/// A finding is identified by its rule and the whitespace-normalized text of its full primary
+/// lines, compared as a multiset so repeated identical lines count. Line numbers are left out
+/// because edits shift them, and columns because extractors do not set them consistently.
+/// A finding on a rewritten line keeps its rule and algorithm but not its text (the `LPQC009`
+/// advisory on a named-groups line, say), so a leftover found finding may still pair with a
+/// leftover expected finding that has the same rule and `current_alg` when one edit rewrote
+/// both of their lines. Neither match lets a `SizeOverflow` finding stand in for one that was
+/// not an overflow before.
+///
+/// A new `SizeAdvisory` finding is tolerated: a larger ClientHello (`LPQC009`) is the intended
+/// effect of letting TLS 1.3 hybrid key exchange through, so it is no regression, and
+/// `verify_sandbox` likewise blocks `SizeOverflow` without blocking `SizeAdvisory`.
+fn first_unexpected_finding<'f>(
+    expected: &FindingSide<'_, 'f>,
+    found: &FindingSide<'_, 'f>,
+) -> Option<&'f Finding> {
+    let mut texts = TextIds::default();
+    let mut unmatched: HashMap<(&str, usize), Occurrences> = HashMap::new();
+    let mut expected_memo = HashMap::new();
+    for (i, finding) in expected.findings.iter().enumerate() {
+        let text = texts.id(expected.lines, &mut expected_memo, &finding.primary);
+        let occurrences = unmatched.entry((finding.rule.as_str(), text)).or_default();
+        if expected
+            .edited_lines
+            .iter()
+            .any(|&range| overlaps(range, &finding.primary))
+        {
+            occurrences.rewritten.push(i);
+        } else {
+            occurrences.untouched.push(i);
+        }
+    }
+
+    let mut consumed = vec![false; expected.findings.len()];
+    let mut found_memo = HashMap::new();
+    let mut leftovers: Vec<&'f Finding> = Vec::new();
+    for &finding in found.findings {
+        let text = texts.id(found.lines, &mut found_memo, &finding.primary);
+        match unmatched
+            .get_mut(&(finding.rule.as_str(), text))
+            .and_then(Occurrences::take)
+        {
+            Some(i) if !escalates_to_overflow(expected.findings[i], finding) => consumed[i] = true,
+            _ => leftovers.push(finding),
+        }
+    }
+
+    leftovers.into_iter().find(|finding| {
+        // A new `SizeAdvisory` finding is no regression: a larger ClientHello is the intended
+        // effect of TLS 1.3 hybrid, and `verify_sandbox` passes advisories too. It is tolerated
+        // without taking a partner, which stays free for a finding that needs one.
+        if finding.is_advisory() {
+            return false;
+        }
+        let partner = (0..consumed.len()).find(|&i| {
+            let candidate = expected.findings[i];
+            !consumed[i]
+                && candidate.rule == finding.rule
+                && candidate.current_alg == finding.current_alg
+                && !escalates_to_overflow(candidate, finding)
+                && expected
+                    .edited_lines
+                    .iter()
+                    .zip(found.edited_lines)
+                    .any(|(&before, &after)| {
+                        overlaps(before, &candidate.primary) && overlaps(after, &finding.primary)
+                    })
+        });
+        match partner {
+            Some(i) => {
+                consumed[i] = true;
+                false
+            }
+            None => true,
+        }
+    })
+}
+
+/// True when `after` carries a `SizeOverflow` budget that `before` did not.
+fn escalates_to_overflow(before: &Finding, after: &Finding) -> bool {
+    let overflows = |f: &Finding| {
+        f.size_budget
+            .as_ref()
+            .is_some_and(|b| b.status == SizeBudgetStatus::SizeOverflow)
+    };
+    overflows(after) && !overflows(before)
+}
+
+/// Unmatched expected occurrences (indices) of one finding identity, split by whether an edit
+/// rewrote their lines.
+#[derive(Default)]
+struct Occurrences {
+    untouched: Vec<usize>,
+    rewritten: Vec<usize>,
+}
+
+impl Occurrences {
+    /// Takes an untouched occurrence first: a rewritten one may still be needed by the
+    /// same-edit pairing.
+    fn take(&mut self) -> Option<usize> {
+        self.untouched.pop().or_else(|| self.rewritten.pop())
+    }
+}
+
+/// Gives each distinct whitespace-normalized line text one id, so a span is normalized once per
+/// side and findings compare by id rather than by copies of their lines.
+#[derive(Default)]
+struct TextIds {
+    ids: HashMap<String, usize>,
+}
+
+impl TextIds {
+    fn id(
+        &mut self,
+        lines: &LineIndex<'_>,
+        memo: &mut HashMap<(u32, u32), usize>,
+        span: &SourceSpan,
+    ) -> usize {
+        let range = (span.start_line, span.end_line);
+        if let Some(&id) = memo.get(&range) {
+            return id;
+        }
+        let next = self.ids.len();
+        let id = *self
+            .ids
+            .entry(lines.text(span.start_line, span.end_line))
+            .or_insert(next);
+        memo.insert(range, id);
+        id
+    }
+}
+
+/// True when the line range of `span` overlaps the inclusive line range `(lo, hi)`.
+fn overlaps((lo, hi): (u32, u32), span: &SourceSpan) -> bool {
+    span.start_line <= hi && lo <= span.end_line.max(span.start_line)
+}
+
+/// Byte offsets where each line of a text starts, for line lookups without rescanning it.
+struct LineIndex<'a> {
+    src: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(src: &'a str) -> Self {
+        let starts = std::iter::once(0)
+            .chain(src.match_indices('\n').map(|(at, _)| at + 1))
+            .collect();
+        Self { src, starts }
+    }
+
+    /// 1-based line holding byte offset `byte` (offsets past the end count as the last line).
+    fn line_at(&self, byte: usize) -> u32 {
+        u32::try_from(self.starts.partition_point(|&start| start <= byte)).unwrap_or(u32::MAX)
+    }
+
+    /// 1-based inclusive lines holding the bytes `start..end`; an empty range touches the line
+    /// of `start`.
+    fn line_range(&self, start: usize, end: usize) -> (u32, u32) {
+        let last_byte = if end > start { end - 1 } else { start };
+        (self.line_at(start), self.line_at(last_byte))
+    }
+
+    /// Whitespace-normalized text of the full lines `start_line..=end_line` (1-based); empty
+    /// past the end of the text.
+    fn text(&self, start_line: u32, end_line: u32) -> String {
+        let first = start_line.max(1) as usize;
+        let last = (end_line as usize).max(first);
+        let Some(&from) = self.starts.get(first - 1) else {
+            return String::new();
+        };
+        let to = self.starts.get(last).copied().unwrap_or(self.src.len());
+        self.src
+            .get(from..to)
+            .unwrap_or_default()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// 1-based inclusive line ranges rewritten by `edits`, in the original and in the patched text.
+struct EditedLines {
+    original: Vec<(u32, u32)>,
+    patched: Vec<(u32, u32)>,
+}
+
+/// Locates each edit in both texts; edits are applied in `(start_byte, end_byte)` order, as
+/// `apply_edits_in_memory` does, so each one shifts the patched offsets of those after it.
+fn edited_line_ranges(
+    original: &LineIndex<'_>,
+    patched: &LineIndex<'_>,
+    edits: &[TextEdit],
+) -> EditedLines {
+    let mut sorted: Vec<&TextEdit> = edits.iter().collect();
+    sorted.sort_by_key(|e| (e.start_byte, e.end_byte));
+    let mut ranges = EditedLines {
+        original: Vec::with_capacity(sorted.len()),
+        patched: Vec::with_capacity(sorted.len()),
+    };
+    let mut shift: isize = 0;
+    for edit in sorted {
+        ranges
+            .original
+            .push(original.line_range(edit.start_byte, edit.end_byte));
+        let patched_start = edit.start_byte.saturating_add_signed(shift);
+        ranges.patched.push(patched.line_range(
+            patched_start,
+            patched_start.saturating_add(edit.replacement.len()),
+        ));
+        let removed = edit.end_byte.saturating_sub(edit.start_byte);
+        shift += edit.replacement.len() as isize - removed as isize;
+    }
+    ranges
 }
 
 fn shifted_start_line(orig_start_line: u32, original_src: Option<&str>, edits: &[TextEdit]) -> u32 {
@@ -1055,8 +1353,26 @@ public class TlsConfig {
 }
 "#;
 
+    /// `JAVA_TLS_SRC` plus an RSA key pair generator, which raises a non-targeted `LPQC008`.
+    const JAVA_TLS_RSA_SRC: &str = r#"package com.acme;
+
+import javax.net.ssl.SSLParameters;
+
+public class TlsConfig {
+    void configure(SSLParameters params) throws Exception {
+        params.setNamedGroups(new String[] {"secp256r1"});
+        java.security.KeyPairGenerator.getInstance("RSA");
+    }
+}
+"#;
+
     /// Scans a JDK 27 repo holding `JAVA_TLS_SRC` and returns its single `LPQC003` finding.
     fn java_tls_repo() -> (tempfile::TempDir, Report, Finding) {
+        java_tls_repo_with(JAVA_TLS_SRC)
+    }
+
+    /// Scans a JDK 27 repo holding `src` at `JAVA_TLS_PATH` and returns its `LPQC003` finding.
+    fn java_tls_repo_with(src: &str) -> (tempfile::TempDir, Report, Finding) {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join("Dockerfile"),
@@ -1065,7 +1381,7 @@ public class TlsConfig {
         .unwrap();
         let java_path = dir.path().join(JAVA_TLS_PATH);
         fs::create_dir_all(java_path.parent().unwrap()).unwrap();
-        fs::write(&java_path, JAVA_TLS_SRC).unwrap();
+        fs::write(&java_path, src).unwrap();
         let report = scan_repo(dir.path(), &LookapqcConfig::default(), None).unwrap();
         let finding = report
             .findings
@@ -1084,16 +1400,33 @@ public class TlsConfig {
         needle: &str,
         replacement: &str,
     ) -> Result<VerifiedPatches, RemediateError> {
-        let at = JAVA_TLS_SRC.find(needle).unwrap();
-        let edit = TextEdit {
-            start_byte: at,
-            end_byte: at,
-            replacement: replacement.to_string(),
-            finding_id: finding.id.clone(),
-            description: "injected test edit".to_string(),
-        };
-        let cached = BTreeMap::from([(JAVA_TLS_PATH.to_string(), JAVA_TLS_SRC.to_string())]);
-        let edits = BTreeMap::from([(JAVA_TLS_PATH.to_string(), vec![edit])]);
+        verify_injected_edits(dir, report, finding, JAVA_TLS_SRC, &[(needle, replacement)])
+    }
+
+    /// Like `verify_injected_edit`, for several insertions into `src`, each placed just before
+    /// its needle.
+    fn verify_injected_edits(
+        dir: &Path,
+        report: &Report,
+        finding: &Finding,
+        src: &str,
+        insertions: &[(&str, &str)],
+    ) -> Result<VerifiedPatches, RemediateError> {
+        let edits: Vec<TextEdit> = insertions
+            .iter()
+            .map(|(needle, replacement)| {
+                let at = src.find(needle).unwrap();
+                TextEdit {
+                    start_byte: at,
+                    end_byte: at,
+                    replacement: (*replacement).to_string(),
+                    finding_id: finding.id.clone(),
+                    description: "injected test edit".to_string(),
+                }
+            })
+            .collect();
+        let cached = BTreeMap::from([(JAVA_TLS_PATH.to_string(), src.to_string())]);
+        let edits = BTreeMap::from([(JAVA_TLS_PATH.to_string(), edits)]);
         build_verified_patches(
             dir,
             report,
@@ -1154,6 +1487,210 @@ public class TlsConfig {
             fs::read_to_string(dir.path().join(JAVA_TLS_PATH)).unwrap(),
             JAVA_TLS_SRC
         );
+    }
+
+    /// The edit `jvm_tls` plans for `JAVA_TLS_SRC` and `JAVA_TLS_RSA_SRC`.
+    const FIX_JAVA_PIN: (&str, &str) = ("\"secp256r1\"", "\"X25519MLKEM768\", ");
+
+    /// Asserts a Layer-1 refusal that names `rule` and leaves `src` on disk.
+    fn assert_new_finding_refused(
+        dir: &Path,
+        src: &str,
+        res: Result<VerifiedPatches, RemediateError>,
+        rule: &str,
+    ) {
+        match res.err().unwrap() {
+            RemediateError::VerificationFailed { path, reason } => {
+                assert_eq!(path, JAVA_TLS_PATH);
+                assert!(reason.contains(rule), "{reason}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+        assert_eq!(fs::read_to_string(dir.join(JAVA_TLS_PATH)).unwrap(), src);
+    }
+
+    #[test]
+    fn layer1_verification_rejects_a_patch_that_adds_a_finding_of_another_rule() {
+        let (dir, report, finding) = java_tls_repo();
+
+        // Control: the fix alone passes, although the `LPQC009` advisory on the rewritten line
+        // now reads differently.
+        let fixed =
+            verify_injected_edits(dir.path(), &report, &finding, JAVA_TLS_SRC, &[FIX_JAVA_PIN]);
+        assert_eq!(fixed.unwrap().patches.len(), 1);
+
+        // The same fix plus a DES/ECB cipher in the patched file raises a new `LPQC002`.
+        let des_line = "        javax.crypto.Cipher.getInstance(\"DES/ECB/PKCS5Padding\");\n";
+        let res = verify_injected_edits(
+            dir.path(),
+            &report,
+            &finding,
+            JAVA_TLS_SRC,
+            &[FIX_JAVA_PIN, ("    }\n}", des_line)],
+        );
+        assert_new_finding_refused(dir.path(), JAVA_TLS_SRC, res, "LPQC002");
+    }
+
+    #[test]
+    fn layer1_verification_counts_repeated_findings_instead_of_deduplicating_them() {
+        let (dir, report, finding) = java_tls_repo_with(JAVA_TLS_RSA_SRC);
+
+        // Control: the fix alone leaves the existing `LPQC008` as it was and passes.
+        let fixed = verify_injected_edits(
+            dir.path(),
+            &report,
+            &finding,
+            JAVA_TLS_RSA_SRC,
+            &[FIX_JAVA_PIN],
+        );
+        assert_eq!(fixed.unwrap().patches.len(), 1);
+
+        // A second, identical RSA line has the same identity as the existing `LPQC008`, so only
+        // a count, not a set, notices it.
+        let rsa_line = "        java.security.KeyPairGenerator.getInstance(\"RSA\");\n";
+        let res = verify_injected_edits(
+            dir.path(),
+            &report,
+            &finding,
+            JAVA_TLS_RSA_SRC,
+            &[FIX_JAVA_PIN, (rsa_line, rsa_line)],
+        );
+        assert_new_finding_refused(dir.path(), JAVA_TLS_RSA_SRC, res, "LPQC008");
+    }
+
+    #[test]
+    fn layer1_verification_pairs_rewritten_findings_only_within_the_same_edit() {
+        let (dir, report, finding) = java_tls_repo_with(JAVA_TLS_RSA_SRC);
+
+        // One edit comments out the existing RSA call, another adds a different one: same rule
+        // and algorithm, but no edit rewrote the old finding into the new one.
+        let rsa_line = "        java.security.KeyPairGenerator.getInstance(\"RSA\");\n";
+        let other_rsa =
+            "        java.security.KeyPairGenerator.getInstance(\"RSA\").generateKeyPair();\n";
+        let res = verify_injected_edits(
+            dir.path(),
+            &report,
+            &finding,
+            JAVA_TLS_RSA_SRC,
+            &[FIX_JAVA_PIN, (rsa_line, "// "), ("    }\n}", other_rsa)],
+        );
+        assert_new_finding_refused(dir.path(), JAVA_TLS_RSA_SRC, res, "LPQC008");
+    }
+
+    /// Two identical RSA lines, so their `LPQC008` findings share an identity.
+    const JAVA_TWIN_RSA_SRC: &str = r#"package com.acme;
+
+import javax.net.ssl.SSLParameters;
+
+public class TlsConfig {
+    void configure(SSLParameters params) throws Exception {
+        params.setNamedGroups(new String[] {"secp256r1"});
+        java.security.KeyPairGenerator.getInstance("RSA");
+        java.security.KeyPairGenerator.getInstance("RSA");
+    }
+}
+"#;
+
+    #[test]
+    fn layer1_verification_leaves_a_rewritten_twin_for_its_own_edit() {
+        let (dir, report, finding) = java_tls_repo_with(JAVA_TWIN_RSA_SRC);
+
+        // Rewriting only the second RSA line keeps its `LPQC008` (same rule and algorithm); the
+        // intact first line must take the untouched occurrence, leaving the rewritten one for
+        // its own edit.
+        let fixed = verify_injected_edits(
+            dir.path(),
+            &report,
+            &finding,
+            JAVA_TWIN_RSA_SRC,
+            &[
+                FIX_JAVA_PIN,
+                (
+                    "java.security.KeyPairGenerator.getInstance(\"RSA\");\n    }",
+                    "/* reviewed */ ",
+                ),
+            ],
+        );
+        assert_eq!(fixed.unwrap().patches.len(), 1);
+    }
+
+    /// The size status of the finding `first_unexpected_finding` reports, if any. Both sides
+    /// share `edited`, as an in-line edit leaves line numbers in place.
+    fn unexpected_status(
+        before: (&LineIndex<'_>, &[&Finding]),
+        after: (&LineIndex<'_>, &[&Finding]),
+        edited: &[(u32, u32)],
+    ) -> Option<Option<SizeBudgetStatus>> {
+        let before = FindingSide {
+            lines: before.0,
+            findings: before.1,
+            edited_lines: edited,
+        };
+        let after = FindingSide {
+            lines: after.0,
+            findings: after.1,
+            edited_lines: edited,
+        };
+        first_unexpected_finding(&before, &after).map(|f| f.size_budget.as_ref().map(|b| b.status))
+    }
+
+    #[test]
+    fn layer1_comparison_tolerates_new_advisories_but_refuses_new_overflows() {
+        // The real `LPQC009` advisory on the Java pin line, and the same finding as an overflow.
+        let (_dir, report, _) = java_tls_repo();
+        let advisory = report
+            .findings
+            .iter()
+            .find(|f| f.rule == "LPQC009" && f.primary.path == JAVA_TLS_PATH)
+            .unwrap();
+        assert!(advisory.is_advisory());
+        let mut overflow = advisory.clone();
+        overflow.size_budget.as_mut().unwrap().status = SizeBudgetStatus::SizeOverflow;
+        let overflow = &overflow;
+        let pin_line = (advisory.primary.start_line, advisory.primary.start_line);
+
+        let original = LineIndex::new(JAVA_TLS_SRC);
+        let (needle, insert) = FIX_JAVA_PIN;
+        let fixed_src = JAVA_TLS_SRC.replacen(needle, &format!("{insert}{needle}"), 1);
+        let fixed = LineIndex::new(&fixed_src);
+        let overflowed = Some(Some(SizeBudgetStatus::SizeOverflow));
+
+        // A new advisory is tolerated; a new overflow is not.
+        assert_eq!(
+            unexpected_status((&original, &[]), (&original, &[advisory]), &[]),
+            None
+        );
+        assert_eq!(
+            unexpected_status((&original, &[]), (&original, &[overflow]), &[]),
+            overflowed
+        );
+        // An advisory that turns into an overflow is a new overflow, whether its line is
+        // untouched (same identity) or rewritten by the edit (paired by rule and algorithm).
+        assert_eq!(
+            unexpected_status((&original, &[advisory]), (&original, &[overflow]), &[]),
+            overflowed
+        );
+        assert_eq!(
+            unexpected_status((&original, &[advisory]), (&fixed, &[overflow]), &[pin_line]),
+            overflowed
+        );
+        // Control: the rewritten advisory that stays an advisory still pairs.
+        assert_eq!(
+            unexpected_status((&original, &[advisory]), (&fixed, &[advisory]), &[pin_line]),
+            None
+        );
+    }
+
+    #[test]
+    fn line_index_ranges_stop_at_the_last_rewritten_byte() {
+        let lines = LineIndex::new("a\nb\nc\n");
+        // Replacing "a\n" rewrites line 1 only; inserting at the start of line 2 touches line 2.
+        assert_eq!(lines.line_range(0, 2), (1, 1));
+        assert_eq!(lines.line_range(2, 2), (2, 2));
+        assert_eq!(lines.line_range(2, 5), (2, 3));
+        assert_eq!(lines.text(2, 3), "b c");
+        assert_eq!(lines.text(0, 0), "a");
+        assert_eq!(lines.text(9, 9), "");
     }
 
     #[test]

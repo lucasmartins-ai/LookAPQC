@@ -696,6 +696,45 @@ public class TlsConfig {
     }
 
     #[test]
+    fn java_ssl_context_codemod_passes_layer1_despite_the_new_client_hello_advisory() {
+        let path = "src/main/java/com/acme/TlsConfig.java";
+        let java = r#"package com.acme;
+
+import javax.net.ssl.SSLContext;
+
+public class TlsConfig {
+    SSLContext build() throws Exception {
+        return SSLContext.getInstance("TLSv1.2");
+    }
+}
+"#;
+        let dir = write_repo(&[("Dockerfile", TEMURIN_27), (path, java)]);
+        let client_hello = |report: &Report| -> Vec<Finding> {
+            report
+                .findings
+                .iter()
+                .filter(|f| f.rule == "LPQC009" && f.primary.path == path)
+                .cloned()
+                .collect()
+        };
+        let (report, res) = scan_and_apply(dir.path());
+
+        // The TLSv1.2 pin rules out a hybrid ClientHello, so no size advisory is reported yet.
+        assert_eq!(lpqc003_in(&report, path).len(), 1);
+        assert!(client_hello(&report).is_empty());
+        assert!(res.applied && res.verification_passed, "{res:#?}");
+        let patched = fs::read_to_string(dir.path().join(path)).unwrap();
+        assert!(patched.contains(r#"return SSLContext.getInstance("TLS");"#));
+
+        // Unpinning TLS 1.3 enlarges the ClientHello, which surfaces as an advisory only.
+        let rescan = scan_repo(dir.path(), &LookapqcConfig::default(), None).unwrap();
+        assert!(lpqc003_in(&rescan, path).is_empty());
+        let advisories = client_hello(&rescan);
+        assert_eq!(advisories.len(), 1, "{advisories:#?}");
+        assert!(advisories[0].is_advisory());
+    }
+
+    #[test]
     fn kotlin_codemod_rewrites_property_assignments_and_keeps_multiline_layout() {
         let path = "src/main/kotlin/com/acme/tls/TlsConfig.kt";
         let kotlin = r#"package com.acme.tls

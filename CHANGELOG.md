@@ -23,6 +23,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `agent-json` `schema_version` is now `1.1` (adds the two compatibility-database fields; nothing removed).
 - `LPQC011` budgets a JWT against the smallest request-header limit among nginx, Envoy, Spring Boot and Kestrel in its `ServiceScope` (previously nginx, then Envoy, by precedence). Without an explicit limit, the Spring Boot (8,192 B) and Kestrel (32,768 B) defaults come from `compat/app-servers.toml`, and only when Spring Boot or ASP.NET Core is a dependency in that scope; a Spring limit set only through `${...}` placeholders is unknown statically, so the default is still budgeted (profiles that leave it unset use it) and the action says the limit comes from a placeholder. The action names the hop that binds: Envoy's `max_request_headers_kb` when Envoy is the smallest limit (previously the nginx wording), and the Spring property that set the limit, including the pre-3.0 `server.max-http-header-size`. `LPQC012` and `LPQC013` now have test coverage for JPA/EF Core columns and JVM/.NET cookie setters.
 
+### Fixed
+- `lookapqc codemod` / MCP `apply_codemod`: Layer-1 verification refuses a patch that adds a finding of any rule to a file it patches, not only one that leaves a targeted finding in place. Each patched file is compared before and after by rule and the text of the finding's lines, counting repeats; a finding on a line the patch rewrote (such as the `LPQC009` ClientHello advisory on a named-groups line) still matches when the same edit rewrote both lines and its rule and algorithm are unchanged. A new advisory size finding (`size_advisory`, such as the `LPQC009` advisory that appears once a `TLSv1.2` pin is lifted) is tolerated, as in `verify`; a new `size_overflow` finding, including one that replaces an advisory, is not. The run fails with `VerificationFailed` before any disk write.
+
 ## [0.2.0] - 2026-12-04
 
 ### Added
