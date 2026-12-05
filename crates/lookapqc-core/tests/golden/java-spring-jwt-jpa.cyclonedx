@@ -1,0 +1,397 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.7",
+  "serialNumber": "urn:uuid:d6229eef-1ad2-57ad-a904-c261add3855c",
+  "version": 1,
+  "metadata": {
+    "tools": {
+      "components": [
+        {
+          "type": "application",
+          "name": "lookapqc",
+          "version": "0.2.0"
+        }
+      ]
+    },
+    "properties": [
+      {
+        "name": "lookapqc:compat_db_version",
+        "value": "2026.12.04"
+      },
+      {
+        "name": "lookapqc:compat_db_overridden",
+        "value": "false"
+      }
+    ]
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0001",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "RS256",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/auth/AuthController.java",
+            "line": 23
+          },
+          {
+            "location": "pom.xml",
+            "line": 30
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC007"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0002",
+      "name": "RS256",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "RS256",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/auth/AuthController.java",
+            "line": 23
+          },
+          {
+            "location": "src/main/resources/application.properties",
+            "line": 3
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC011"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0003",
+      "name": "Set-Cookie `access_token`",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "Set-Cookie `access_token`",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/auth/AuthController.java",
+            "line": 27
+          },
+          {
+            "location": "src/main/java/com/acme/auth/AuthController.java",
+            "line": 23
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC013"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_ephemeral"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0004",
+      "name": "signing_keys.publicKey (@Column(length = 255))",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "signing_keys.publicKey (@Column(length = 255))",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/auth/SessionRecord.java",
+            "line": 14
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC012"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_long_lived"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0005",
+      "name": "RSA",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "parameterSetIdentifier": "RSA",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/auth/SigningKeys.java",
+            "line": 11
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC008"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "external_blocker"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "forge_later_long_lived"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0006",
+      "name": "javax.net.ssl (legacy runtime)",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "javax.net.ssl (legacy runtime)",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/tls/TlsConfig.java",
+            "line": 8
+          },
+          {
+            "location": "Dockerfile",
+            "line": 6
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC004"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_runtime"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0007",
+      "name": "TLS ClientHello",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "TLS ClientHello",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/tls/TlsConfig.java",
+            "line": 8
+          },
+          {
+            "location": "src/main/java/com/acme/tls/TlsConfig.java",
+            "line": 9
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC009"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "ready_by_default"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "crypto/finding/f-0008",
+      "name": "secp256r1,x25519",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "key-agree",
+          "parameterSetIdentifier": "secp256r1,x25519",
+          "nistQuantumSecurityLevel": 0
+        }
+      },
+      "evidence": {
+        "occurrences": [
+          {
+            "location": "src/main/java/com/acme/tls/TlsConfig.java",
+            "line": 9
+          },
+          {
+            "location": "Dockerfile",
+            "line": 6
+          }
+        ]
+      },
+      "properties": [
+        {
+          "name": "lookapqc:rule",
+          "value": "LPQC004"
+        },
+        {
+          "name": "lookapqc:readiness",
+          "value": "blocked_by_runtime"
+        },
+        {
+          "name": "lookapqc:threat_class",
+          "value": "hndl_confidentiality"
+        },
+        {
+          "name": "lookapqc:policy_status",
+          "value": "non_compliant"
+        },
+        {
+          "name": "lookapqc:safe_to_codemod",
+          "value": "false"
+        }
+      ]
+    }
+  ]
+}

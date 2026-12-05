@@ -11,9 +11,12 @@ use lookapqc_core::{CliOverrides, LookapqcConfig, scan_repo};
 
 const FIXTURES: &[&str] = &[
     "caddy-pinned",
+    "dotnet-kestrel-efcore",
     "envoy-pinned-and-draft",
     "fullstack-jwt-overflow",
     "go-tls-pin-and-draft",
+    "java-spring-jwt-jpa",
+    "jvm-kotlin-scala-pinned",
     "nginx-modern-pinned",
     "nginx-old-openssl",
     "openssh-pinned",

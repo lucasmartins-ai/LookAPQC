@@ -130,6 +130,76 @@ fn static_gates_enforce_draft_downgrade_budget_runtime_and_secrets_with_git_base
     assert!(!json_text.contains("MIIEvQIBADAN"));
 }
 
+fn copy_fixture(name: &str, dst: &Path) {
+    fn copy_dir(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let target = dst.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(name);
+    copy_dir(&src, dst);
+}
+
+#[test]
+fn wave1_codemods_pass_verify_sandbox_against_the_git_baseline() {
+    for (fixture, patched_file) in [
+        (
+            "jvm-kotlin-scala-pinned",
+            "src/main/kotlin/com/acme/edge/TlsClient.kt",
+        ),
+        ("dotnet-kestrel-efcore", "Tls/TlsSetup.cs"),
+    ] {
+        let dir = TempDir::new().unwrap();
+        copy_fixture(fixture, dir.path());
+        init_git_repo(dir.path());
+
+        let cfg = LookapqcConfig::default();
+        let before = scan_repo(dir.path(), &cfg, None).unwrap();
+        let codemod = lookapqc_codemod::run_codemod(
+            dir.path(),
+            &before,
+            &cfg,
+            &lookapqc_codemod::CodemodOptions {
+                apply: true,
+                only: vec![],
+                verify_tools: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            codemod.applied && codemod.verification_passed,
+            "{fixture}: {codemod:#?}"
+        );
+        let patched: Vec<&str> = codemod.patches.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(patched, [patched_file], "{fixture}");
+
+        let verified = verify_sandbox(
+            dir.path(),
+            &cfg,
+            &VerifyOptions {
+                baseline_ref: Some("HEAD".to_string()),
+                ..VerifyOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(verified.passed, "{fixture}: {verified:#?}");
+        assert!(
+            verified.gates.iter().all(|g| g.status != GateStatus::Fail),
+            "{fixture}: {:#?}",
+            verified.gates
+        );
+    }
+}
+
 #[test]
 fn byte_budget_gate_blocks_size_overflow_but_allows_size_advisory() {
     let dir = TempDir::new().unwrap();

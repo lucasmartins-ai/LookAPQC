@@ -1,0 +1,166 @@
+{
+  "schema_version": "1.1",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "compat_db_version": "2026.12.04",
+  "compat_db_overridden": false,
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 0,
+    "blocked_by_runtime": 2,
+    "external_blocker": 5,
+    "obsolete_draft": 0,
+    "unknown_runtime": 0,
+    "size_overflows": 3,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC007",
+      "severity": "medium",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "src/main/java/com/acme/auth/AuthController.java:23",
+      "related": [
+        "pom.xml:30"
+      ],
+      "current_alg": "RS256",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Track RFC 9964 (ML-DSA-65) support in `io.jsonwebtoken:jjwt-api`; ephemeral JWT signing is Forge-Later (not HNDL)."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC011",
+      "severity": "critical",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "src/main/java/com/acme/auth/AuthController.java:23",
+      "related": [
+        "src/main/resources/application.properties:3"
+      ],
+      "current_alg": "RS256",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "http_header",
+        "projected_bytes": 4757,
+        "limit_bytes": 4096,
+        "ratio": 1.16,
+        "status": "size_overflow"
+      },
+      "safe_to_codemod": false,
+      "action": "Raise Spring Boot `server.max-http-request-header-size` above 4757 B before adopting ML-DSA-65 JWTs."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC013",
+      "severity": "critical",
+      "threat_class": "forge_later_ephemeral",
+      "readiness": "external_blocker",
+      "primary": "src/main/java/com/acme/auth/AuthController.java:27",
+      "related": [
+        "src/main/java/com/acme/auth/AuthController.java:23"
+      ],
+      "current_alg": "Set-Cookie `access_token`",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "http_cookie",
+        "projected_bytes": 4830,
+        "limit_bytes": 4096,
+        "ratio": 1.18,
+        "status": "size_overflow"
+      },
+      "safe_to_codemod": false,
+      "action": "Move PQC JWT out of browser cookie `access_token` (~4830 B including attributes vs RFC 6265 4096 B limit) into an opaque server-side session ID or Authorization header before adopting ML-DSA-65."
+    },
+    {
+      "id": "f-0004",
+      "rule": "LPQC012",
+      "severity": "critical",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "src/main/java/com/acme/auth/SessionRecord.java:14",
+      "related": [],
+      "current_alg": "signing_keys.publicKey (@Column(length = 255))",
+      "target_alg": "ML-DSA-65",
+      "size_budget": {
+        "kind": "schema_column",
+        "projected_bytes": 2700,
+        "limit_bytes": 255,
+        "ratio": 10.59,
+        "status": "size_overflow"
+      },
+      "safe_to_codemod": false,
+      "action": "Migrate `signing_keys.publicKey` from @Column(length = 255) to an unbounded TEXT column before storing ML-DSA-65 payloads (~2700 chars)."
+    },
+    {
+      "id": "f-0005",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "src/main/java/com/acme/auth/SigningKeys.java:11",
+      "related": [],
+      "current_alg": "RSA",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Plan migration of classical `RSA` usage in `java.security` to ML-DSA-65."
+    },
+    {
+      "id": "f-0006",
+      "rule": "LPQC004",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_runtime",
+      "primary": "src/main/java/com/acme/tls/TlsConfig.java:8",
+      "related": [
+        "Dockerfile:6"
+      ],
+      "current_alg": "javax.net.ssl (legacy runtime)",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Upgrade final-stage JDK runtime to JDK 27+ (JEP 527) to enable default X25519MLKEM768."
+    },
+    {
+      "id": "f-0007",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "src/main/java/com/acme/tls/TlsConfig.java:8",
+      "related": [
+        "src/main/java/com/acme/tls/TlsConfig.java:9"
+      ],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0008",
+      "rule": "LPQC004",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_runtime",
+      "primary": "src/main/java/com/acme/tls/TlsConfig.java:9",
+      "related": [
+        "Dockerfile:6"
+      ],
+      "current_alg": "secp256r1,x25519",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": false,
+      "action": "Upgrade final-stage JDK runtime to JDK 27+ before removing classical named-groups pin."
+    }
+  ],
+  "diagnostics": []
+}

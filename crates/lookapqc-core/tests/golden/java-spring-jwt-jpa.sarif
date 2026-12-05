@@ -1,0 +1,404 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "lookapqc",
+          "version": "0.2.0",
+          "informationUri": "https://github.com/lucasmartins-ai/LookAPQC",
+          "rules": [
+            {
+              "id": "LPQC001",
+              "name": "obsolete-draft-algorithm",
+              "shortDescription": {
+                "text": "Pre-standard NIST round-3/draft PQC algorithm identifier detected."
+              }
+            },
+            {
+              "id": "LPQC002",
+              "name": "legacy-protocol-or-weak-key",
+              "shortDescription": {
+                "text": "Deprecated TLS < 1.2 protocol, RSA < 2048-bit key, DSA key, or SHA-1 signature."
+              }
+            },
+            {
+              "id": "LPQC003",
+              "name": "tls-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "Explicit classical curve or TLS pin blocks PQC default on verified compatible runtime."
+              }
+            },
+            {
+              "id": "LPQC004",
+              "name": "tls-kex-blocked-by-runtime",
+              "shortDescription": {
+                "text": "Legacy OS/OpenSSL/Go runtime blocks hybrid PQC key exchange until upgraded."
+              }
+            },
+            {
+              "id": "LPQC005",
+              "name": "ssh-kex-blocked-by-pin",
+              "shortDescription": {
+                "text": "sshd_config pins classical KexAlgorithms overriding OpenSSH PQC default."
+              }
+            },
+            {
+              "id": "LPQC006",
+              "name": "tls-kex-unknown-runtime",
+              "shortDescription": {
+                "text": "Classical TLS config or pin found without detectable runtime baseline."
+              }
+            },
+            {
+              "id": "LPQC007",
+              "name": "ephemeral-jwt-external-blocker",
+              "shortDescription": {
+                "text": "Application JWT SDK lacks RFC 9964 ML-DSA support in current dependency version."
+              }
+            },
+            {
+              "id": "LPQC008",
+              "name": "long-lived-signature-classical",
+              "shortDescription": {
+                "text": "Classical asymmetric signing or certificate material requires PKI/CA migration."
+              }
+            },
+            {
+              "id": "LPQC009",
+              "name": "client-hello-mtu-mss-overflow",
+              "shortDescription": {
+                "text": "Advisory: projected X25519MLKEM768 ClientHello spans more than one IPv4 TCP segment or configured MTU; verify middlebox reassembly in staging."
+              }
+            },
+            {
+              "id": "LPQC010",
+              "name": "x509-chain-iw10-budget",
+              "shortDescription": {
+                "text": "Advisory: projected PQC server first flight (certificate chain, ServerHello, CertificateVerify) approaches or exceeds TCP Initial Window 10, costing an extra round trip."
+              }
+            },
+            {
+              "id": "LPQC011",
+              "name": "http-header-jwt-buffer-budget",
+              "shortDescription": {
+                "text": "Projected Bearer PQC JWT exceeds or approaches proxy/server HTTP header buffer limit."
+              }
+            },
+            {
+              "id": "LPQC012",
+              "name": "schema-column-size-overflow",
+              "shortDescription": {
+                "text": "Database or ORM column max length is smaller than projected PQC artifact size."
+              }
+            },
+            {
+              "id": "LPQC013",
+              "name": "browser-cookie-jwt-overflow",
+              "shortDescription": {
+                "text": "Projected PQC JWT Set-Cookie exceeds or approaches the 4,096 B RFC 6265 browser cookie limit."
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "LPQC007",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RS256 -> ML-DSA-65): Track RFC 9964 (ML-DSA-65) support in `io.jsonwebtoken:jjwt-api`; ephemeral JWT signing is Forge-Later (not HNDL)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/AuthController.java"
+                },
+                "region": {
+                  "startLine": 23,
+                  "startColumn": 24,
+                  "endLine": 25,
+                  "endColumn": 64
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "pom.xml"
+                },
+                "region": {
+                  "startLine": 30,
+                  "startColumn": 1,
+                  "endLine": 30,
+                  "endColumn": 1
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at pom.xml:30"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC011",
+          "level": "error",
+          "message": {
+            "text": "external_blocker (RS256 -> ML-DSA-65): Raise Spring Boot `server.max-http-request-header-size` above 4757 B before adopting ML-DSA-65 JWTs."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/AuthController.java"
+                },
+                "region": {
+                  "startLine": 23,
+                  "startColumn": 24,
+                  "endLine": 25,
+                  "endColumn": 64
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/resources/application.properties"
+                },
+                "region": {
+                  "startLine": 3,
+                  "startColumn": 1,
+                  "endLine": 3,
+                  "endColumn": 39
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at src/main/resources/application.properties:3"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC013",
+          "level": "error",
+          "message": {
+            "text": "external_blocker (Set-Cookie `access_token` -> ML-DSA-65): Move PQC JWT out of browser cookie `access_token` (~4830 B including attributes vs RFC 6265 4096 B limit) into an opaque server-side session ID or Authorization header before adopting ML-DSA-65."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/AuthController.java"
+                },
+                "region": {
+                  "startLine": 27,
+                  "startColumn": 33,
+                  "endLine": 27,
+                  "endColumn": 75
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/AuthController.java"
+                },
+                "region": {
+                  "startLine": 23,
+                  "startColumn": 24,
+                  "endLine": 25,
+                  "endColumn": 64
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at src/main/java/com/acme/auth/AuthController.java:23"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC012",
+          "level": "error",
+          "message": {
+            "text": "external_blocker (signing_keys.publicKey (@Column(length = 255)) -> ML-DSA-65): Migrate `signing_keys.publicKey` from @Column(length = 255) to an unbounded TEXT column before storing ML-DSA-65 payloads (~2700 chars)."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/SessionRecord.java"
+                },
+                "region": {
+                  "startLine": 14,
+                  "startColumn": 5,
+                  "endLine": 15,
+                  "endColumn": 30
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC008",
+          "level": "warning",
+          "message": {
+            "text": "external_blocker (RSA -> ML-DSA-65): Plan migration of classical `RSA` usage in `java.security` to ML-DSA-65."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/auth/SigningKeys.java"
+                },
+                "region": {
+                  "startLine": 11,
+                  "startColumn": 38,
+                  "endLine": 11,
+                  "endColumn": 73
+                }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC004",
+          "level": "error",
+          "message": {
+            "text": "blocked_by_runtime (javax.net.ssl (legacy runtime) -> X25519MLKEM768): Upgrade final-stage JDK runtime to JDK 27+ (JEP 527) to enable default X25519MLKEM768."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/tls/TlsConfig.java"
+                },
+                "region": {
+                  "startLine": 8,
+                  "startColumn": 32,
+                  "endLine": 8,
+                  "endColumn": 55
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "Dockerfile"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 1,
+                  "endLine": 6,
+                  "endColumn": 27
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at Dockerfile:6"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC009",
+          "level": "note",
+          "message": {
+            "text": "ready_by_default (TLS ClientHello -> X25519MLKEM768): Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/tls/TlsConfig.java"
+                },
+                "region": {
+                  "startLine": 8,
+                  "startColumn": 32,
+                  "endLine": 8,
+                  "endColumn": 55
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/tls/TlsConfig.java"
+                },
+                "region": {
+                  "startLine": 9,
+                  "startColumn": 9,
+                  "endLine": 9,
+                  "endColumn": 68
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at src/main/java/com/acme/tls/TlsConfig.java:9"
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "LPQC004",
+          "level": "error",
+          "message": {
+            "text": "blocked_by_runtime (secp256r1,x25519 -> X25519MLKEM768): Upgrade final-stage JDK runtime to JDK 27+ before removing classical named-groups pin."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/main/java/com/acme/tls/TlsConfig.java"
+                },
+                "region": {
+                  "startLine": 9,
+                  "startColumn": 9,
+                  "endLine": 9,
+                  "endColumn": 68
+                }
+              }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "Dockerfile"
+                },
+                "region": {
+                  "startLine": 6,
+                  "startColumn": 1,
+                  "endLine": 6,
+                  "endColumn": 27
+                }
+              },
+              "message": {
+                "text": "Correlated evidence at Dockerfile:6"
+              }
+            }
+          ]
+        }
+      ],
+      "properties": {
+        "compatDbVersion": "2026.12.04",
+        "compatDbOverridden": false
+      }
+    }
+  ]
+}

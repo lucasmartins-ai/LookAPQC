@@ -1,0 +1,98 @@
+{
+  "schema_version": "1.1",
+  "policy": "ncsc-2028",
+  "target_dsa": "ml-dsa-65",
+  "compat_db_version": "2026.12.04",
+  "compat_db_overridden": false,
+  "summary": {
+    "quantum_safe": 0,
+    "ready_by_default": 0,
+    "blocked_by_pin": 2,
+    "blocked_by_runtime": 0,
+    "external_blocker": 1,
+    "obsolete_draft": 1,
+    "unknown_runtime": 0,
+    "size_overflows": 0,
+    "size_advisories": 1,
+    "diagnostics": 0
+  },
+  "findings": [
+    {
+      "id": "f-0001",
+      "rule": "LPQC003",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "src/main/kotlin/com/acme/edge/TlsClient.kt:7",
+      "related": [
+        "Dockerfile:6"
+      ],
+      "current_alg": "secp256r1,x25519",
+      "target_alg": "X25519MLKEM768",
+      "safe_to_codemod": true,
+      "action": "Remove classical curve pin so runtime defaults to X25519MLKEM768."
+    },
+    {
+      "id": "f-0002",
+      "rule": "LPQC009",
+      "severity": "low",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "ready_by_default",
+      "primary": "src/main/kotlin/com/acme/edge/TlsClient.kt:7",
+      "related": [],
+      "current_alg": "TLS ClientHello",
+      "target_alg": "X25519MLKEM768",
+      "size_budget": {
+        "kind": "tls_client_hello_mtu",
+        "projected_bytes": 1620,
+        "limit_bytes": 1500,
+        "ratio": 1.08,
+        "status": "size_advisory"
+      },
+      "safe_to_codemod": false,
+      "action": "Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging."
+    },
+    {
+      "id": "f-0003",
+      "rule": "LPQC003",
+      "severity": "high",
+      "threat_class": "hndl_confidentiality",
+      "readiness": "blocked_by_pin",
+      "primary": "src/main/kotlin/com/acme/edge/TlsClient.kt:12",
+      "related": [
+        "Dockerfile:6"
+      ],
+      "current_alg": "TLSv1.2",
+      "target_alg": "TLS 1.3 (X25519MLKEM768)",
+      "safe_to_codemod": true,
+      "action": "Raise maximum TLS version to TLS 1.3 so hybrid PQC key exchange can negotiate."
+    },
+    {
+      "id": "f-0004",
+      "rule": "LPQC001",
+      "severity": "critical",
+      "threat_class": "hygiene_obsolete",
+      "readiness": "obsolete_draft",
+      "primary": "src/main/scala/com/acme/signing/TokenSigner.scala:5",
+      "related": [],
+      "current_alg": "Kyber768",
+      "target_alg": "X25519MLKEM768 / ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Replace pre-standard draft `Kyber768` with finalized NIST FIPS 203/204/205 identifiers."
+    },
+    {
+      "id": "f-0005",
+      "rule": "LPQC008",
+      "severity": "medium",
+      "threat_class": "forge_later_long_lived",
+      "readiness": "external_blocker",
+      "primary": "src/main/scala/com/acme/signing/TokenSigner.scala:8",
+      "related": [],
+      "current_alg": "RSA",
+      "target_alg": "ML-DSA-65",
+      "safe_to_codemod": false,
+      "action": "Plan migration of classical `RSA` usage in `java.security` to ML-DSA-65."
+    }
+  ],
+  "diagnostics": []
+}

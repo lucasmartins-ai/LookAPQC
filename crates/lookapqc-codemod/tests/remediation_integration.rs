@@ -232,6 +232,166 @@ fn python_crypto_and_certs_routes_blockers_and_runtime_cleanly() {
     );
 }
 
+/// Every file under `root` with its bytes, keyed by repo-relative path.
+fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let entry = entry.unwrap();
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+fn apply_all() -> CodemodOptions {
+    CodemodOptions {
+        apply: true,
+        only: vec![],
+        verify_tools: false,
+    }
+}
+
+#[test]
+fn java_spring_jwt_jpa_refuses_the_legacy_jdk_pin_and_routes_the_rest_to_agents() {
+    let tmp = temp_fixture_copy("java-spring-jwt-jpa");
+    let before = tree_snapshot(tmp.path());
+    let cfg = LookapqcConfig::default();
+    let report = scan_repo(tmp.path(), &cfg, None).unwrap();
+
+    let res = run_codemod(tmp.path(), &report, &cfg, &apply_all()).unwrap();
+    assert!(res.patches.is_empty(), "{:#?}", res.patches);
+    assert!(!res.applied);
+    let pin_refusal = res
+        .skipped_unsafe
+        .iter()
+        .find(|s| {
+            s.rule == "LPQC004" && s.location == "src/main/java/com/acme/tls/TlsConfig.java:9"
+        })
+        .expect("the setNamedGroups pin on JDK 21 is refused");
+    assert!(!pin_refusal.reason.is_empty());
+    assert_eq!(
+        tree_snapshot(tmp.path()),
+        before,
+        "a refusal must not touch disk"
+    );
+
+    let plan = build_plan(&report, &cfg);
+    assert_eq!(plan.summary.auto_codemod, 0);
+    assert!(plan.steps.iter().any(|s| {
+        s.bucket == PlanBucket::RuntimeUpgradeRequired
+            && s.rule == "LPQC004"
+            && s.primary.starts_with("Dockerfile:")
+    }));
+    for rule in ["LPQC008", "LPQC011", "LPQC012", "LPQC013"] {
+        assert!(
+            plan.steps
+                .iter()
+                .any(|s| s.bucket == PlanBucket::AgentRefactor && s.rule == rule && s.slice_ready),
+            "{rule} should be a slice-ready agent refactor: {:#?}",
+            plan.steps
+        );
+    }
+    assert!(
+        plan.external_blockers
+            .iter()
+            .any(|b| b.rule == "LPQC007" && b.supplier == "io.jsonwebtoken:jjwt-api")
+    );
+
+    let slices = extract_all_agent_slices(tmp.path(), &report, &cfg).unwrap();
+    assert!(
+        slices.iter().any(
+            |s| s.rule == "LPQC008" && s.code.contains("KeyPairGenerator.getInstance(\"RSA\")")
+        )
+    );
+}
+
+#[test]
+fn jvm_kotlin_scala_pinned_applies_both_kotlin_pins_and_keeps_scala_findings() {
+    let tmp = temp_fixture_copy("jvm-kotlin-scala-pinned");
+    let kotlin = "src/main/kotlin/com/acme/edge/TlsClient.kt";
+    let scala = "src/main/scala/com/acme/signing/TokenSigner.scala";
+    let scala_before = fs::read(tmp.path().join(scala)).unwrap();
+    let cfg = LookapqcConfig::default();
+    let report = scan_repo(tmp.path(), &cfg, None).unwrap();
+
+    let res = run_codemod(tmp.path(), &report, &cfg, &apply_all()).unwrap();
+    assert!(res.applied && res.verification_passed, "{res:#?}");
+    assert!(res.skipped_unsafe.iter().all(|s| s.rule != "LPQC003"));
+    assert_eq!(res.patches.len(), 1);
+    assert_eq!(res.patches[0].path, kotlin);
+    assert_eq!(res.patches[0].finding_ids.len(), 2);
+
+    let patched = fs::read_to_string(tmp.path().join(kotlin)).unwrap();
+    assert!(
+        patched
+            .contains(r#"params.setNamedGroups(arrayOf("X25519MLKEM768", "secp256r1", "x25519"))"#)
+    );
+    assert!(patched.contains(r#"val context = SSLContext.getInstance("TLS")"#));
+    assert_eq!(fs::read(tmp.path().join(scala)).unwrap(), scala_before);
+
+    let after = scan_repo(tmp.path(), &cfg, None).unwrap();
+    assert!(!after.findings.iter().any(|f| f.rule == "LPQC003"));
+    assert!(after.findings.iter().any(|f| f.rule == "LPQC001"));
+    assert!(after.findings.iter().any(|f| f.rule == "LPQC008"));
+    assert!(after.diagnostics.is_empty(), "{:#?}", after.diagnostics);
+}
+
+#[test]
+fn dotnet_kestrel_efcore_adds_tls13_and_leaves_schema_and_jwt_for_agents() {
+    let tmp = temp_fixture_copy("dotnet-kestrel-efcore");
+    let tls = "Tls/TlsSetup.cs";
+    let before = tree_snapshot(tmp.path());
+    let cfg = LookapqcConfig::default();
+    let report = scan_repo(tmp.path(), &cfg, None).unwrap();
+
+    let plan = build_plan(&report, &cfg);
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.bucket == PlanBucket::AutoCodemod && s.rule == "LPQC003")
+    );
+    assert!(
+        plan.steps
+            .iter()
+            .any(|s| s.bucket == PlanBucket::AgentRefactor && s.rule == "LPQC012")
+    );
+
+    let res = run_codemod(tmp.path(), &report, &cfg, &apply_all()).unwrap();
+    assert!(res.applied && res.verification_passed, "{res:#?}");
+    assert_eq!(res.patches.len(), 1);
+    assert_eq!(res.patches[0].path, tls);
+    assert!(
+        fs::read_to_string(tmp.path().join(tls))
+            .unwrap()
+            .contains("EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,")
+    );
+
+    // Only the TLS setup file changed.
+    let mut after_tree = tree_snapshot(tmp.path());
+    let mut before_tree = before;
+    after_tree.remove(Path::new(tls));
+    before_tree.remove(Path::new(tls));
+    assert_eq!(after_tree, before_tree);
+
+    let after = scan_repo(tmp.path(), &cfg, None).unwrap();
+    assert!(!after.findings.iter().any(|f| f.rule == "LPQC003"));
+    for rule in ["LPQC007", "LPQC011", "LPQC012", "LPQC013"] {
+        assert!(
+            after.findings.iter().any(|f| f.rule == rule),
+            "{rule} must remain"
+        );
+    }
+    assert!(after.diagnostics.is_empty(), "{:#?}", after.diagnostics);
+}
+
 #[test]
 fn phase2_outputs_are_byte_identical_across_repeated_runs_for_all_fixtures() {
     let fixtures = [

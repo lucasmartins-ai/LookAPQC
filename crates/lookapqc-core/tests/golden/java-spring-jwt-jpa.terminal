@@ -1,0 +1,27 @@
+LookAPQC Pre-flight Report (policy: ncsc-2028, target: ml-dsa-65)
+
+[1/4] Readiness Summary
+  quantum_safe=0  ready_by_default=0  blocked_by_pin=0  blocked_by_runtime=2
+  external_blocker=5  obsolete_draft=0  unknown_runtime=0  size_overflows=3  size_advisories=1  diagnostics=0
+
+[2/4] High-ROI Pins & Runtimes
+  [HIGH] LPQC004 src/main/java/com/acme/tls/TlsConfig.java:8 (blocked_by_runtime) javax.net.ssl (legacy runtime) -> X25519MLKEM768 | related: Dockerfile:6
+    action: Upgrade final-stage JDK runtime to JDK 27+ (JEP 527) to enable default X25519MLKEM768.
+  [HIGH] LPQC004 src/main/java/com/acme/tls/TlsConfig.java:9 (blocked_by_runtime) secp256r1,x25519 -> X25519MLKEM768 | related: Dockerfile:6
+    action: Upgrade final-stage JDK runtime to JDK 27+ before removing classical named-groups pin.
+
+[3/4] Byte-Budget Blast Radius
+  [CRITICAL] LPQC011 src/main/java/com/acme/auth/AuthController.java:23 [http_header] 4757 B -> limit 4096 B (ratio 1.16, size_overflow) | related: src/main/resources/application.properties:3
+    action: Raise Spring Boot `server.max-http-request-header-size` above 4757 B before adopting ML-DSA-65 JWTs.
+  [CRITICAL] LPQC013 src/main/java/com/acme/auth/AuthController.java:27 [http_cookie] 4830 B -> limit 4096 B (ratio 1.18, size_overflow) | related: src/main/java/com/acme/auth/AuthController.java:23
+    action: Move PQC JWT out of browser cookie `access_token` (~4830 B including attributes vs RFC 6265 4096 B limit) into an opaque server-side session ID or Authorization header before adopting ML-DSA-65.
+  [CRITICAL] LPQC012 src/main/java/com/acme/auth/SessionRecord.java:14 [schema_column] 2700 B -> limit 255 B (ratio 10.59, size_overflow)
+    action: Migrate `signing_keys.publicKey` from @Column(length = 255) to an unbounded TEXT column before storing ML-DSA-65 payloads (~2700 chars).
+  [LOW] LPQC009 src/main/java/com/acme/tls/TlsConfig.java:8 [tls_client_hello_mtu] 1620 B -> limit 1500 B (ratio 1.08, size_advisory) | related: src/main/java/com/acme/tls/TlsConfig.java:9
+    action: Projected X25519MLKEM768 ClientHello (1620 B) spans more than one Ethernet/VPN MTU (1500 B) segment; TCP/QUIC handle this natively, but verify that legacy middleboxes, WAFs, and DPI reassemble a fragmented ClientHello in staging.
+
+[4/4] External Blockers & Parse Diagnostics
+  [MEDIUM] LPQC007 src/main/java/com/acme/auth/AuthController.java:23 (forge_later_ephemeral) RS256 -> ML-DSA-65 | related: pom.xml:30
+    action: Track RFC 9964 (ML-DSA-65) support in `io.jsonwebtoken:jjwt-api`; ephemeral JWT signing is Forge-Later (not HNDL).
+  [MEDIUM] LPQC008 src/main/java/com/acme/auth/SigningKeys.java:11 (forge_later_long_lived) RSA -> ML-DSA-65
+    action: Plan migration of classical `RSA` usage in `java.security` to ML-DSA-65.
