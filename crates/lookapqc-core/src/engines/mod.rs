@@ -19,6 +19,6 @@ pub fn correlate(
     let scope = scope::ServiceScopeResolver::new(&config.services)?;
     let pin_out = runtime_pin::evaluate(store, config.policy.target_dsa, &scope, db);
     let mut findings = pin_out.findings;
-    findings.extend(blast_radius::evaluate(store, config, &scope));
+    findings.extend(blast_radius::evaluate(store, config, &scope, db));
     policy_risk::finalize(store, findings, pin_out.assets, config, db, timestamp)
 }

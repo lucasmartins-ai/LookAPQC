@@ -1,9 +1,10 @@
+use crate::compat::{CompatDb, CompatOwner};
 use crate::config::LookapqcConfig;
 use crate::engines::scope::ServiceScopeResolver;
 use crate::extractors::nginx::effective_nginx_header_limit;
 use crate::model::{
     ArtifactConfidence, ArtifactHint, ColumnStorage, CryptoPurpose, FactStore, Finding, Language,
-    ProxyDirective, ProxySystem, ReadinessStatus, RuntimeKind, Severity, SizeBudget,
+    ProxyDirective, ProxySystem, ReadinessStatus, RuntimeFact, RuntimeKind, Severity, SizeBudget,
     SizeBudgetKind, SizeBudgetStatus, SourceSpan, TargetDsa, ThreatClass,
 };
 
@@ -65,13 +66,14 @@ pub fn evaluate(
     store: &FactStore,
     config: &LookapqcConfig,
     scope: &ServiceScopeResolver,
+    db: &CompatDb,
 ) -> Vec<Finding> {
     let mut findings = Vec::new();
     let sizes = DsaSizeProfile::for_target(config.policy.target_dsa);
 
     check_client_hello_mtu_mss(store, config, &mut findings);
     check_x509_chain_iw10(store, config.policy.target_dsa, sizes, &mut findings);
-    check_http_jwt_header_budget(store, config, sizes, scope, &mut findings);
+    check_http_jwt_header_budget(store, config, sizes, scope, db, &mut findings);
     check_browser_cookie_budget(store, config, sizes, scope, &mut findings);
     check_schema_columns(store, config.policy.target_dsa, sizes, scope, &mut findings);
 
@@ -203,11 +205,36 @@ fn check_x509_chain_iw10(
     }
 }
 
+/// Compat DB entry documenting the Spring Boot default `server.max-http-request-header-size`.
+pub const SPRING_BOOT_HEADER_DEFAULT_ID: &str = "spring-boot-max-http-request-header-size";
+/// Compat DB entry documenting the Kestrel default `MaxRequestHeadersTotalSize`.
+pub const KESTREL_HEADER_DEFAULT_ID: &str = "kestrel-max-request-headers-total-size";
+
+/// Server or proxy hop that enforces a request-header size limit in front of a JWT consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderHop {
+    Nginx,
+    Envoy,
+    /// Spring Boot embedded server; the setting key that set the limit.
+    SpringBoot(&'static str),
+    Kestrel,
+}
+
+/// One hop's effective request-header limit in a service scope.
+struct HeaderLimit {
+    hop: HeaderHop,
+    bytes: usize,
+    /// Compat DB entry the limit came from when the repository does not set it.
+    default_entry: Option<&'static str>,
+    related: Vec<SourceSpan>,
+}
+
 fn check_http_jwt_header_budget(
     store: &FactStore,
     config: &LookapqcConfig,
     sizes: DsaSizeProfile,
     scope: &ServiceScopeResolver,
+    db: &CompatDb,
     findings: &mut Vec<Finding>,
 ) {
     let jwt_facts: Vec<_> = store
@@ -236,11 +263,15 @@ fn check_http_jwt_header_budget(
             .filter(|p| scope.service_key(&p.span.path, &store.runtimes) == svc_key)
             .cloned()
             .collect();
+        let scoped_deps: Vec<&RuntimeFact> = store
+            .runtimes
+            .iter()
+            .filter(|r| {
+                r.kind == RuntimeKind::PackageDependency
+                    && scope.service_key(&r.span.path, &store.runtimes) == svc_key
+            })
+            .collect();
 
-        let nginx_limit = effective_nginx_header_limit(
-            &scoped_proxies,
-            config.network.default_nginx_header_limit,
-        );
         let has_node_jwt = scoped_jwts
             .iter()
             .any(|c| matches!(c.language, Language::TypeScript | Language::JavaScript))
@@ -249,19 +280,13 @@ fn check_http_jwt_header_budget(
                     && scope.service_key(&r.span.path, &store.runtimes) == svc_key
             });
 
-        let envoy_headers: Vec<&crate::model::ProxyFact> = scoped_proxies
-            .iter()
-            .filter(|p| {
-                p.system == ProxySystem::Envoy && p.directive == ProxyDirective::MaxRequestHeadersKb
-            })
-            .collect();
-        let envoy_limit = envoy_headers
-            .iter()
-            .filter_map(|p| p.effective_header_limit_bytes)
-            .min();
-
-        let (limit_bytes, mut related_spans) = if let Some(limit) = nginx_limit {
-            let proxy_spans: Vec<SourceSpan> = scoped_proxies
+        // Every hop a request crosses enforces its own limit, so the smallest one binds.
+        // Ties keep the first hop in this order (nginx, Envoy, Spring Boot, Kestrel).
+        let mut hops: Vec<HeaderLimit> = Vec::new();
+        if let Some(bytes) =
+            effective_nginx_header_limit(&scoped_proxies, config.network.default_nginx_header_limit)
+        {
+            let related = scoped_proxies
                 .iter()
                 .filter(|p| {
                     p.system == ProxySystem::Nginx
@@ -270,15 +295,55 @@ fn check_http_jwt_header_budget(
                 })
                 .map(|p| p.span.clone())
                 .collect();
-            (limit, proxy_spans)
-        } else if let Some(limit) = envoy_limit {
-            let proxy_spans: Vec<SourceSpan> =
-                envoy_headers.iter().map(|p| p.span.clone()).collect();
-            (limit, proxy_spans)
-        } else if has_node_jwt {
-            (NODE_DEFAULT_HEADER_BYTES, vec![])
-        } else {
-            continue;
+            hops.push(HeaderLimit {
+                hop: HeaderHop::Nginx,
+                bytes,
+                default_entry: None,
+                related,
+            });
+        }
+        let envoy_headers: Vec<&crate::model::ProxyFact> = scoped_proxies
+            .iter()
+            .filter(|p| {
+                p.system == ProxySystem::Envoy && p.directive == ProxyDirective::MaxRequestHeadersKb
+            })
+            .collect();
+        if let Some(bytes) = envoy_headers
+            .iter()
+            .filter_map(|p| p.effective_header_limit_bytes)
+            .min()
+        {
+            hops.push(HeaderLimit {
+                hop: HeaderHop::Envoy,
+                bytes,
+                default_entry: None,
+                related: envoy_headers.iter().map(|p| p.span.clone()).collect(),
+            });
+        }
+        hops.extend(app_server_header_limit(
+            &scoped_proxies,
+            &scoped_deps,
+            db,
+            ProxySystem::SpringBoot,
+            is_spring_boot_dependency,
+            SPRING_BOOT_HEADER_DEFAULT_ID,
+            CompatOwner::SpringBoot,
+        ));
+        hops.extend(app_server_header_limit(
+            &scoped_proxies,
+            &scoped_deps,
+            db,
+            ProxySystem::Kestrel,
+            is_aspnetcore_dependency,
+            KESTREL_HEADER_DEFAULT_ID,
+            CompatOwner::Kestrel,
+        ));
+
+        let binding = hops.into_iter().min_by_key(|h| h.bytes);
+        let (limit_bytes, mut related_spans, hop, default_entry) = match binding {
+            Some(h) => (h.bytes, h.related, Some(h.hop), h.default_entry),
+            None if has_node_jwt => (NODE_DEFAULT_HEADER_BYTES, vec![], None, None),
+            None => continue,
         };
 
         let projected = 7 + sizes.jwt_bytes; // `Bearer ` + compact JWT
@@ -311,6 +376,24 @@ fn check_http_jwt_header_budget(
         } else {
             Severity::Medium
         };
+        let target = config.policy.target_dsa.as_str();
+        let action = match (hop, default_entry) {
+            (Some(HeaderHop::SpringBoot(key)), Some(entry)) => format!(
+                "Spring Boot's default `{key}` is {limit_bytes} B (compat DB `{entry}`); set it above {projected} B before adopting {target} JWTs."
+            ),
+            (Some(HeaderHop::SpringBoot(key)), None) => format!(
+                "Raise Spring Boot `{key}` above {projected} B before adopting {target} JWTs."
+            ),
+            (Some(HeaderHop::Kestrel), Some(entry)) => format!(
+                "Kestrel's default `Limits.MaxRequestHeadersTotalSize` is {limit_bytes} B (compat DB `{entry}`); set it above {projected} B before adopting {target} JWTs."
+            ),
+            (Some(HeaderHop::Kestrel), None) => format!(
+                "Raise Kestrel `Limits.MaxRequestHeadersTotalSize` above {projected} B before adopting {target} JWTs."
+            ),
+            (Some(HeaderHop::Nginx | HeaderHop::Envoy), _) | (None, _) => format!(
+                "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above {projected} B) before adopting {target} JWTs."
+            ),
+        };
 
         findings.push(Finding {
             id: String::new(),
@@ -321,16 +404,95 @@ fn check_http_jwt_header_budget(
             primary,
             related: related_spans,
             current_alg: first_jwt.algorithm.clone(),
-            target_alg: config.policy.target_dsa.as_str().to_string(),
+            target_alg: target.to_string(),
             size_budget: Some(budget),
             safe_to_codemod: false,
             mosca_urgent: false,
-            action: format!(
-                "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above {projected} B) before adopting {} JWTs.",
-                config.policy.target_dsa.as_str()
-            ),
+            action,
         });
     }
+}
+
+/// Effective request-header limit of an application server (Spring Boot, Kestrel) in one scope:
+/// the smallest explicit `MaxRequestHeaderBytes` fact, or else the compat DB default when the
+/// framework is a scoped dependency. A missing or mismatched DB entry yields no default.
+fn app_server_header_limit(
+    scoped_proxies: &[crate::model::ProxyFact],
+    scoped_deps: &[&RuntimeFact],
+    db: &CompatDb,
+    system: ProxySystem,
+    is_framework_dependency: fn(&str) -> bool,
+    default_entry_id: &'static str,
+    default_owner: CompatOwner,
+) -> Option<HeaderLimit> {
+    let hop_for = |fact: Option<&crate::model::ProxyFact>| match system {
+        ProxySystem::Kestrel => HeaderHop::Kestrel,
+        _ => HeaderHop::SpringBoot(spring_header_key(fact)),
+    };
+
+    let explicit: Vec<&crate::model::ProxyFact> = scoped_proxies
+        .iter()
+        .filter(|p| {
+            p.system == system
+                && p.directive == ProxyDirective::MaxRequestHeaderBytes
+                && p.effective_header_limit_bytes.is_some()
+        })
+        .collect();
+    let binding_explicit = explicit
+        .iter()
+        .copied()
+        .min_by_key(|p| p.effective_header_limit_bytes);
+    if let Some(fact) = binding_explicit {
+        return Some(HeaderLimit {
+            hop: hop_for(Some(fact)),
+            bytes: fact.effective_header_limit_bytes?,
+            default_entry: None,
+            related: explicit.iter().map(|p| p.span.clone()).collect(),
+        });
+    }
+
+    let framework_deps: Vec<SourceSpan> = scoped_deps
+        .iter()
+        .filter(|r| is_framework_dependency(&r.name))
+        .map(|r| r.span.clone())
+        .collect();
+    if framework_deps.is_empty() {
+        return None;
+    }
+    let bytes = db
+        .entry(default_entry_id)
+        .filter(|e| e.owner == default_owner)
+        .and_then(|e| e.default_value)
+        .and_then(|v| usize::try_from(v).ok())?;
+    Some(HeaderLimit {
+        hop: hop_for(None),
+        bytes,
+        default_entry: Some(default_entry_id),
+        related: framework_deps,
+    })
+}
+
+fn spring_header_key(fact: Option<&crate::model::ProxyFact>) -> &'static str {
+    if fact.is_some_and(|p| {
+        p.scope_path
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case("tomcat"))
+    }) {
+        "server.tomcat.max-http-request-header-size"
+    } else {
+        "server.max-http-request-header-size"
+    }
+}
+
+fn is_spring_boot_dependency(name: &str) -> bool {
+    name.trim()
+        .to_ascii_lowercase()
+        .starts_with("org.springframework.boot:")
+}
+
+fn is_aspnetcore_dependency(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "microsoft.aspnetcore" || lower.starts_with("microsoft.aspnetcore.")
 }
 
 fn check_browser_cookie_budget(
@@ -606,9 +768,10 @@ mod tests {
         });
 
         let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = embedded_db();
 
         let cfg65 = LookapqcConfig::default();
-        let f65 = evaluate(&store, &cfg65, &scope);
+        let f65 = evaluate(&store, &cfg65, &scope, &db);
         assert_eq!(f65.len(), 1);
         assert_eq!(f65[0].rule, "LPQC013");
         assert_eq!(f65[0].severity, Severity::Critical);
@@ -620,7 +783,7 @@ mod tests {
 
         let mut cfg44 = LookapqcConfig::default();
         cfg44.policy.target_dsa = TargetDsa::MlDsa44;
-        let f44 = evaluate(&store, &cfg44, &scope);
+        let f44 = evaluate(&store, &cfg44, &scope, &db);
         assert_eq!(f44.len(), 1);
         assert_eq!(f44[0].severity, Severity::Medium);
         assert_eq!(
@@ -641,7 +804,7 @@ mod tests {
             enclosing_symbol: None,
             span: SourceSpan::new("legacy/jwt.go", 10, 10, 1, 20),
         });
-        let f_ambig = evaluate(&store, &cfg65, &scope);
+        let f_ambig = evaluate(&store, &cfg65, &scope, &db);
         let sess = f_ambig
             .iter()
             .find(|f| f.primary.path == "legacy/login.go")
@@ -695,7 +858,569 @@ mod tests {
         });
 
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let findings = evaluate(&store, &LookapqcConfig::default(), &scope);
+        let findings = evaluate(&store, &LookapqcConfig::default(), &scope, &embedded_db());
         assert!(!findings.iter().any(|f| f.rule == "LPQC011"));
+    }
+
+    fn embedded_db() -> CompatDb {
+        CompatDb::load_embedded().unwrap()
+    }
+
+    fn cfg_for(target: TargetDsa) -> LookapqcConfig {
+        let mut cfg = LookapqcConfig::default();
+        cfg.policy.target_dsa = target;
+        cfg
+    }
+
+    fn jwt_fact(language: Language, library: &str, path: &str, line: u32) -> CryptoFact {
+        CryptoFact {
+            language,
+            library: library.into(),
+            api_symbol: "sign".into(),
+            algorithm: "RS256".into(),
+            purpose: CryptoPurpose::SignatureEphemeralToken,
+            is_explicit_pin: true,
+            is_obsolete_draft: false,
+            enclosing_symbol: None,
+            span: SourceSpan::new(path, line, line, 1, 40),
+        }
+    }
+
+    fn dep_fact(name: &str, path: &str, line: u32) -> crate::model::RuntimeFact {
+        crate::model::RuntimeFact {
+            kind: RuntimeKind::PackageDependency,
+            name: name.into(),
+            version_raw: "3.5.0".into(),
+            confidence: crate::model::RuntimeConfidence::Exact,
+            is_final_stage: true,
+            stage_index: 0,
+            span: SourceSpan::new(path, line, line, 1, 40),
+        }
+    }
+
+    fn image_fact(path: &str, image: &str) -> crate::model::RuntimeFact {
+        crate::model::RuntimeFact {
+            kind: RuntimeKind::OsBaseImage,
+            name: image.into(),
+            version_raw: image.into(),
+            confidence: crate::model::RuntimeConfidence::InferredFromBaseImage,
+            is_final_stage: true,
+            stage_index: 1,
+            span: SourceSpan::new(path, 1, 1, 1, 30),
+        }
+    }
+
+    fn header_fact(
+        system: ProxySystem,
+        directive: ProxyDirective,
+        bytes: usize,
+        path: &str,
+        line: u32,
+    ) -> ProxyFact {
+        ProxyFact {
+            system,
+            scope_path: vec![],
+            directive,
+            values: vec![bytes.to_string()],
+            effective_header_limit_bytes: Some(bytes),
+            span: SourceSpan::new(path, line, line, 1, 40),
+        }
+    }
+
+    fn lpqc011(findings: &[Finding]) -> Vec<&Finding> {
+        findings.iter().filter(|f| f.rule == "LPQC011").collect()
+    }
+
+    #[test]
+    fn lpqc011_uses_smallest_header_limit_among_nginx_envoy_spring_and_kestrel() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = embedded_db();
+        let cfg = LookapqcConfig::default();
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "src/Auth.java",
+            12,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::Nginx,
+            ProxyDirective::LargeClientHeaderBuffers,
+            16_384,
+            "deploy/nginx.conf",
+            3,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::Envoy,
+            ProxyDirective::MaxRequestHeadersKb,
+            61_440,
+            "deploy/envoy.yaml",
+            9,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            4_096,
+            "src/main/resources/application.properties",
+            1,
+        ));
+
+        // Spring Boot (4 KB) is the smallest hop: it binds, and only its span is evidence.
+        let f = evaluate(&store, &cfg, &scope, &db);
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        let budget = hits[0].size_budget.as_ref().unwrap();
+        assert_eq!(budget.limit_bytes, 4_096);
+        assert_eq!(budget.status, SizeBudgetStatus::SizeOverflow);
+        assert_eq!(hits[0].severity, Severity::Critical);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new(
+                "src/main/resources/application.properties",
+                1,
+                1,
+                1,
+                40
+            )]
+        );
+        assert!(
+            hits[0]
+                .action
+                .contains("Spring Boot `server.max-http-request-header-size`"),
+            "{}",
+            hits[0].action
+        );
+
+        // A smaller Kestrel limit in the same scope takes over.
+        store.proxies.push(header_fact(
+            ProxySystem::Kestrel,
+            ProxyDirective::MaxRequestHeaderBytes,
+            2_048,
+            "appsettings.json",
+            4,
+        ));
+        let f = evaluate(&store, &cfg, &scope, &db);
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 2_048);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new("appsettings.json", 4, 4, 1, 40)]
+        );
+        assert!(
+            hits[0]
+                .action
+                .contains("Kestrel `Limits.MaxRequestHeadersTotalSize`"),
+            "{}",
+            hits[0].action
+        );
+
+        // When nginx is the smallest hop the finding is the pre-wave-1 nginx finding, byte for byte.
+        store.proxies.retain(|p| p.system == ProxySystem::Nginx);
+        store.proxies[0].effective_header_limit_bytes = Some(4_096);
+        store.proxies.push(header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            16_384,
+            "src/main/resources/application.properties",
+            1,
+        ));
+        let f = evaluate(&store, &cfg, &scope, &db);
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 4_096);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new("deploy/nginx.conf", 3, 3, 1, 40)]
+        );
+        assert_eq!(
+            hits[0].action,
+            "Raise proxy/server HTTP header buffer (e.g. Nginx large_client_header_buffers above 4757 B) before adopting ML-DSA-65 JWTs."
+        );
+    }
+
+    #[test]
+    fn lpqc011_envoy_beats_a_larger_nginx_limit_in_the_same_scope() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::TypeScript,
+            "jsonwebtoken",
+            "src/auth.ts",
+            5,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::Nginx,
+            ProxyDirective::LargeClientHeaderBuffers,
+            16_384,
+            "deploy/nginx.conf",
+            3,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::Envoy,
+            ProxyDirective::MaxRequestHeadersKb,
+            4_096,
+            "deploy/envoy.yaml",
+            9,
+        ));
+        let f = evaluate(&store, &LookapqcConfig::default(), &scope, &embedded_db());
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 4_096);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new("deploy/envoy.yaml", 9, 9, 1, 40)]
+        );
+    }
+
+    #[test]
+    fn lpqc011_spring_default_comes_from_the_db_only_when_spring_boot_is_a_scoped_dependency() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let db = embedded_db();
+        let cfg87 = cfg_for(TargetDsa::MlDsa87);
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "src/Auth.java",
+            12,
+        ));
+
+        // No server evidence: nothing to budget against.
+        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &db)).is_empty());
+
+        // A non-Spring JVM dependency is not a Spring Boot server.
+        store
+            .runtimes
+            .push(dep_fact("com.auth0:java-jwt", "pom.xml", 20));
+        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &db)).is_empty());
+
+        store.runtimes.push(dep_fact(
+            "org.springframework.boot:spring-boot-starter-web",
+            "pom.xml",
+            30,
+        ));
+        let f = evaluate(&store, &cfg87, &scope, &db);
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        let budget = hits[0].size_budget.as_ref().unwrap();
+        let spring_default = db
+            .entry("spring-boot-max-http-request-header-size")
+            .and_then(|e| e.default_value)
+            .unwrap() as usize;
+        assert_eq!(budget.limit_bytes, spring_default);
+        assert_eq!(budget.projected_bytes, 7 + 6_500);
+        assert_eq!(budget.status, SizeBudgetStatus::SizeTight);
+        assert_eq!(hits[0].severity, Severity::Medium);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new("pom.xml", 30, 30, 1, 40)]
+        );
+        assert!(
+            hits[0]
+                .action
+                .contains("spring-boot-max-http-request-header-size"),
+            "{}",
+            hits[0].action
+        );
+
+        // At ML-DSA-65 the default 8 KB limit is not tight (4,757 / 8,192 = 0.58).
+        assert!(lpqc011(&evaluate(&store, &LookapqcConfig::default(), &scope, &db)).is_empty());
+
+        // An explicit Spring limit replaces the default, even when it is larger.
+        store.proxies.push(header_fact(
+            ProxySystem::SpringBoot,
+            ProxyDirective::MaxRequestHeaderBytes,
+            65_536,
+            "src/main/resources/application.yml",
+            2,
+        ));
+        assert!(lpqc011(&evaluate(&store, &cfg87, &scope, &db)).is_empty());
+    }
+
+    #[test]
+    fn lpqc011_kestrel_default_comes_from_the_db_and_a_missing_entry_disables_the_fallback() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let cfg = LookapqcConfig::default();
+        let mut store = FactStore::default();
+        store.cryptos.push(jwt_fact(
+            Language::CSharp,
+            "Microsoft.IdentityModel.Tokens",
+            "src/Api/TokenService.cs",
+            8,
+        ));
+        store.runtimes.push(dep_fact(
+            "Microsoft.AspNetCore.App",
+            "src/Api/Api.csproj",
+            1,
+        ));
+
+        // Embedded Kestrel default (32 KB) leaves plenty of room.
+        assert!(lpqc011(&evaluate(&store, &cfg, &scope, &embedded_db())).is_empty());
+
+        // The fallback reads the DB value: a smaller documented default overflows.
+        let small = CompatDb::from_files([(
+            "app-servers.toml",
+            r#"
+schema = 1
+db_version = "2026.12.04"
+
+[[entry]]
+id = "kestrel-max-request-headers-total-size"
+owner = "kestrel"
+component = "MaxRequestHeadersTotalSize"
+default_value = 4096
+default_behavior = "test"
+source = "https://example.com/kestrel"
+last_verified = "2026-12-04"
+"#,
+        )])
+        .unwrap();
+        let f = evaluate(&store, &cfg, &scope, &small);
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].size_budget.as_ref().unwrap().limit_bytes, 4_096);
+        assert_eq!(
+            hits[0].related,
+            vec![SourceSpan::new("src/Api/Api.csproj", 1, 1, 1, 40)]
+        );
+        assert!(
+            hits[0]
+                .action
+                .contains("kestrel-max-request-headers-total-size"),
+            "{}",
+            hits[0].action
+        );
+
+        // Any `Microsoft.AspNetCore.*` package also marks an ASP.NET Core service.
+        store.runtimes[0].name = "Microsoft.AspNetCore.Authentication.JwtBearer".into();
+        assert_eq!(lpqc011(&evaluate(&store, &cfg, &scope, &small)).len(), 1);
+
+        // Without a DB entry there is no default, so no finding.
+        let empty = CompatDb::from_files([(
+            "app-servers.toml",
+            r#"
+schema = 1
+db_version = "2026.12.04"
+"#,
+        )])
+        .unwrap();
+        assert!(lpqc011(&evaluate(&store, &cfg, &scope, &empty)).is_empty());
+    }
+
+    #[test]
+    fn monorepo_kestrel_limit_does_not_bleed_into_sibling_java_service() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let cfg87 = cfg_for(TargetDsa::MlDsa87);
+        let mut store = FactStore::default();
+        store.runtimes.push(image_fact(
+            "services/orders/Dockerfile",
+            "mcr.microsoft.com/dotnet/aspnet:10.0",
+        ));
+        store.runtimes.push(image_fact(
+            "services/billing/Dockerfile",
+            "eclipse-temurin:27-jre",
+        ));
+        store.runtimes.push(dep_fact(
+            "org.springframework.boot:spring-boot-starter-web",
+            "services/billing/pom.xml",
+            30,
+        ));
+        store.proxies.push(header_fact(
+            ProxySystem::Kestrel,
+            ProxyDirective::MaxRequestHeaderBytes,
+            4_096,
+            "services/orders/appsettings.json",
+            4,
+        ));
+        store.cryptos.push(jwt_fact(
+            Language::CSharp,
+            "Microsoft.IdentityModel.Tokens",
+            "services/orders/TokenService.cs",
+            8,
+        ));
+        store.cryptos.push(jwt_fact(
+            Language::Java,
+            "io.jsonwebtoken:jjwt-api",
+            "services/billing/src/Auth.java",
+            12,
+        ));
+
+        let f = evaluate(&store, &cfg87, &scope, &embedded_db());
+        let hits = lpqc011(&f);
+        assert_eq!(hits.len(), 2);
+        let orders = hits
+            .iter()
+            .find(|h| h.primary.path == "services/orders/TokenService.cs")
+            .unwrap();
+        assert_eq!(orders.size_budget.as_ref().unwrap().limit_bytes, 4_096);
+        assert_eq!(
+            orders.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeOverflow
+        );
+        let billing = hits
+            .iter()
+            .find(|h| h.primary.path == "services/billing/src/Auth.java")
+            .unwrap();
+        assert_eq!(billing.size_budget.as_ref().unwrap().limit_bytes, 8_192);
+        assert!(
+            billing
+                .related
+                .iter()
+                .all(|s| s.path.starts_with("services/billing/"))
+        );
+    }
+
+    fn schema_fact(
+        source: crate::model::SchemaSource,
+        column: &str,
+        hint: ArtifactHint,
+        confidence: ArtifactConfidence,
+        storage: ColumnStorage,
+        max_length: usize,
+        path: &str,
+    ) -> crate::model::SchemaFact {
+        crate::model::SchemaFact {
+            source,
+            table_name: "credentials".into(),
+            column_name: column.into(),
+            artifact_hint: hint,
+            confidence,
+            storage,
+            declared_type: format!("String(length = {max_length})"),
+            max_length: Some(max_length),
+            span: SourceSpan::new(path, 10, 10, 5, 50),
+        }
+    }
+
+    #[test]
+    fn lpqc012_covers_jpa_and_ef_core_columns_with_ambiguous_names_as_advisory() {
+        use crate::model::SchemaSource;
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let mut store = FactStore::default();
+        store.schemas.push(schema_fact(
+            SchemaSource::Jpa,
+            "publicKey",
+            ArtifactHint::PublicKey,
+            ArtifactConfidence::High,
+            ColumnStorage::Text,
+            255,
+            "src/main/java/com/acme/Credential.java",
+        ));
+        store.schemas.push(schema_fact(
+            SchemaSource::EfCore,
+            "Signature",
+            ArtifactHint::Signature,
+            ArtifactConfidence::Ambiguous,
+            ColumnStorage::Text,
+            512,
+            "src/Api/Models/Document.cs",
+        ));
+        store.schemas.push(schema_fact(
+            SchemaSource::EfCore,
+            "IdToken",
+            ArtifactHint::Token,
+            ArtifactConfidence::High,
+            ColumnStorage::Text,
+            8_000,
+            "src/Api/Models/Session.cs",
+        ));
+
+        let f = evaluate(&store, &LookapqcConfig::default(), &scope, &embedded_db());
+        let f12: Vec<&Finding> = f.iter().filter(|f| f.rule == "LPQC012").collect();
+        assert_eq!(f12.len(), 2);
+
+        let jpa = f12
+            .iter()
+            .find(|f| f.primary.path.ends_with("Credential.java"))
+            .unwrap();
+        assert_eq!(
+            jpa.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeOverflow
+        );
+        assert_eq!(jpa.severity, Severity::Critical);
+        assert_eq!(jpa.threat_class, ThreatClass::ForgeLaterLongLived);
+        assert!(jpa.is_blocker());
+
+        let ef = f12
+            .iter()
+            .find(|f| f.primary.path.ends_with("Document.cs"))
+            .unwrap();
+        assert_eq!(
+            ef.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeAdvisory
+        );
+        assert!(!ef.is_blocker());
+        assert!(ef.action.contains("column name is generic"));
+    }
+
+    #[test]
+    fn lpqc013_covers_jvm_and_dotnet_cookie_setters() {
+        let scope = ServiceScopeResolver::new(&[]).unwrap();
+        let mut store = FactStore::default();
+        store.cookies.push(CookieFact {
+            language: Language::Java,
+            api_symbol: "ResponseCookie.from".into(),
+            cookie_name: Some("access_token".into()),
+            is_explicit_jwt_cookie: true,
+            span: SourceSpan::new("services/billing/src/AuthController.java", 30, 30, 9, 60),
+        });
+        store.cookies.push(CookieFact {
+            language: Language::CSharp,
+            api_symbol: "Response.Cookies.Append".into(),
+            cookie_name: Some("session".into()),
+            is_explicit_jwt_cookie: false,
+            span: SourceSpan::new("services/orders/SessionController.cs", 18, 18, 9, 60),
+        });
+        store.runtimes.push(image_fact(
+            "services/orders/Dockerfile",
+            "mcr.microsoft.com/dotnet/aspnet:10.0",
+        ));
+        store.runtimes.push(image_fact(
+            "services/billing/Dockerfile",
+            "eclipse-temurin:27-jre",
+        ));
+
+        let db = embedded_db();
+        let cfg = LookapqcConfig::default();
+        let f = evaluate(&store, &cfg, &scope, &db);
+        let f13: Vec<&Finding> = f.iter().filter(|f| f.rule == "LPQC013").collect();
+        // The generic .NET `session` cookie has no JWT in its service: no finding.
+        assert_eq!(f13.len(), 1);
+        assert_eq!(
+            f13[0].primary.path,
+            "services/billing/src/AuthController.java"
+        );
+        assert_eq!(f13[0].severity, Severity::Critical);
+        assert!(f13[0].is_blocker());
+
+        // A JWT in the .NET service makes the generic cookie a non-blocking advisory; the Java
+        // JWT in the sibling service does not count.
+        store.cryptos.push(jwt_fact(
+            Language::CSharp,
+            "Microsoft.IdentityModel.Tokens",
+            "services/orders/TokenService.cs",
+            8,
+        ));
+        let f = evaluate(&store, &cfg, &scope, &db);
+        let session = f
+            .iter()
+            .find(|f| f.rule == "LPQC013" && f.primary.path.ends_with("SessionController.cs"))
+            .unwrap();
+        assert_eq!(
+            session.size_budget.as_ref().unwrap().status,
+            SizeBudgetStatus::SizeAdvisory
+        );
+        assert!(!session.is_blocker());
+        assert_eq!(
+            session.related,
+            vec![SourceSpan::new(
+                "services/orders/TokenService.cs",
+                8,
+                8,
+                1,
+                40
+            )]
+        );
     }
 }

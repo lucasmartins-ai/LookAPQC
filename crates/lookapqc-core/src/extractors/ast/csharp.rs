@@ -4470,7 +4470,12 @@ public class AppDbContext : DbContext
 
         // End-to-end blast_radius check: LPQC012 emits SizeOverflow for High and SizeAdvisory for Ambiguous.
         let scope = ServiceScopeResolver::new(&[]).unwrap();
-        let findings = blast_radius::evaluate(&store, &LookapqcConfig::default(), &scope);
+        let findings = blast_radius::evaluate(
+            &store,
+            &LookapqcConfig::default(),
+            &scope,
+            &crate::compat::CompatDb::load_embedded().unwrap(),
+        );
         let overflow_count = findings
             .iter()
             .filter(|f| {
