@@ -91,7 +91,7 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
     let allow_bare =
         compact(src).contains("usingstaticSystem.Security.Authentication.SslProtocols;");
     let mut operands = Vec::new();
-    collect_flag_operands(right, src, allow_bare, &mut operands).ok_or_else(|| {
+    collect_flag_operands(right, src, allow_bare, 0, &mut operands).ok_or_else(|| {
         format!("EnabledSslProtocols value is not a literal SslProtocols mask; {SLICE_HINT}")
     })?;
     let mut tls12_qualifier: Option<String> = None;
@@ -112,6 +112,13 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
     }
     let qualifier = tls12_qualifier
         .ok_or_else(|| format!("EnabledSslProtocols does not pin Tls12; {SLICE_HINT}"))?;
+    // A bare `Tls13` from `using static` could bind to a local, field or parameter of the same
+    // name, so qualify it fully whenever the name already appears in the file.
+    let qualifier = if qualifier.is_empty() && mentions_identifier(src, "Tls13") {
+        "System.Security.Authentication.SslProtocols.".to_string()
+    } else {
+        qualifier
+    };
 
     Ok(TextEdit {
         start_byte: right.end_byte(),
@@ -123,43 +130,52 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
 }
 
 /// Finds the assignment or object creation whose span equals the finding's span exactly.
-fn find_site_node<'t>(node: Node<'t>, finding: &Finding) -> Option<Node<'t>> {
+/// Iterative, so deeply nested expressions in the file cannot exhaust the stack.
+fn find_site_node<'t>(root: Node<'t>, finding: &Finding) -> Option<Node<'t>> {
     let span = &finding.primary;
-    let start = node.start_position();
-    let end = node.end_position();
     let target_row = span.start_line as usize;
-    if start.row + 1 > target_row || end.row + 1 < target_row {
-        return None;
-    }
-    if matches!(
-        node.kind(),
-        "assignment_expression" | "object_creation_expression"
-    ) && start.row + 1 == target_row
-        && start.column + 1 == span.start_col as usize
-        && end.row + 1 == span.end_line as usize
-        && end.column + 1 == span.end_col as usize
-    {
-        return Some(node);
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = find_site_node(child, finding) {
-            return Some(found);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let start = node.start_position();
+        let end = node.end_position();
+        if start.row + 1 > target_row || end.row + 1 < target_row {
+            continue;
         }
+        if matches!(
+            node.kind(),
+            "assignment_expression" | "object_creation_expression"
+        ) && start.row + 1 == target_row
+            && start.column + 1 == span.start_col as usize
+            && end.row + 1 == span.end_line as usize
+            && end.column + 1 == span.end_col as usize
+        {
+            return Some(node);
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'t>> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
     }
     None
 }
+
+/// Deepest `|`/parenthesis nesting accepted in a literal `SslProtocols` mask.
+const MAX_MASK_DEPTH: usize = 64;
 
 /// Flattens a `|` mask of `SslProtocols` members into `(qualifier, flag)` pairs, where the
 /// qualifier keeps the operand's own prefix (`SslProtocols.`, a fully qualified name, an alias
 /// or empty for `using static`). Returns `None` for anything that is not a literal member;
 /// bare identifiers count only when `allow_bare` (a `using static` of `SslProtocols`) holds.
+/// Masks nested deeper than `MAX_MASK_DEPTH` are refused rather than recursed into.
 fn collect_flag_operands(
     node: Node<'_>,
     src: &str,
     allow_bare: bool,
+    depth: usize,
     out: &mut Vec<(String, String)>,
 ) -> Option<()> {
+    if depth > MAX_MASK_DEPTH {
+        return None;
+    }
     match node.kind() {
         "parenthesized_expression" => {
             let mut cursor = node.walk();
@@ -170,15 +186,17 @@ fn collect_flag_operands(
             let [only] = inner.as_slice() else {
                 return None;
             };
-            collect_flag_operands(*only, src, allow_bare, out)
+            collect_flag_operands(*only, src, allow_bare, depth + 1, out)
         }
         "binary_expression" => {
             let operator = node.child_by_field_name("operator")?;
             if node_text(operator, src).trim() != "|" {
                 return None;
             }
-            collect_flag_operands(node.child_by_field_name("left")?, src, allow_bare, out)?;
-            collect_flag_operands(node.child_by_field_name("right")?, src, allow_bare, out)
+            let left = node.child_by_field_name("left")?;
+            let right = node.child_by_field_name("right")?;
+            collect_flag_operands(left, src, allow_bare, depth + 1, out)?;
+            collect_flag_operands(right, src, allow_bare, depth + 1, out)
         }
         "member_access_expression" => {
             let full = compact(node_text(node, src));
@@ -195,6 +213,17 @@ fn collect_flag_operands(
         }
         _ => None,
     }
+}
+
+/// `true` when `ident` occurs in `src` as a whole identifier token (comments and strings
+/// included, which only makes the caller more conservative).
+fn mentions_identifier(src: &str, ident: &str) -> bool {
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
+    src.match_indices(ident).any(|(idx, _)| {
+        let before = src[..idx].chars().next_back();
+        let after = src[idx + ident.len()..].chars().next();
+        !before.is_some_and(is_ident) && !after.is_some_and(is_ident)
+    })
 }
 
 fn compact(text: &str) -> String {
@@ -451,5 +480,56 @@ public static class Policy
             "o.EnabledSslProtocols = SslProtocols.Tls12",
             "syntax errors",
         );
+    }
+
+    #[test]
+    fn qualifies_tls13_when_the_bare_name_is_already_taken() {
+        let path = "src/Acme.Tls/Shadow.cs";
+        let cs = r#"using System.Net.Security;
+using static System.Security.Authentication.SslProtocols;
+
+namespace Acme.Tls;
+
+public static class Shadow
+{
+    public static SslServerAuthenticationOptions Build()
+    {
+        string Tls13 = "label";
+        return new SslServerAuthenticationOptions
+        {
+            EnabledSslProtocols = Tls12
+        };
+    }
+}
+"#;
+        let dir = write_repo(&[("Dockerfile", ASPNET_11), (path, cs)]);
+        let (report, res) = scan_and_apply(dir.path());
+        assert_eq!(lpqc003_in(&report, path).len(), 1, "{:#?}", report.findings);
+        assert!(res.applied, "{:#?}", res.skipped_unsafe);
+        let written = fs::read_to_string(dir.path().join(path)).unwrap();
+        assert!(
+            written.contains(
+                "EnabledSslProtocols = Tls12 | System.Security.Authentication.SslProtocols.Tls13"
+            ),
+            "{written}"
+        );
+    }
+
+    #[test]
+    fn deeply_nested_expressions_before_the_pin_do_not_exhaust_the_stack() {
+        let depth = 60_000;
+        let src = format!(
+            "class A {{ object F() {{ var x = {}1{}; return new SslServerAuthenticationOptions {{ EnabledSslProtocols = SslProtocols.Tls12 }}; }} }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let finding = finding_at(&src, "EnabledSslProtocols = SslProtocols.Tls12");
+        let outcome = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || plan_edit(&src, &finding).map(|e| e.replacement))
+            .unwrap()
+            .join()
+            .expect("codemod must not overflow the stack");
+        assert_eq!(outcome.unwrap(), " | SslProtocols.Tls13");
     }
 }

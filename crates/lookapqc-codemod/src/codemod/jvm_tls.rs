@@ -114,34 +114,32 @@ pub fn plan_edit(src: &str, finding: &Finding, lang: JvmLang) -> Result<TextEdit
 }
 
 /// Finds the call/assignment node whose span equals the finding's primary span exactly.
-fn find_site_node<'t>(node: Node<'t>, finding: &Finding, lang: JvmLang) -> Option<Node<'t>> {
+fn find_site_node<'t>(root: Node<'t>, finding: &Finding, lang: JvmLang) -> Option<Node<'t>> {
     let span = &finding.primary;
-    let start = node.start_position();
-    let end = node.end_position();
     let target_row = span.start_line as usize;
-    if start.row + 1 > target_row || end.row + 1 < target_row {
-        return None;
-    }
-
-    let kind_matches = match lang {
-        JvmLang::Java => node.kind() == "method_invocation",
-        JvmLang::Kotlin => matches!(node.kind(), "call_expression" | "assignment"),
-        JvmLang::Scala => node.kind() == "call_expression",
-    };
-    if kind_matches
-        && start.row + 1 == target_row
-        && start.column + 1 == span.start_col as usize
-        && end.row + 1 == span.end_line as usize
-        && end.column + 1 == span.end_col as usize
-    {
-        return Some(node);
-    }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = find_site_node(child, finding, lang) {
-            return Some(found);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        let start = node.start_position();
+        let end = node.end_position();
+        if start.row + 1 > target_row || end.row + 1 < target_row {
+            continue;
         }
+        let kind_matches = match lang {
+            JvmLang::Java => node.kind() == "method_invocation",
+            JvmLang::Kotlin => matches!(node.kind(), "call_expression" | "assignment"),
+            JvmLang::Scala => node.kind() == "call_expression",
+        };
+        if kind_matches
+            && start.row + 1 == target_row
+            && start.column + 1 == span.start_col as usize
+            && end.row + 1 == span.end_line as usize
+            && end.column + 1 == span.end_col as usize
+        {
+            return Some(node);
+        }
+        let mut cursor = node.walk();
+        let children: Vec<Node<'t>> = node.children(&mut cursor).collect();
+        stack.extend(children.into_iter().rev());
     }
     None
 }
@@ -958,5 +956,23 @@ public class TlsConfig {
         assert!(patched.contains(
             "p.setProtocols(new String[] {\n        \"TLSv1.2\",\n        \"TLSv1.3\",\n    });"
         ));
+    }
+
+    #[test]
+    fn deeply_nested_expressions_before_the_pin_do_not_exhaust_the_stack() {
+        let depth = 60_000;
+        let src = format!(
+            "class A {{ void f(SSLParameters p) {{ int x = {}1{}; p.setNamedGroups(new String[]{{\"x25519\"}}); }} }}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let finding = finding_at("A.java", &src, "p.setNamedGroups(new String[]{\"x25519\"})");
+        let outcome = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || plan_edit(&src, &finding, JvmLang::Java).map(|e| e.replacement))
+            .unwrap()
+            .join()
+            .expect("codemod must not overflow the stack");
+        assert_eq!(outcome.unwrap(), "\"X25519MLKEM768\", ");
     }
 }

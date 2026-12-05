@@ -554,7 +554,8 @@ fn collect_member_context(
             }
             continue;
         }
-        if flavor.member_kinds().contains(&kind) {
+        // Method bodies and free-standing blocks (initializers, block arguments) hold locals.
+        if flavor.member_kinds().contains(&kind) || kind == "block" {
             continue;
         }
         if flavor.constant_kinds().contains(&kind) {
@@ -606,13 +607,17 @@ fn import_bound_names(stmt: &str, flavor: MemberFlavor) -> Option<Vec<String>> {
         MemberFlavor::CSharp => {
             let rest = body.trim_start_matches("global").trim_start();
             let rest = rest.strip_prefix("using").unwrap_or(rest);
-            rest.split_once('=')
-                .map(|(alias, _)| vec![alias.trim().to_string()])
+            rest.split_once('=').map(|(alias, _)| {
+                let alias = alias.split_whitespace().last().unwrap_or("");
+                vec![alias.to_string()]
+            })
         }
     }
 }
 
 fn scala_import_bound_names(exprs: &str) -> Option<Vec<String>> {
+    let normalized = exprs.split_whitespace().collect::<Vec<_>>().join(" ");
+    let exprs = normalized.as_str();
     let mut names = Vec::new();
     let mut wildcard = false;
     let mut depth = 0usize;
@@ -635,12 +640,17 @@ fn scala_import_bound_names(exprs: &str) -> Option<Vec<String>> {
         let selector = selector.trim();
         let renamed = selector
             .split_once("=>")
+            .or_else(|| selector.split_once('\u{21d2}'))
             .or_else(|| selector.split_once(" as "))
             .map(|(_, to)| to.trim());
         match renamed {
             Some("_") => {}
             Some(to) => names.push(to.trim_matches('`').to_string()),
-            None if selector == "_" || selector == "*" || selector.starts_with("given") => {
+            None if selector == "_"
+                || selector == "*"
+                || selector == "given"
+                || selector.starts_with("given ") =>
+            {
                 wildcard = true;
             }
             None if !selector.is_empty() => names.push(selector.trim_matches('`').to_string()),
@@ -767,20 +777,23 @@ fn immutable_field_names(node: Node<'_>, src: &str, flavor: MemberFlavor) -> Vec
     names
 }
 
+/// The first leaf (in source order) on `target_row`. Iterative, so deeply nested expressions
+/// cannot exhaust the stack.
 fn deepest_node_on_row<'a>(node: Node<'a>, target_row: usize) -> Option<Node<'a>> {
-    let start_row = node.start_position().row;
-    let end_row = node.end_position().row;
-    if target_row < start_row || target_row > end_row {
+    let covers =
+        |n: Node<'_>| n.start_position().row <= target_row && target_row <= n.end_position().row;
+    if !covers(node) {
         return None;
     }
-
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if let Some(found) = deepest_node_on_row(child, target_row) {
-            return Some(found);
+    let mut current = node;
+    loop {
+        let mut cursor = current.walk();
+        let next = current.children(&mut cursor).find(|child| covers(*child));
+        match next {
+            Some(child) => current = child,
+            None => return Some(current),
         }
     }
-    Some(node)
 }
 
 fn find_enclosing_scope<'a>(mut node: Node<'a>, flavor: AstFlavor) -> Option<Node<'a>> {
@@ -1759,5 +1772,48 @@ model AuditLog {
             ),
             v(&["H"])
         );
+        assert_eq!(
+            names("import a.b.{givenName, C}", MemberFlavor::Scala),
+            v(&["givenName", "C"])
+        );
+        assert_eq!(
+            names("import a.b.{given Ord, C}", MemberFlavor::Scala),
+            None
+        );
+        assert_eq!(
+            names(
+                "import a.b.{\n  X =>\n    Y,\n  P \u{21d2} Q,\n  M\n    as N\n}",
+                MemberFlavor::Scala
+            ),
+            v(&["Y", "Q", "N"])
+        );
+        assert_eq!(
+            names("using unsafe P = int*;", MemberFlavor::CSharp),
+            v(&["P"])
+        );
+    }
+
+    #[test]
+    fn deeply_nested_expressions_do_not_exhaust_the_stack() {
+        let depth = 60_000;
+        let src = format!(
+            "class Deep {{\n    int f() {{\n        return {}1{};\n    }}\n}}\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || extract_surface_slice("Deep.java", &src, 3).range)
+            .unwrap();
+        let range = handle.join().expect("slicer must not overflow the stack");
+        assert_eq!((range.start_line, range.end_line), (2, 4));
+    }
+
+    #[test]
+    fn scala_block_locals_outside_the_scope_are_not_reported_as_constants() {
+        let src = "object A {\n  foo {\n    val Alg = \"SHA256withRSA\"\n  }\n  final val Bits = 2048\n  def sign(): Unit = {\n    use(Alg, Bits)\n  }\n}\n";
+        let raw = extract_surface_slice("A.scala", src, 7);
+        assert_eq!(raw.range.start_line, 6);
+        assert_eq!(raw.local_constants, vec!["final val Bits = 2048"]);
     }
 }

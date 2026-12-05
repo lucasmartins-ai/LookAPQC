@@ -106,6 +106,18 @@ pub fn plan_edit(src: &str, finding: &Finding) -> Result<TextEdit, String> {
         .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | ']'))
         .unwrap_or(rest.len());
     let value = &rest[..value_len];
+    // A backslash that is neither the closing `\"` nor a line continuation is an escape
+    // (`\u002c`, `\ `) that hides the real value from this check.
+    if let Some(escaped) = rest[value_len..].strip_prefix('\\')
+        && !(escaped.is_empty()
+            || escaped.starts_with('"')
+            || escaped.starts_with('\n')
+            || escaped.starts_with("\r\n"))
+    {
+        return Err(format!(
+            "the named-group value contains an escape sequence; {MANUAL_HINT}"
+        ));
+    }
     if value.contains('$') {
         return Err(format!(
             "the named-group value references a build variable; {MANUAL_HINT}"
@@ -151,6 +163,8 @@ fn physical_lines(src: &str) -> Vec<PhysLine<'_>> {
 
 /// Groups physical lines into instructions the way the runtime extractor does: blank and
 /// comment lines are skipped between instructions, and a trailing `\` continues a line.
+/// BuildKit heredoc bodies opened by `RUN`/`COPY`/`ADD` (`<<EOF` … `EOF`) are file or script
+/// content, never instructions, so they are skipped.
 fn logical_instructions(lines: &[PhysLine<'_>]) -> Vec<Instruction> {
     let mut out = Vec::new();
     let mut i = 0;
@@ -169,12 +183,63 @@ fn logical_instructions(lines: &[PhysLine<'_>]) -> Vec<Instruction> {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
+        let opens_heredocs = matches!(keyword.as_str(), "RUN" | "COPY" | "ADD");
         out.push(Instruction {
             first,
             last: i,
             keyword,
         });
+        if opens_heredocs {
+            let text: Vec<&str> = lines[first..=i].iter().map(|l| l.text).collect();
+            for (word, strip_tabs) in heredoc_terminators(&text.join("\n")) {
+                i += 1;
+                while i < lines.len() {
+                    let body = if strip_tabs {
+                        lines[i].text.trim_start_matches('\t')
+                    } else {
+                        lines[i].text
+                    };
+                    if body == word {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
         i += 1;
+    }
+    out
+}
+
+/// Heredoc terminators an instruction opens, in order, each with whether leading tabs are
+/// stripped from its body (`<<-`). Whitespace after `<<` is tolerated so that ambiguous shell
+/// text is treated as a heredoc, which only makes the codemod refuse more.
+fn heredoc_terminators(text: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(idx) = rest.find("<<") {
+        let after = &rest[idx + 2..];
+        if let Some(here_string) = after.strip_prefix('<') {
+            rest = here_string.trim_start_matches('<');
+            continue;
+        }
+        let (strip_tabs, tail) = match after.strip_prefix('-') {
+            Some(tail) => (true, tail),
+            None => (false, after),
+        };
+        let tail = tail.trim_start().trim_start_matches(['"', '\'']);
+        let word: String = tail
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .collect();
+        if word
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        {
+            out.push((word, strip_tabs));
+        }
+        rest = after;
     }
     out
 }
@@ -409,5 +474,20 @@ ENV JAVA_TOOL_OPTIONS="-Djdk.tls.namedGroups=${TLS_GROUPS}"
 
         let mid = "FROM eclipse-temurin:27-jre\nENV JAVA_OPTS=\"-Xmx1g \\\n  -Djdk.tls.namedGroups=secp256r1\"\n";
         assert_refused(mid, 3, "start of a Dockerfile instruction");
+
+        let heredoc = "FROM eclipse-temurin:27-jre\nCOPY <<EOF /etc/app.env\nENV JAVA_OPTS=\"-Djdk.tls.namedGroups=x25519\"\nEOF\n";
+        assert_refused(heredoc, 3, "start of a Dockerfile instruction");
+        let dash_heredoc = "FROM eclipse-temurin:27-jre\nRUN <<-'END' cat > /tmp/x\n\tCMD [\"java\", \"-Djdk.tls.namedGroups=x25519\"]\n\tEND\n";
+        assert_refused(dash_heredoc, 3, "start of a Dockerfile instruction");
+
+        let escaped = "FROM eclipse-temurin:27-jre\nENTRYPOINT [\"java\", \"-Djdk.tls.namedGroups=x25519\\u002cX25519MLKEM768\", \"-jar\", \"app.jar\"]\n";
+        assert_refused(escaped, 2, "escape sequence");
+    }
+
+    #[test]
+    fn instructions_after_a_heredoc_body_are_still_rewritten() {
+        let src = "FROM eclipse-temurin:27-jre\nCOPY <<EOF /etc/motd\nhello\nEOF\nENV JAVA_OPTS=\"-Djdk.tls.namedGroups=x25519\"\n";
+        let edit = plan_edit(src, &finding_on_line(src, 5)).unwrap();
+        assert_eq!(edit.replacement, "X25519MLKEM768,");
     }
 }
