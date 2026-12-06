@@ -93,7 +93,7 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         out_sarif: Option<PathBuf>,
 
-        /// Write Agent Compact JSON (schema 1.0) to <PATH> in the same pass
+        /// Write Agent Compact JSON (schema 1.1) to <PATH> in the same pass
         #[arg(long, value_name = "PATH")]
         out_json: Option<PathBuf>,
 

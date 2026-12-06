@@ -55,7 +55,7 @@ Every wave answers *"what breaks when I actually replace this algorithm?"* for i
 - **Exit Criteria (met):**
   - 12 fixtures (`java-spring-jwt-jpa`, `jvm-kotlin-scala-pinned`, `dotnet-kestrel-efcore` added) with golden snapshots in all four renderers, byte-identical parallel scans, and zero private-key leakage.
   - 6/6 codemod happy paths and 6/6 adversarial mutations in the `verify_sandbox` benchmark.
-  - Release binary measured and recorded (36.9 MB unstripped on macOS arm64; revisit above ~40 MB).
+  - Release binary measured and recorded (`lookapqc` 36,985,984 B on macOS arm64; revisit above ~40 MB). [`scripts/benchmark.py`](./scripts/benchmark.py) reproduces the `0.3.0` measurements; results in [`docs/benchmarks.md`](./docs/benchmarks.md).
 
 ### Wave 2 — `0.4.0`: C/C++ & Rust
 
