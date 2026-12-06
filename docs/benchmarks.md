@@ -88,6 +88,21 @@ The 8 TypeScript, Go, Envoy, Terraform and Caddy slices come to 378 of 874 estim
 
 The two columns are independent lists, not pairs. The mutations are the project's own test cases. They show that each gate fires on the edit it targets; they do not measure a catch rate on real agent output.
 
+## Live TLS probe (0.3.0)
+
+On 2026-12-06 at 09:20 UTC the `0.3.0` release binary (commit `d3915ac`) probed two public hosts, five runs each:
+
+```bash
+lookapqc verify . --baseline HEAD --allow-network-probe --allow-probe-host <HOST> --probe <HOST>:443 --format json
+```
+
+| Host | Address | Outcome | Group | TLS | Chain bytes | Latency ms (5 runs) | `live_tls_probe` |
+| :--- | :--- | :--- | :--- | :--- | ---: | :--- | :--- |
+| `cloudflare.com:443` | `104.16.132.229` | `hybrid_pqc_negotiated` | `X25519MLKEM768` | 1.3 | 2,558 | 43, 104, 46, 42, 43 | PASS (5/5) |
+| `github.com:443` | `20.26.68.64` | `classical_fallback_only` | `X25519` | 1.3 | 2,725 | 41, 40, 38, 41, 38 | FAIL (5/5) |
+
+A run in terminal format gave the same outcomes: `cloudflare.com` PASS in 50 ms, `github.com` FAIL in 44 ms with exit code `1`. The probe opens a TLS connection to a third-party host, so the table records that host's configuration on that day. Latency includes DNS resolution and the network path from the test machine.
+
 ## CLI smoke test for 0.3.0
 
 On 2026-12-05 the release binaries ran the README quickstart on Git-initialized copies of `jvm-kotlin-scala-pinned` and `java-spring-jwt-jpa`:
@@ -100,7 +115,7 @@ On 2026-12-05 the release binaries ran the README quickstart on Git-initialized 
 
 ## Earlier measurements (0.1.0)
 
-These come from the `0.1.0` README (commit `0822a45`, 2026-12-04) and were not re-run on `0.3.0`. The probe opens a TLS connection to a third-party host, so the result reflects that host's configuration on that day.
+These come from the `0.1.0` README (commit `0822a45`, 2026-12-04). The `0.3.0` probe above repeats the two probe commands and got the same outcome and chain size for each host.
 
 | Command | Result on 2026-12-04 |
 | :--- | :--- |

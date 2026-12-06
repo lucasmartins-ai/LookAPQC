@@ -84,12 +84,13 @@ Output trimmed. Each excerpt comes from a local `0.3.0` release build (`cargo bu
 
 ## Measured on 0.3.0
 
-Measured on 2026-12-05 on an Apple M1 Max (macOS 27.2, `rustc 1.100.1`). Run `python3 scripts/benchmark.py` to reproduce the table; [`docs/benchmarks.md`](./docs/benchmarks.md) has the method and per-fixture results.
+Measured on 2026-12-05 on an Apple M1 Max (macOS 27.2, `rustc 1.100.1`). Run `python3 scripts/benchmark.py` to reproduce the first two rows (the probe needs network access and runs separately); [`docs/benchmarks.md`](./docs/benchmarks.md) has the method and per-fixture results.
 
 | What | Result | Source |
 | :--- | :--- | :--- |
 | Agent gate | `verify_sandbox` blocked **6 of 6** scripted agent mutations (draft `Kyber768`, `SSLv3` downgrade, `VarChar(128)` token column, `X25519MLKEM768` forced onto legacy OpenSSL, Kotlin `Kyber768` named group, C# `SslProtocols.Tls11`) and passed **6 of 6** codemod runs | `agent_benchmark.rs` |
 | Scan time | **5.7 to 7.5 ms** median per fixture over 20 runs, of which process start-up takes 4.1 ms; **13.5 ms** for this repository (208 files). Byte-identical output on every run | `scripts/benchmark.py` |
+| Live TLS probe | On 2026-12-06, `verify --probe` negotiated **`X25519MLKEM768`** over TLS 1.3 with `cloudflare.com:443` in **5 of 5** runs and got classical `X25519` from `github.com:443` in **5 of 5** runs, failing the `live_tls_probe` gate | [`docs/benchmarks.md`](./docs/benchmarks.md#live-tls-probe-030) |
 
 Read these numbers with their limits. The 12 fixtures are small synthetic repositories of 1 to 8 files, so the scan times describe the fixtures, not your codebase. The six mutations are the project's own scripted cases, run through the library API.
 
@@ -97,7 +98,7 @@ The slicer also reports an estimate, which no tokenizer has checked: counting by
 
 CI runs `cargo fmt` and `cargo clippy -D warnings` on Linux, and the workspace test suite on Linux and macOS. The release binaries are about 37 MB each; [`docs/benchmarks.md`](./docs/benchmarks.md) has the exact sizes.
 
-Earlier `0.1.0` measurements (a live hybrid TLS probe against two public hosts) were not re-run on `0.3.0`; [`docs/benchmarks.md`](./docs/benchmarks.md#earlier-measurements-010) keeps them with their date.
+The probe row describes how two third-party hosts were configured on that day; it changes when they change their TLS settings.
 
 ## Known limitations
 
