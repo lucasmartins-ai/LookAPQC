@@ -7,56 +7,70 @@
 
 **Pre-flight checks for post-quantum TLS and signature migrations. LookAPQC finds the config line that will break your rollout, patches the pins it can prove safe, and blocks regressions before merge.**
 
-An inventory lists where your services use RSA and X25519. LookAPQC tells you what breaks when you switch them. It reads Dockerfiles, proxy and app-server configs, build manifests, certificates, database schemas and application code in one local pass, then correlates them. You learn which classical pin keeps a service off hybrid key exchange (`X25519MLKEM768`) after a runtime upgrade, which container image cannot negotiate it yet, and which header, cookie or column is too small for an ML-DSA token or key.
+`TS/JS · Go · Python · Java · Kotlin · Scala · C#` · `nginx · Envoy · Caddy · OpenSSH · Spring Boot · Kestrel · Terraform` · `CLI + MCP` · `CycloneDX 1.6/1.7 & SARIF 2.1.0` · `Offline & deterministic`
 
-It runs offline, produces byte-identical output on every run, and ships as a CLI (`lookapqc`) and a `stdio` MCP server (`lookapqc-mcp`) so coding agents get the same checks you do.
+An inventory lists where your services use RSA and X25519. LookAPQC correlates Dockerfiles, proxy and app-server configs, build manifests, certificates, database schemas and application ASTs in one local pass to show what breaks when you switch them:
 
-## Who it is for
+- **Classical pins blocking PQC defaults:** finds the `ssl_ecdh_curve`, Go `CurvePreferences`, JSSE `setNamedGroups`, C# `SslProtocols.Tls12` or `sshd_config` line keeping a modern runtime off `X25519MLKEM768`, and refuses to touch pins on containers that cannot negotiate it yet.
+- **Byte-budget overflows before deploy:** flags ML-DSA-65 bearer JWTs (~4,757 B) over 4 KB proxy/app-server header limits, `Set-Cookie` tokens (~4,830 B) over the 4,096 B RFC 6265 cap, and public keys or tokens (~2,700 to 4,750 B) over `VARCHAR(255)` / `512` SQL, Prisma, Drizzle, JPA and EF Core columns.
+- **Deterministic guardrails for coding agents:** exposes the same five primitives over `stdio` MCP (`lookapqc-mcp`) and runs pre-PR verification (`verify_sandbox`) to block pre-standard drafts (`Kyber768`, `X25519Kyber768Draft00`), algorithm downgrades, schema overflows and leaked private keys.
 
-- **Platform and SRE teams** running TLS through nginx, Envoy, Caddy, OpenSSH, the JDK or .NET who need to know which services get hybrid PQC by default after an upgrade and which ones a pin keeps classical.
-- **Application teams** on TypeScript/JavaScript, Go, Python, Java, Kotlin, Scala or C# who plan to move JWT or certificate signing to ML-DSA and need the headers, cookies and columns that overflow first.
-- **Teams that let AI agents edit crypto code** and want a deterministic gate in front of the pull request.
-- **Security and compliance owners** who need a CycloneDX CBOM and SARIF findings mapped to NCSC 2028, DORA or NIST IR 8547.
+## Install in 30 seconds
+
+Prebuilt binaries for `lookapqc` and `lookapqc-mcp` are published on [GitHub Releases](https://github.com/lucasmartins-ai/LookAPQC/releases) with SHA-256 checksums.
+
+**macOS (Apple Silicon):**
+
+```bash
+curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/lookapqc-v0.3.0-aarch64-apple-darwin.tar.gz
+curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/SHA256SUMS.txt
+grep 'aarch64-apple-darwin' SHA256SUMS.txt | shasum -a 256 -c -
+tar -xzf lookapqc-v0.3.0-aarch64-apple-darwin.tar.gz lookapqc lookapqc-mcp
+sudo install -m 755 lookapqc lookapqc-mcp /usr/local/bin/
+```
+
+**Linux (`x86_64`):**
+
+```bash
+curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/lookapqc-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/SHA256SUMS.txt
+grep 'x86_64-unknown-linux-gnu' SHA256SUMS.txt | sha256sum -c -
+tar -xzf lookapqc-v0.3.0-x86_64-unknown-linux-gnu.tar.gz lookapqc lookapqc-mcp
+sudo install -m 755 lookapqc lookapqc-mcp /usr/local/bin/
+```
+
+<details>
+<summary>Build from source (other architectures or custom builds)</summary>
+
+Requires Rust 1.89+ plus `cmake` and a C compiler for the default live TLS probe (`aws-lc-rs`):
+
+```bash
+git clone https://github.com/lucasmartins-ai/LookAPQC.git
+cd LookAPQC
+cargo build --release --workspace
+# Binaries land in target/release/lookapqc and target/release/lookapqc-mcp
+```
+
+</details>
 
 ## Quickstart
 
-Download `lookapqc` and `lookapqc-mcp` for Linux (`x86_64-unknown-linux-gnu`) or macOS Apple Silicon (`aarch64-apple-darwin`) from [GitHub Releases](https://github.com/lucasmartins-ai/LookAPQC/releases), check them against `SHA256SUMS.txt`, and put both on your `PATH`. To build from source you need Rust 1.89+ plus `cmake` and a C compiler for the default live TLS probe:
+From the root of any Git repository (or clone this repo and pass `fixtures/jvm-kotlin-scala-pinned` or `fixtures/dotnet-kestrel-efcore` to try it immediately):
 
 ```bash
-cargo build --release --workspace
+lookapqc scan .                     # findings ranked by severity, with file, line and related runtime
+lookapqc plan . --format json       # bucket into safe codemods, agent refactors and external blockers
+lookapqc codemod .                  # dry-run diff of pin fixes proven safe for your runtime
+lookapqc codemod . --apply          # apply atomically (verifies in memory first, refuses symlinks)
+lookapqc verify . --baseline HEAD   # pre-PR gate: drafts, downgrades, overflows, runtime breaks, keys
 ```
-
-Then, from the root of a Git repository:
-
-```bash
-lookapqc scan .                     # findings ranked by severity, with the file and line to change
-lookapqc plan . --format json       # split into safe codemods, agent refactors and external blockers
-lookapqc codemod .                  # dry-run diff of the pin fixes proven safe for your runtime
-lookapqc codemod . --apply          # write them (atomic, refuses symlinks)
-lookapqc verify . --baseline HEAD   # pre-PR gate: drafts, downgrades, overflows, runtime breaks, leaked keys
-```
-
-To give a coding agent the same five tools, register the MCP server (Claude Code `.mcp.json`, Cursor `.cursor/mcp.json`, Antigravity):
-
-```json
-{
-  "mcpServers": {
-    "lookapqc": {
-      "command": "lookapqc-mcp",
-      "args": ["--workspace-root", "/path/to/repo"]
-    }
-  }
-}
-```
-
-The server refuses disk writes unless you add `--allow-apply`, and network probes unless you add `--allow-network-probe` with at least one `--allow-probe-host`.
 
 ### What a run looks like
 
-The [`jvm-kotlin-scala-pinned`](./fixtures/jvm-kotlin-scala-pinned/) fixture builds on `gradle:8.14-jdk21` and ships on `eclipse-temurin:27-jre`. JDK 27 enables `X25519MLKEM768` by default, so the Kotlin pins are the only thing keeping it classical:
+**1. Runtime-gated TLS pins, codemod and pre-PR regression gate** ([`fixtures/jvm-kotlin-scala-pinned`](./fixtures/jvm-kotlin-scala-pinned/), which builds on `gradle:8.14-jdk21` and ships on `eclipse-temurin:27-jre`):
 
 ```text
-$ lookapqc scan .
+$ lookapqc scan fixtures/jvm-kotlin-scala-pinned
 [2/4] High-ROI Pins & Runtimes
   [HIGH] LPQC003 src/main/kotlin/com/acme/edge/TlsClient.kt:7 (blocked_by_pin) secp256r1,x25519 -> X25519MLKEM768 [safe_to_codemod] | related: Dockerfile:6
   [HIGH] LPQC003 src/main/kotlin/com/acme/edge/TlsClient.kt:12 (blocked_by_pin) TLSv1.2 -> TLS 1.3 (X25519MLKEM768) [safe_to_codemod] | related: Dockerfile:6
@@ -69,7 +83,7 @@ $ lookapqc codemod . --apply
 +    val context = SSLContext.getInstance("TLS")
 ```
 
-The codemod skips the `Kyber768` draft and the RSA signer and points you to `lookapqc slice` for those. Commit the patch. If an agent later swaps the new named group for the pre-standard `X25519Kyber768Draft00`, `verify` fails two gates and exits `1`:
+The codemod skips the `Kyber768` draft and the RSA signer and routes them to `lookapqc slice`. Commit the patch. If a coding agent later replaces `X25519MLKEM768` with the pre-standard `X25519Kyber768Draft00`, `verify` fails two gates and exits `1`:
 
 ```text
 $ lookapqc verify . --baseline HEAD
@@ -80,42 +94,125 @@ LookAPQC verify_sandbox [FAILED] baseline=git:HEAD (33a4578a) gates=3/6 advisori
     - LPQC003 src/main/kotlin/com/acme/edge/TlsClient.kt:7: asset `X25519MLKEM768,secp256r1,x25519` regressed from `quantum_safe` to `blocked_by_pin` (`X25519Kyber768Draft00,secp256r1,x25519`)
 ```
 
-Output trimmed. Each excerpt comes from a local `0.3.0` release build (`cargo build --release`).
+**2. Cross-layer byte-budget blast radius** ([`fixtures/dotnet-kestrel-efcore`](./fixtures/dotnet-kestrel-efcore/), correlating `appsettings.json`, C# JWT/cookie code and EF Core `[MaxLength]`):
+
+```text
+$ lookapqc scan fixtures/dotnet-kestrel-efcore
+[3/4] Byte-Budget Blast Radius
+  [CRITICAL] LPQC011 Auth/TokenService.cs:19 [http_header] 4757 B -> limit 4096 B (ratio 1.16, size_overflow) | related: appsettings.json:9
+  [CRITICAL] LPQC013 Auth/TokenService.cs:27 [http_cookie] 4830 B -> limit 4096 B (ratio 1.18, size_overflow) | related: Auth/TokenService.cs:19
+  [CRITICAL] LPQC012 Data/ApiClient.cs:12 [schema_column] 2700 B -> limit 512 B (ratio 5.27, size_overflow)
+```
+
+Output trimmed. Each excerpt comes directly from a local `0.3.0` release build.
+
+## Five deterministic primitives (CLI + MCP)
+
+Every capability runs as a local CLI command and as an MCP tool over `stdio`:
+
+| Command | MCP tool | What it does |
+| :--- | :--- | :--- |
+| `lookapqc scan` | `scan_cbom` | Single-pass correlation across infra, schemas, certificates and ASTs. Emits `terminal`, CycloneDX 1.6/1.7 CBOM, Compact Agent JSON (`1.1`) and SARIF 2.1.0. |
+| `lookapqc plan` | `plan_migration` | Buckets findings into runtime-gated codemods, minimal-token agent refactors and external blockers (`jsonwebtoken`, `PyJWT`, `jjwt`, CA rotation), naming each JWT library's ML-DSA status from [`compat/`](./compat/). |
+| `lookapqc codemod` | `apply_codemod` | Surgical, atomic, symlink-refusing edits to classical pins (nginx, OpenSSH, Go, JSSE, Dockerfile JVM options, C# `EnabledSslProtocols`) on confirmed modern runtimes. Dry-run by default; `--apply` writes. |
+| `lookapqc slice` | `get_refactor_slice` | Minimal AST and schema blocks for a coding agent, with private keys redacted and token estimates reported. |
+| `lookapqc verify` | `verify_sandbox` | Five pre-PR gates against a clean Git baseline, plus an optional allowlisted hybrid PQC TLS probe (`X25519MLKEM768`). |
+
+Register `lookapqc-mcp` in Claude Code (`.mcp.json`), Cursor (`.cursor/mcp.json`) or Antigravity:
+
+```json
+{
+  "mcpServers": {
+    "lookapqc": {
+      "command": "lookapqc-mcp",
+      "args": ["--workspace-root", "/path/to/repo"]
+    }
+  }
+}
+```
+
+By default, `lookapqc-mcp` is strictly read-only and offline: disk writes require `--allow-apply`, and TLS probes require `--allow-network-probe` plus at least one `--allow-probe-host`.
+
+## Add to GitHub Actions (CI + SARIF)
+
+Run `lookapqc` on pull requests to upload SARIF findings to GitHub Code Scanning and block PQC regressions against the base branch:
+
+```yaml
+name: PQC Pre-flight
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  lookapqc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install LookAPQC v0.3.0
+        run: |
+          curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/lookapqc-v0.3.0-x86_64-unknown-linux-gnu.tar.gz
+          curl -fsSLO https://github.com/lucasmartins-ai/LookAPQC/releases/download/v0.3.0/SHA256SUMS.txt
+          grep 'x86_64-unknown-linux-gnu' SHA256SUMS.txt | sha256sum -c -
+          tar -xzf lookapqc-v0.3.0-x86_64-unknown-linux-gnu.tar.gz lookapqc
+          sudo install -m 755 lookapqc /usr/local/bin/
+
+      - name: Scan and export SARIF + CycloneDX CBOM
+        run: |
+          lookapqc scan . \
+            --policy ncsc-2028 \
+            --cbom-spec 1.7 \
+            --out-sarif lookapqc.sarif \
+            --out-cbom cbom.cdx.json \
+            --fail-on none
+
+      - name: Upload SARIF to GitHub Code Scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: lookapqc.sarif
+
+      - name: Block PQC regressions against base branch
+        run: lookapqc verify . --baseline origin/${{ github.base_ref }}
+```
 
 ## Measured on 0.3.0
 
-Measured on 2026-12-05 on an Apple M1 Max (macOS 27.2, `rustc 1.100.1`). Run `python3 scripts/benchmark.py` to reproduce the first two rows (the probe needs network access and runs separately); [`docs/benchmarks.md`](./docs/benchmarks.md) has the method and per-fixture results.
+Measured on 2026-12-05 on an Apple M1 Max (macOS 27.2, `rustc 1.100.1`). Run `python3 scripts/benchmark.py` to reproduce the first two rows locally; [`docs/benchmarks.md`](./docs/benchmarks.md) holds the method and per-fixture numbers.
 
 | What | Result | Source |
 | :--- | :--- | :--- |
 | Agent gate | `verify_sandbox` blocked **6 of 6** scripted agent mutations (draft `Kyber768`, `SSLv3` downgrade, `VarChar(128)` token column, `X25519MLKEM768` forced onto legacy OpenSSL, Kotlin `Kyber768` named group, C# `SslProtocols.Tls11`) and passed **6 of 6** codemod runs | `agent_benchmark.rs` |
-| Scan time | **5.7 to 7.5 ms** median per fixture over 20 runs, of which process start-up takes 4.1 ms; **13.5 ms** for this repository (208 files). Byte-identical output on every run | `scripts/benchmark.py` |
-| Live TLS probe | On 2026-12-06, `verify --probe` negotiated **`X25519MLKEM768`** over TLS 1.3 with `cloudflare.com:443` in **5 of 5** runs and got classical `X25519` from `github.com:443` in **5 of 5** runs, failing the `live_tls_probe` gate | [`docs/benchmarks.md`](./docs/benchmarks.md#live-tls-probe-030) |
+| Scan time | **5.7 to 7.5 ms** median per fixture over 20 runs (4.1 ms process start-up); **13.5 ms** on this repository (208 files). Byte-identical output on every run | `scripts/benchmark.py` |
+| Live TLS probe | On 2026-12-06, `verify --probe` negotiated **`X25519MLKEM768`** over TLS 1.3 with `cloudflare.com:443` (**5 of 5** runs, PASS) and got classical `X25519` from `github.com:443` (**5 of 5** runs, FAIL) | [`docs/benchmarks.md`](./docs/benchmarks.md#live-tls-probe-030) |
 
-Read these numbers with their limits. The 12 fixtures are small synthetic repositories of 1 to 8 files, so the scan times describe the fixtures, not your codebase. The six mutations are the project's own scripted cases, run through the library API.
+Scope notes for these measurements:
+- The 12 fixtures are small synthetic repos (1 to 8 files), and the 6 mutations are the project's own scripted cases run through the library API. They verify gate behavior and fixture speed, not scan latency on a monorepo or catch rate on arbitrary LLM output.
+- Across 17 slices from 8 short fixture files, `lookapqc slice` estimates 1,510 tokens vs. 2,393 for the full files (36.9% fewer, measured as bytes ÷ 4 with no model tokenizer). Release binaries are ~37 MB each; exact sizes and CI matrix details live in [`docs/benchmarks.md`](./docs/benchmarks.md).
+- The probe row reflects how those two public hosts were configured on 2026-12-06 and changes whenever their TLS settings change.
 
-The slicer also reports an estimate, which no tokenizer has checked: counting bytes ÷ 4 as tokens, `lookapqc slice` sends 1,510 tokens where the full files hold 2,393 (36.9% fewer), across 17 slices from 8 fixtures. The fixture files are short, so treat this as a smoke check of the slicer.
+## Who it is for
 
-CI runs `cargo fmt` and `cargo clippy -D warnings` on Linux, and the workspace test suite on Linux and macOS. The release binaries are about 37 MB each; [`docs/benchmarks.md`](./docs/benchmarks.md) has the exact sizes.
+- **Platform and SRE teams** running TLS through nginx, Envoy, Caddy, OpenSSH, the JDK or .NET who need to see which services get hybrid PQC after a runtime upgrade and which ones a classical pin holds back.
+- **Application teams** on TypeScript/JavaScript, Go, Python, Java, Kotlin, Scala or C# moving JWT or certificate signing to ML-DSA who want the exact headers, cookies and database columns that overflow first.
+- **Engineering teams letting AI agents edit crypto code** who want a deterministic verification gate in front of pull requests.
+- **Security and compliance owners** who need repeatable CycloneDX 1.6/1.7 CBOMs and SARIF 2.1.0 reports mapped to NCSC 2028, DORA or NIST IR 8547.
 
-The probe row describes how two third-party hosts were configured on that day; it changes when they change their TLS settings.
+## Open core & roadmap
 
-## Known limitations
+Everything in this repository is **Apache-2.0**: the CLI, the MCP server, every extractor, rules `LPQC001` to `LPQC013`, the codemods, the slicer and `verify_sandbox`. The next two language waves stay Apache-2.0 as well:
+- **`0.4.0` (Wave 2):** C/C++ (OpenSSL family) and Rust (`rustls` + `openssl` crate)
+- **`0.5.0` (Wave 3):** PHP (Laravel/Doctrine) and Ruby (Rails)
 
-- `plan` counts codemod-safe `LPQC003` findings that have no surgical handler (for example `jdk.tls.client.protocols`) as `auto_codemod`; `codemod` then refuses them and points to `lookapqc slice`.
-- `CipherSuitesPolicy`, `ServicePointManager.SecurityProtocol` and `jdk.tls.client.protocols` pins, and `-Djdk.tls.namedGroups` pins inherited from a non-final Dockerfile stage, go to the slicer, not the codemod.
-- A finding on a field (a JPA or EF Core column) slices to the whole enclosing class.
-- Layer-1 codemod verification re-checks each patched file only; `verify` covers the rest of the tree afterwards.
-- Baseline-only `verify` compares against a `git archive` snapshot, which leaves out submodules, `export-ignore` paths and files above the size cap, so a PEM private key in those paths counts as new. It also skips the default build directories (`target`, `build`, `bin`, `obj`, `node_modules` and others) and compares per path, so a moved file with an existing key reports it again.
-- Draft names that put a letter right before the KEM token (`HybridKyber768`) do not match the obsolete-draft detector.
-- .NET `LPQC007` findings carry no related `.csproj` span, and `plan` does not compare a pinned `System.IdentityModel.Tokens.Jwt` version with the 8.19 ML-DSA boundary.
-- C/C++, Rust, PHP and Ruby source is not parsed yet (see the [roadmap](./ROADMAP.md)).
+Commercial tooling begins after `0.5.0` for fleet multi-repository orchestration and signed compliance evidence bundles (see [`ROADMAP.md`](./ROADMAP.md)).
 
-[`CHANGELOG.md`](./CHANGELOG.md) `[0.3.0]` has the complete list.
-
-## Open core
-
-Everything in this repository is Apache-2.0: the CLI, the MCP server, every extractor, rules `LPQC001` to `LPQC013`, the codemods, the slicer and `verify_sandbox`. The next language waves (`0.4.0`: C/C++ and Rust; `0.5.0`: PHP and Ruby) stay open. Commercial work starts after `0.5.0`: fleet orchestration across repositories and signed compliance evidence. See [`ROADMAP.md`](./ROADMAP.md).
+- **Found a false positive or want a language prioritized?** Open a [GitHub issue](https://github.com/lucasmartins-ai/LookAPQC/issues).
+- **Planning a multi-repo rollout or NCSC 2028 / DORA / NIST IR 8547 compliance pilot?** Reach out at `lucas@lookadev.com`.
 
 ---
 
@@ -123,25 +220,13 @@ Everything in this repository is Apache-2.0: the CLI, the MCP server, every extr
 
 ## Why PQC migrations break in production
 
-OpenSSL 3.5+, Go 1.24+ `crypto/tls`, OpenSSH 9.9+ (`mlkem768x25519-sha256`), Caddy 2.10+ and the JDK 27 SunJSSE provider offer hybrid key exchange by default. .NET on Linux follows the container's OpenSSL. Envoy 1.33+ accepts `X25519MLKEM768` in `ecdh_curves` but keeps X25519 and P-256 as its default curves. Each boundary lives in [`compat/`](./compat/) with its primary source. Outages come from the seams between layers:
+OpenSSL 3.5+, Go 1.24+ `crypto/tls`, OpenSSH 9.9+ (`mlkem768x25519-sha256`), Caddy 2.10+ and the JDK 27 SunJSSE provider offer hybrid key exchange by default. .NET on Linux follows the container's OpenSSL. Envoy 1.33+ accepts `X25519MLKEM768` in `ecdh_curves` while keeping X25519 and P-256 as its default curves. Each boundary lives in [`compat/`](./compat/) with its primary source. Outages come from the seams between layers:
 
 1. **A classical pin overrides the new default, and a blind fix breaks old containers.** `ssl_ecdh_curve prime256v1;`, Go `tls.Config.CurvePreferences`, JSSE `setNamedGroups` or `-Djdk.tls.namedGroups`, a C# `SslProtocols.Tls12` cap or an OpenSSH `KexAlgorithms` list keeps the service classical. Add `X25519MLKEM768` to an nginx config on Debian Bookworm (OpenSSL 3.0) and `nginx -t` fails at deploy time.
-2. **ML-DSA artifacts outgrow byte budgets set for RSA and ECDSA.** An ML-DSA-65 signature is 3,309 B. LookAPQC projects an ML-DSA-65 JWT at 4,757 B as a bearer header, over any 4 KB header limit in the path, and at 4,830 B as a `Set-Cookie`, over the 4,096 B browser cookie limit (RFC 6265). An encoded public key comes to 2,700 B, against `VARCHAR(512)` or JPA `@Column(length = 255)` columns. Certificate chains can pass the 14,600 B TCP initial window (IW10). A hybrid `ClientHello` (about 1,620 B) no longer fits one 1,500 B Ethernet frame; TCP handles that, but some middleboxes do not, so LookAPQC reports it as an advisory.
+2. **ML-DSA artifacts outgrow byte budgets set for RSA and ECDSA.** An ML-DSA-65 signature is 3,309 B. LookAPQC projects an ML-DSA-65 JWT at 4,757 B as a bearer header, over any 4 KB header limit in the path, and at 4,830 B as a `Set-Cookie`, over the 4,096 B browser cookie limit (RFC 6265). An encoded public key comes to 2,700 B, against `VARCHAR(512)` or JPA `@Column(length = 255)` columns. Certificate chains can pass the 14,600 B TCP initial window (IW10). A hybrid `ClientHello` (about 1,620 B) no longer fits one 1,500 B Ethernet frame; TCP handles that, though some legacy middleboxes do not, so LookAPQC reports it as an advisory.
 3. **False urgency burns sprints.** A short-lived JWT signature carries a forge-later risk, so LookAPQC labels it `ForgeLaterEphemeral` and keeps it out of the harvest-now-decrypt-later class. 256-bit symmetric ciphers (`AES-256-GCM`, `ChaCha20-Poly1305`) keep a 128-bit margin against Grover's algorithm, and LookAPQC reports them as quantum-safe. It computes Mosca urgency only when you declare `data_retention_years`.
 
-## Five deterministic primitives
-
-Every capability runs as a CLI command and as an MCP tool over `stdio`:
-
-| Command | MCP tool | What it does |
-| :--- | :--- | :--- |
-| `lookapqc scan` | `scan_cbom` | Single-pass correlation across infra, schemas, certificates and ASTs. Output: `terminal`, CycloneDX 1.6/1.7 CBOM, Compact Agent JSON (`1.1`), SARIF 2.1.0. |
-| `lookapqc plan` | `plan_migration` | Buckets findings into runtime-gated codemods, minimal-token agent refactors and external blockers (`jsonwebtoken`, `PyJWT`, `jjwt`, CA rotation), naming each JWT library's ML-DSA status from the compatibility database. |
-| `lookapqc codemod` | `apply_codemod` | Surgical, atomic, symlink-refusing edits to classical pins (nginx, OpenSSH, Go, JSSE, Dockerfile JVM options, C# `EnabledSslProtocols`) on confirmed modern runtimes. Dry-run by default; `--apply` writes. |
-| `lookapqc slice` | `get_refactor_slice` | Minimal AST and schema blocks for a coding agent, with private keys redacted and token estimates reported. |
-| `lookapqc verify` | `verify_sandbox` | Five pre-PR gates against a clean Git baseline, plus an optional allowlisted hybrid PQC TLS probe (`X25519MLKEM768`). |
-
-## Workflows
+## CLI workflows
 
 ```bash
 # Terminal audit under the NCSC 2028 policy (default)
@@ -213,7 +298,7 @@ Runtime boundaries (OpenSSL 3.5, Go 1.24, OpenSSH 9.9, Envoy 1.33, Caddy 2.10, J
 | Broken cipher | `Cipher.getInstance("DES…"/"RC4"/"…/ECB/…")` | `DES`, `TripleDES`, `RC2`, `CipherMode.ECB` | `LPQC002` |
 | Ephemeral JWT | jjwt, auth0 java-jwt, nimbus RS/ES algorithms | `SigningCredentials` with `SecurityAlgorithms.RsaSha256` / `EcdsaSha256` | `LPQC007` + `LPQC011` |
 | Cookie | servlet `Cookie`, Spring `ResponseCookie.from` | `Response.Cookies.Append` | `LPQC013` |
-| DB column | JPA `@Column(length = N)` (omitted → 255) | `[MaxLength(N)]`, `[StringLength(N)]`, `HasMaxLength(N)` | `LPQC012` |
+| DB column | JPA `@Column(length = N)` (omitted -> 255) | `[MaxLength(N)]`, `[StringLength(N)]`, `HasMaxLength(N)` | `LPQC012` |
 | Header limit | `server.max-http-request-header-size` (default 8 KB) | `Kestrel:Limits:MaxRequestHeadersTotalSize` (default 32 KB) | `LPQC011` |
 | PQC in use | `"ML-DSA-*"`, `"ML-KEM-*"`, `"SLH-DSA-*"` | `MLKem`, `MLDsa`, `SlhDsa`, `CompositeMLDsa` | `QuantumSafe` asset |
 | Obsolete draft | `Kyber*`, `Dilithium*` identifiers, strings, comments, `X25519Kyber768Draft00` group names | same | `LPQC001` |
@@ -246,6 +331,20 @@ Pins and runtimes resolve per monorepo service (nearest ancestor, or `[[services
 - **Safe traversal:** `follow_links(false)`, bounded reads (`--max-file-bytes`, 512 KiB cap for keys and certificates), an 8 KiB NUL-byte binary check, and per-file `ScanDiagnostic` records instead of panics on malformed input.
 - **Byte-for-byte reproducible output:** repo-relative POSIX paths, canonical sorting, no wall-clock timestamps unless you pass `--timestamp`, and a deterministic CycloneDX `serialNumber` (UUIDv5 over the report digest).
 - **Zero-C core:** `lookapqc-core` and `lookapqc-codemod` have no C/C++ crypto dependencies; `rustls` and `aws-lc-rs` sit behind the `live-tls-probe` feature of `lookapqc-verify`.
+- **Vulnerability disclosure:** see [`SECURITY.md`](./SECURITY.md).
+
+## Known limitations
+
+- `plan` counts codemod-safe `LPQC003` findings that have no surgical handler (for example `jdk.tls.client.protocols`) as `auto_codemod`; `codemod` then refuses them and points to `lookapqc slice`.
+- `CipherSuitesPolicy`, `ServicePointManager.SecurityProtocol` and `jdk.tls.client.protocols` pins, and `-Djdk.tls.namedGroups` pins inherited from a non-final Dockerfile stage, go to the slicer rather than the codemod.
+- A finding on a field (a JPA or EF Core column) slices to the whole enclosing class.
+- Layer-1 codemod verification re-checks each patched file only; `verify` covers the rest of the tree afterwards.
+- Baseline-only `verify` compares against a `git archive` snapshot, which leaves out submodules, `export-ignore` paths and files above the size cap, so a PEM private key in those paths counts as new. It also skips the default build directories (`target`, `build`, `bin`, `obj`, `node_modules` and others) and compares per path, so a moved file with an existing key reports it again.
+- Draft names that put a letter right before the KEM token (`HybridKyber768`) do not match the obsolete-draft detector.
+- .NET `LPQC007` findings carry no related `.csproj` span, and `plan` does not compare a pinned `System.IdentityModel.Tokens.Jwt` version with the 8.19 ML-DSA boundary.
+- C/C++, Rust, PHP and Ruby source is not parsed yet (see [`ROADMAP.md`](./ROADMAP.md)).
+
+[`CHANGELOG.md`](./CHANGELOG.md) `[0.3.0]` has the complete list.
 
 ## Documentation
 
@@ -253,6 +352,7 @@ Pins and runtimes resolve per monorepo service (nearest ancestor, or `[[services
 - [`AGENTS.md`](./AGENTS.md): engineering invariants and extension checklists
 - [`CHANGELOG.md`](./CHANGELOG.md): release history
 - [`ROADMAP.md`](./ROADMAP.md): language waves and the commercial horizon
+- [`SECURITY.md`](./SECURITY.md): security guarantees and vulnerability reporting
 - [`docs/benchmarks.md`](./docs/benchmarks.md): measurement method and full results
 - [`docs/superpowers/specs/`](./docs/superpowers/specs/): Phase 1 to 3 and wave-1 design specifications
 
