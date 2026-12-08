@@ -19,6 +19,27 @@ pub enum ToolDispatchError {
 }
 
 pub fn tool_definitions() -> Vec<Value> {
+    build_tool_definitions(true)
+}
+
+pub fn tool_definitions_for_policy(policy: &McpServerPolicy) -> Vec<Value> {
+    let probe_enabled = policy.probe_policy.allow_network_probe
+        && has_valid_probe_allowlist(&policy.probe_policy.allowed_hosts);
+    build_tool_definitions(probe_enabled)
+}
+
+fn has_valid_probe_allowlist(allowed_hosts: &[String]) -> bool {
+    allowed_hosts.iter().any(|entry| {
+        let pat = entry.trim().trim_end_matches('.');
+        !pat.is_empty()
+            && pat != "*"
+            && pat
+                .strip_prefix("*.")
+                .is_none_or(|suffix| !suffix.is_empty())
+    })
+}
+
+fn build_tool_definitions(verify_open_world: bool) -> Vec<Value> {
     vec![
         json!({
             "name": "scan_cbom",
@@ -68,7 +89,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_codemod",
-            "description": "Preview (dry-run by default) or apply runtime-gated surgical codemods for Nginx, OpenSSH, and Go crypto/tls pins. Mutating disk (`apply: true`) requires the server `--allow-apply` flag and always runs Layer-1 verification before touching disk.",
+            "description": "Preview (dry-run by default) or apply runtime-gated surgical codemods for Nginx, OpenSSH, Go crypto/tls, JVM JSSE (Java, Kotlin, Scala), Dockerfile JVM options, and C# EnabledSslProtocols pins. Mutating disk (`apply: true`) requires the server `--allow-apply` flag and always runs Layer-1 verification before touching disk.",
             "inputSchema": {
                 "$schema": "https://json-schema.org/draft/2020-12/schema",
                 "type": "object",
@@ -138,7 +159,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "readOnlyHint": true,
                 "destructiveHint": false,
                 "idempotentHint": true,
-                "openWorldHint": true
+                "openWorldHint": verify_open_world
             }
         }),
     ]

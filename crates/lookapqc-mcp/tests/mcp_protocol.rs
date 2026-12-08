@@ -217,3 +217,118 @@ fn mcp_binary_stdio_emits_only_valid_ndjson_on_stdout() {
         "1.6"
     );
 }
+
+#[test]
+fn mcp_tools_list_declares_all_four_annotation_hints_and_tracks_probe_policy() {
+    let ws = TempDir::new().unwrap();
+
+    // 1. Default offline server: every tool declares all four boolean MCP hints, and
+    //    `verify_sandbox` reports `openWorldHint: false`.
+    let offline_server =
+        McpServer::new(McpServerPolicy::new(ws.path(), false, ProbePolicy::default()).unwrap());
+    let offline_resps = send_lines(
+        &offline_server,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    let offline_tools = offline_resps[0]["result"]["tools"].as_array().unwrap();
+    assert_eq!(offline_tools.len(), 5);
+
+    let expected_offline = [
+        ("scan_cbom", true, false, true, false),
+        ("plan_migration", true, false, true, false),
+        ("apply_codemod", false, false, true, false),
+        ("get_refactor_slice", true, false, true, false),
+        ("verify_sandbox", true, false, true, false),
+    ];
+    for (name, ro, destr, idemp, open_world) in expected_offline {
+        let tool = offline_tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool `{name}`"));
+        let ann = tool["annotations"]
+            .as_object()
+            .unwrap_or_else(|| panic!("tool `{name}` missing annotations object"));
+        assert_eq!(ann.get("readOnlyHint"), Some(&json!(ro)), "{name}");
+        assert_eq!(ann.get("destructiveHint"), Some(&json!(destr)), "{name}");
+        assert_eq!(ann.get("idempotentHint"), Some(&json!(idemp)), "{name}");
+        assert_eq!(ann.get("openWorldHint"), Some(&json!(open_world)), "{name}");
+    }
+
+    // `apply_codemod` description covers both Phase 2 and Wave-1 codemod surfaces.
+    let codemod_desc = offline_tools
+        .iter()
+        .find(|t| t["name"] == "apply_codemod")
+        .unwrap()["description"]
+        .as_str()
+        .unwrap();
+    for expected_surface in ["Nginx", "OpenSSH", "Go", "JSSE", "Dockerfile", "C#"] {
+        assert!(
+            codemod_desc.contains(expected_surface),
+            "apply_codemod description missing `{expected_surface}`: {codemod_desc}"
+        );
+    }
+
+    // 2. `--allow-network-probe` without any usable allowlisted host still refuses probes -> `openWorldHint: false`.
+    for unusable_hosts in [
+        vec![],
+        vec!["  ".to_string(), ".".to_string(), "*.".to_string()],
+    ] {
+        let empty_allowlist_server = McpServer::new(
+            McpServerPolicy::new(
+                ws.path(),
+                false,
+                ProbePolicy {
+                    allow_network_probe: true,
+                    allowed_hosts: unusable_hosts,
+                    ..ProbePolicy::default()
+                },
+            )
+            .unwrap(),
+        );
+        let empty_resps = send_lines(
+            &empty_allowlist_server,
+            &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+        );
+        let verify_empty = empty_resps[0]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "verify_sandbox")
+            .unwrap();
+        assert_eq!(verify_empty["annotations"]["openWorldHint"], json!(false));
+    }
+
+    // 3. `--allow-network-probe` with an allowlisted host -> `verify_sandbox` reports `openWorldHint: true`.
+    let probe_server = McpServer::new(
+        McpServerPolicy::new(
+            ws.path(),
+            false,
+            ProbePolicy {
+                allow_network_probe: true,
+                allowed_hosts: vec!["staging.example.com".to_string()],
+                ..ProbePolicy::default()
+            },
+        )
+        .unwrap(),
+    );
+    let probe_resps = send_lines(
+        &probe_server,
+        &[json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})],
+    );
+    let verify_probe = probe_resps[0]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "verify_sandbox")
+        .unwrap();
+    assert_eq!(verify_probe["annotations"]["openWorldHint"], json!(true));
+
+    // 4. Static `tool_definitions()` stays conservative (`openWorldHint: true`) and complete.
+    let static_tools = lookapqc_mcp::tools::tool_definitions();
+    assert_eq!(static_tools.len(), 5);
+    let static_verify = static_tools
+        .iter()
+        .find(|t| t["name"] == "verify_sandbox")
+        .unwrap();
+    assert_eq!(static_verify["annotations"]["openWorldHint"], json!(true));
+}

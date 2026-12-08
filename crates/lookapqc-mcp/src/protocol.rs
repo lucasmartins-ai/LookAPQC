@@ -3,7 +3,7 @@ use std::io::{self, BufRead, Write};
 use serde_json::{Value, json};
 
 use crate::policy::McpServerPolicy;
-use crate::tools::{ToolDispatchError, call_tool, tool_definitions};
+use crate::tools::{ToolDispatchError, call_tool, tool_definitions_for_policy};
 
 pub const MAX_JSONRPC_LINE_BYTES: usize = 4 * 1024 * 1024;
 const PREFERRED_PROTOCOL: &str = "2025-03-26";
@@ -194,7 +194,7 @@ impl McpServer {
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
-                    "tools": tool_definitions()
+                    "tools": tool_definitions_for_policy(&self.policy)
                 }
             })),
             "tools/call" => Some(self.handle_tools_call(id, params)),

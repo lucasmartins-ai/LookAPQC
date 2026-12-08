@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- `lookapqc-mcp`: updated `apply_codemod` tool description to list Wave-1 codemod targets (JVM JSSE for Java/Kotlin/Scala, Dockerfile JVM options, and C# `EnabledSslProtocols` alongside Nginx, OpenSSH, and Go) and aligned `verify_sandbox` `annotations.openWorldHint` with server probe policy (`false` unless both `--allow-network-probe` and at least one `--allow-probe-host` are configured).
+
 ## [0.3.0] - 2026-12-05
 
 Wave 1 of the language expansion: a versioned compatibility database, Java/Kotlin/Scala and C# coverage across all five primitives, and three new end-to-end fixtures. No new rule IDs: every JVM and .NET signal maps onto `LPQC001`–`LPQC013`.
